@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+venv/
+.venv/
+env/
+.env
+!.env.example
+
+# Node
+node_modules/
+dist/
+.cache/
+.parcel-cache/
+*.tsbuildinfo
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+!.env.example
+
+# ML Models (large binary files — store in cloud storage)
+*.pth
+*.pt
+*.onnx
+*.h5
+*.pkl
+ml/models/*.pth
+ml/models/*.pt
+
+# Datasets
+data/
+datasets/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Test coverage
+.coverage
+htmlcov/
+.pytest_cache/
+coverage/
+
+# OS
+.DS_Store
+*.DS_Store
