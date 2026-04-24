@@ -1,8 +1,18 @@
-from fastapi import FastAPI
+import face_recognition
+from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 import random
-from auth import generate_otp, verify_otp
+from backend.api.auth import generate_otp, verify_otp
+import numpy as np
+import cv2
+from backend.api.blink import get_blink_rate
+from datetime import datetime
+import tempfile
 
+
+# also import these properly (example)
+from backend.api.face_utils import get_face_encoding
+from backend.database.mongo import users_collection
 app = FastAPI()
 
 # CORS (frontend ke liye zaroori)
@@ -35,6 +45,116 @@ def verify_user(data: dict):
         return {"status": "verified"}
 
     return {"status": "failed"}
+
+@app.post("/register")
+async def register(file: UploadFile = File(...)):
+
+    # 🔥 STEP 1: video ko temp file me save karo
+    with tempfile.NamedTemporaryFile(delete=False) as temp:
+        temp.write(await file.read())
+        video_path = temp.name
+
+    # 🔥 STEP 2: video open karo
+    cap = cv2.VideoCapture(video_path)
+
+    blink_list = []
+    encodings = []
+
+    # 🔥 STEP 3: frames loop
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        # face encoding
+        encoding = get_face_encoding(frame)
+        if encoding is not None:
+            encodings.append(encoding)
+
+        # blink detection
+        blink = get_blink_rate(frame)
+        blink_list.append(blink)
+
+    cap.release()
+
+    # ❗ safety check
+    if len(encodings) == 0:
+        return {"error": "No face detected in video"}
+    
+
+    # 🔥 STEP 4: aggregate
+    final_encoding = np.mean(encodings, axis=0)
+    blink_rate = sum(blink_list) / len(blink_list)
+
+    # 🔥 STEP 5: baseline
+    baseline = {
+        "blink_rate": float(blink_rate),
+        "reaction": 0.4
+    }
+
+    # 🔥 STEP 6: store
+    user_doc = {
+        "aadhaar": "temp_user",
+        "face_encoding": final_encoding.tolist(),
+        "baseline": baseline,
+        "confidence": 0.5,
+        "sessions": []
+    }
+
+    users_collection.insert_one(user_doc)
+
+    return {
+        "message": "User registered",
+        "baseline": baseline
+    }
+@app.post("/verify")
+async def verify(file: UploadFile = File(...)):
+
+    contents = await file.read()
+    npimg = np.frombuffer(contents, np.uint8)
+    frame = cv2.imdecode(npimg, cv2.IMREAD_COLOR)
+
+    # 👉 new encoding
+    new_encoding = get_face_encoding(frame)
+
+    if new_encoding is None:
+        return {"error": "No face detected"}
+
+    # 👉 DB se user
+    user = users_collection.find_one()
+
+    if not user:
+        return {"error": "No user found"}
+
+    stored_encoding = np.array(user["face_encoding"])
+
+    # 👉 STEP 3 (yahi)
+    distance = face_recognition.face_distance(
+        [stored_encoding],
+        new_encoding
+    )[0]
+    blink = get_blink_rate(frame)
+
+    # 🔥 YAHI ADD KARNA HAI
+    users_collection.update_one(
+        {"_id": user["_id"]},
+        {
+            "$push": {
+                "sessions": {
+                    "distance": float(distance),
+                    "confidence": float(1 - distance),
+                    "blink_rate": float(blink),
+                    "timestamp": datetime.utcnow()
+                }
+            }
+        }
+    )
+
+    return {
+        "match": bool(distance) < 0.6,
+        "confidence_score": float(1 - distance),
+        "distance": float(distance)
+    }
 
 
 # -------- STEP 3: Liveness Prompts --------
