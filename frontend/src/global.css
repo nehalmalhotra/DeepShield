@@ -1,0 +1,117 @@
+@import url("https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,400;0,500&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Marcellus+SC:ital,wght@0,400&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,400&display=swap");
+
+body {
+  margin: 0;
+  line-height: normal;
+}
+:root {
+  /* Common Style Variables */
+
+  /* Color */
+  --color-deepskyblue-100: #00d4ff;
+  --color-deepskyblue-200: rgba(0, 212, 255, 0.06);
+  --color-deepskyblue-300: rgba(0, 212, 255, 0.12);
+  --color-deepskyblue-400: rgba(0, 212, 255, 0.18);
+  --color-goldenrod: #ffbd2e;
+  --color-gray-100: #0a0e1a;
+  --color-gray-200: #080c18;
+  --color-gray-300: rgba(255, 255, 255, 0.2);
+  --color-gray-400: rgba(13, 18, 32, 0.9);
+  --color-lightslategray-100: #8899b0;
+  --color-lightslategray-200: #7c8ba0;
+  --color-limegreen: #28c840;
+  --color-tomato: #ff5f57;
+  --color-white: #fff;
+
+  /* Gap */
+  --gap-2: 2px;
+  --gap-5: 5px;
+  --gap-6: 6px;
+  --gap-8: 8px;
+  --gap-10: 10px;
+  --gap-16: 16px;
+  --gap-20: 20px;
+
+  /* Padding */
+  --padding-0: 0px;
+  --padding-1: 1px;
+  --padding-2: 2px;
+  --padding-5: 5px;
+  --padding-7: 7px;
+  --padding-8: 8px;
+  --padding-12: 12px;
+  --padding-14: 14px;
+  --padding-15: 15px;
+  --padding-16: 16px;
+  --padding-19: 19px;
+  --padding-20: 20px;
+  --padding-26: 26px;
+  --padding-30: 30px;
+  --padding-40: 40px;
+  --padding-5_6: 5.6px;
+  --padding-8_9: 8.9px;
+
+  /* BorderRadius */
+  --br-4: 4px;
+  --br-6: 6px;
+  --br-12: 12px;
+  --br-14913100: 14913100px;
+
+  /* Font */
+  --font-dm-sans: DM Sans;
+  --font-inter: Inter;
+  --font-marcellus-sc: Marcellus SC;
+
+  /* FontSize */
+  --fs-10: 10px;
+  --fs-12: 12px;
+  --fs-14: 14px;
+  --fs-18: 18px;
+  --fs-24: 24px;
+  --fs-30: 30px;
+  --fs-48: 48px;
+
+  /* Borders */
+  --border-1: 0.9px solid var(--color-deepskyblue-400);
+
+  /* Shadows */
+  --shadow-drop: 0px 25px 50px -12px rgba(0, 212, 255, 0.05);
+
+  /* WidthHeights */
+  --height-1: 1px;
+  --height-2: 2px;
+  --height-8: 8px;
+  --height-12: 12px;
+  --height-16: 16px;
+  --height-20: 20px;
+  --height-28: 28px;
+  --height-32: 32px;
+  --height-1_1: 1.1px;
+  --height-155_6: 155.6px;
+  --width-8: 8px;
+  --width-12: 12px;
+  --width-26: 26px;
+  --width-28: 28px;
+  --width-36: 36px;
+  --width-64: 64px;
+  --width-1_1: 1.1px;
+  --width-622_2: 622.2px;
+
+  /* LineHeights */
+  --lh-16: 16px;
+  --lh-20: 20px;
+  --lh-28: 28px;
+  --lh-32: 32px;
+
+  /* LetterSpacings */
+  --ls-0_3: 0.3px;
+  --ls-0_35: 0.35px;
+  --ls-0_6: 0.6px;
+
+  --left-0: 0px;
+  --left-20: 20px;
+  --left-40: 40px;
+  --top-0: 0px;
+}
