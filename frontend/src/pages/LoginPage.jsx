@@ -514,6 +514,13 @@ export default function LoginPage() {
   const [countdown, setCountdown] = useState(0);
   const otpRefs = useRef([]);
 
+  // Route guard: if already logged in, go to profile
+  useEffect(() => {
+    if (localStorage.getItem("ds_user")) {
+      navigate("/profile", { replace: true });
+    }
+  }, [navigate]);
+
   // Countdown timer for resend
   useEffect(() => {
     if (countdown <= 0) return;
@@ -616,6 +623,10 @@ export default function LoginPage() {
       console.log('Verify response data:', data);
       
       if (data && data.status === 'verified') {
+        // Persist auth state
+        localStorage.setItem('ds_user', JSON.stringify({ aadhaar: cleanAadhaar, name: fullName }));
+        window.dispatchEvent(new Event("ds-auth-changed"));
+
         setStep('success');
         // short delay so user sees success card, then start verification flow
         setTimeout(() => navigate('/verify'), 900);

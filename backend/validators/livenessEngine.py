@@ -1,6 +1,4 @@
-import time
-
-from backend.validators.landmarkUtils import (
+from validators.landmarkUtils import (
     getEAR,
     getMAR,
     getYaw,
@@ -11,15 +9,15 @@ from backend.validators.landmarkUtils import (
     isBlinkTransition,
 )
 
-from backend.validators.thresholds import THRESHOLDS
+from validators.thresholds import THRESHOLDS
 
-from backend.validators.promptMapping import (
+from validators.promptMapping import (
     PROMPT_STEPS,
     SIMULTANEOUS_PROMPTS,
     TIME_BASED_PROMPTS,
 )
 
-from backend.validators.actionChecks import (
+from validators.actionChecks import (
     checkActionCondition,
 )
 
@@ -29,8 +27,6 @@ class LivenessEngine:
     def __init__(self):
 
         self.frame_count = 0
-
-        self.start_time = None
 
         self.blink_count = 0
 
@@ -48,8 +44,6 @@ class LivenessEngine:
 
         self.frame_count = 0
 
-        self.start_time = None
-
         self.blink_count = 0
 
         self.prev_ear = 1.0
@@ -65,10 +59,15 @@ class LivenessEngine:
     def validate_prompt(
         self,
         prompt,
-        landmarks_sequence
+        landmarks_sequence,
+        ts_sequence=None
     ):
 
         self.reset()
+
+        # Synthesize timestamps if not provided or length-mismatched
+        if ts_sequence is None or len(ts_sequence) != len(landmarks_sequence):
+            ts_sequence = [i * 150 for i in range(len(landmarks_sequence))]
 
         # ---------------------------------------------
         # TIME BASED
@@ -78,7 +77,8 @@ class LivenessEngine:
 
             return self._validate_time_based(
                 prompt,
-                landmarks_sequence
+                landmarks_sequence,
+                ts_sequence
             )
 
         # ---------------------------------------------
@@ -127,34 +127,56 @@ class LivenessEngine:
 
         consecutive = 0
 
+        # Track prev_ear for blink-transition detection within this method
+        seq_prev_ear = 1.0
+
         for lm in landmarks_sequence:
 
             action = steps[current_step]
 
-            condition_met = checkActionCondition(
-                action,
-                lm
-            )
+            # ─── Blink uses transition detection, not consecutive frames ───
+            if action == "blink":
 
-            if condition_met:
+                current_ear = getEAR(lm)
 
-                consecutive += 1
+                if isBlinkTransition(current_ear, seq_prev_ear):
+                    # Blink detected — advance to next step immediately
+                    current_step += 1
+                    consecutive = 0
+                    if current_step >= len(steps):
+                        return True
+
+                seq_prev_ear = current_ear
 
             else:
+                # All other actions use consecutive-frames mechanism
+                condition_met = checkActionCondition(
+                    action,
+                    lm
+                )
 
-                consecutive = 0
+                if condition_met:
 
-            # Step completed
-            if consecutive >= required_frames:
+                    consecutive += 1
 
-                current_step += 1
+                else:
 
-                consecutive = 0
+                    consecutive = 0
 
-                # All steps completed
-                if current_step >= len(steps):
+                # Step completed
+                if consecutive >= required_frames:
 
-                    return True
+                    current_step += 1
+
+                    consecutive = 0
+
+                    # All steps completed
+                    if current_step >= len(steps):
+
+                        return True
+
+                # Still track EAR for upcoming blink steps
+                seq_prev_ear = getEAR(lm)
 
         return False
 
@@ -167,6 +189,10 @@ class LivenessEngine:
         prompt,
         landmarks_sequence
     ):
+        # NOTE: For simultaneous prompts involving blink (e.g. blink_smile_together),
+        # we keep the existing consecutive-frames approach because both conditions
+        # must be true AT THE SAME TIME for N consecutive frames. Transition-based
+        # detection doesn't apply cleanly here since it's a point-in-time event.
 
         required_frames = THRESHOLDS[prompt].get(
             "frames",
@@ -253,18 +279,15 @@ class LivenessEngine:
     def _validate_time_based(
         self,
         prompt,
-        landmarks_sequence
+        landmarks_sequence,
+        ts_sequence
     ):
 
         config = THRESHOLDS[prompt]
 
-        self.start_time = time.time()
+        hold_start = None
 
-        for lm in landmarks_sequence:
-
-            elapsed_ms = (
-                time.time() - self.start_time
-            ) * 1000
+        for lm, ts in zip(landmarks_sequence, ts_sequence):
 
             # -----------------------------------------
             # smile_hold_2sec
@@ -276,13 +299,18 @@ class LivenessEngine:
 
                 if mar > config["mar"]:
 
+                    if hold_start is None:
+                        hold_start = ts
+
+                    elapsed_ms = ts - hold_start
+
                     if elapsed_ms >= config["duration"]:
 
                         return True
 
                 else:
 
-                    self.start_time = time.time()
+                    hold_start = None
 
             # -----------------------------------------
             # blink_hold_3sec
@@ -294,13 +322,18 @@ class LivenessEngine:
 
                 if ear < config["ear"]:
 
+                    if hold_start is None:
+                        hold_start = ts
+
+                    elapsed_ms = ts - hold_start
+
                     if elapsed_ms >= config["duration"]:
 
                         return True
 
                 else:
 
-                    self.start_time = time.time()
+                    hold_start = None
 
             # -----------------------------------------
             # move_closer
@@ -359,6 +392,9 @@ class LivenessEngine:
                     self.max_mar,
                     mar
                 )
+
+                # elapsed from first frame
+                elapsed_ms = ts - ts_sequence[0]
 
                 if (
                     elapsed_ms >= config["duration"]

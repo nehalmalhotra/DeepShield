@@ -1,4 +1,4 @@
-from backend.validators.landmarkUtils import (
+from validators.landmarkUtils import (
     getEAR,
     getMAR,
     getYaw,
@@ -7,7 +7,7 @@ from backend.validators.landmarkUtils import (
     getMouthOpening,
 )
 
-from backend.validators.thresholds import THRESHOLDS
+from validators.thresholds import THRESHOLDS
 
 
 def checkActionCondition(action, lm):
@@ -27,14 +27,15 @@ def checkActionCondition(action, lm):
         )
 
     elif action == "turn_left":
-
+        # positive yaw = user turned to their own right (see landmarkUtils.getYaw)
+        # turn_left threshold is negative → user's left
         return (
             getYaw(lm) <
             THRESHOLDS["blink_turn_left"]["yaw"]
         )
 
     elif action == "turn_right":
-
+        # turn_right threshold is positive → user's right
         return (
             getYaw(lm) >
             THRESHOLDS["blink_turn_right"]["yaw"]

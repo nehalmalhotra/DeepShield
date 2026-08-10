@@ -60,6 +60,11 @@ def getMAR(lm):
 
 
 def getYaw(lm):
+    # Convention (unmirrored frame):
+    # positive yaw = user turned to their own right
+    #   (nose shifts LEFT in image → x decreases → raw ratio is negative,
+    #    so we negate to get positive = user's right)
+    # negative yaw = user turned to their own left
 
     mid = (
         lm[LM["LEFT_CHEEK"]].x +
@@ -74,7 +79,8 @@ def getYaw(lm):
     if width == 0:
         return 0
 
-    return (
+    # Negate so that positive = user's right
+    return -(
         lm[LM["NOSE_TIP"]].x - mid
     ) / width
 

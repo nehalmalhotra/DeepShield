@@ -1,8 +1,4 @@
-import cv2
-import mediapipe as mp
 import numpy as np
-
-mp_face_mesh = mp.solutions.face_mesh
 
 # Eye landmark indices
 LEFT_EYE = [33, 160, 158, 133, 153, 144]
@@ -19,6 +15,11 @@ def eye_aspect_ratio(landmarks, eye_indices):
 
 
 def get_blink_rate(frame):
+    import cv2
+    import mediapipe as mp
+
+    mp_face_mesh = mp.solutions.face_mesh
+
     with mp_face_mesh.FaceMesh(static_image_mode=True) as face_mesh:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         results = face_mesh.process(rgb)

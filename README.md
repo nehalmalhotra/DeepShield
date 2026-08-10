@@ -16,13 +16,14 @@ DeepShield closes this gap.
 
 ## ✨ How It Works
 
-| Phase | Description |
-|-------|-------------|
-| **Enrollment** | One-time Aadhaar OTP verification + liveness challenges. Encrypted behavioral baseline stored securely. |
+| Phase          | Description                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------------------------- |
+| **Enrollment** | One-time Aadhaar OTP verification + liveness challenges. Encrypted behavioral baseline stored securely.   |
 | **Monitoring** | Live frame capture → physiological & behavioral signal extraction → comparison against personal baseline. |
-| **Inference** | Real-time suspicion scores for all participants with anomaly alerts and live certification badges. |
+| **Inference**  | Real-time suspicion scores for all participants with anomaly alerts and live certification badges.        |
 
 ### Detection Signals
+
 - **rPPG** — remote photoplethysmography (blood-flow signals from facial skin)
 - **Blink patterns** — natural blink rate and timing
 - **Head motion dynamics** — micro-movements and natural head behavior
@@ -67,27 +68,38 @@ deepshield/
 ## 🚀 Getting Started
 
 ### Prerequisites
+
 - Node.js 18+
 - Python 3.10+
 - PostgreSQL 14+
 
 ### 1. Clone the repository
+
 ```bash
 git clone https://github.com/YOUR_USERNAME/deepshield.git
 cd deepshield
 ```
 
 ### 2. Backend setup
+
 ```bash
 cd backend
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env            # fill in your credentials
+py -3.10 -m venv .venv
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+# Or Command Prompt: .\.venv\Scripts\activate.bat
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env      # fill in your credentials
 uvicorn api.main:app --reload
 ```
 
+Use the virtual environment inside `backend/` only. The top-level `venv/` folder is unrelated to the backend and should not be used for running the API.
+
+Each contributor should create their own local `.venv` inside `backend/`; the folder is ignored by Git and should not be committed.
+
 ### 3. Frontend setup
+
 ```bash
 cd frontend
 npm install
@@ -96,6 +108,7 @@ npm run dev
 ```
 
 ### 4. Database setup
+
 ```bash
 cd database
 psql -U postgres -f schemas/init.sql
@@ -105,25 +118,25 @@ psql -U postgres -f schemas/init.sql
 
 ## 📅 Work Plan
 
-| Month | Milestone |
-|-------|-----------|
-| 1 | Literature review, environment setup, Aadhaar sandbox registration |
-| 2 | rPPG extraction, blink detection, head motion tracking, lip-sync analysis, baseline builder |
-| 3 | FastAPI backend, REST/WebSocket endpoints, PostgreSQL schema, getUserMedia capture |
-| 4 | Registration UI, badge overlay, integration testing, spoof attack simulations |
-| 5 | Performance optimisation, benchmarking, final demo video, cloud deployment |
+| Month | Milestone                                                                                   |
+| ----- | ------------------------------------------------------------------------------------------- |
+| 1     | Literature review, environment setup, Aadhaar sandbox registration                          |
+| 2     | rPPG extraction, blink detection, head motion tracking, lip-sync analysis, baseline builder |
+| 3     | FastAPI backend, REST/WebSocket endpoints, PostgreSQL schema, getUserMedia capture          |
+| 4     | Registration UI, badge overlay, integration testing, spoof attack simulations               |
+| 5     | Performance optimisation, benchmarking, final demo video, cloud deployment                  |
 
 ---
 
 ## 👥 Team Contributions
 
-| Area | Responsibilities |
-|------|-----------------|
-| **ML** | rPPG signal extraction, anomaly detection engine, behavioral baseline modeling, model optimization |
-| **Computer Vision** | Blink pattern recognition, head motion dynamics, lip-sync coordination, frame processing pipeline |
-| **Backend** | Aadhaar API integration, PostgreSQL schema, FastAPI REST endpoints |
-| **Frontend** | Chrome extension, registration UI, dashboard interface, badge rendering |
-| **QA** | Integration testing, spoof attack simulations, performance benchmarking, demo preparation |
+| Area                | Responsibilities                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------------------- |
+| **ML**              | rPPG signal extraction, anomaly detection engine, behavioral baseline modeling, model optimization |
+| **Computer Vision** | Blink pattern recognition, head motion dynamics, lip-sync coordination, frame processing pipeline  |
+| **Backend**         | Aadhaar API integration, PostgreSQL schema, FastAPI REST endpoints                                 |
+| **Frontend**        | Chrome extension, registration UI, dashboard interface, badge rendering                            |
+| **QA**              | Integration testing, spoof attack simulations, performance benchmarking, demo preparation          |
 
 ---
 
