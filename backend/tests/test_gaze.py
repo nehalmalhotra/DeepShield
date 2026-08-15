@@ -1,0 +1,208 @@
+"""Unit tests for the gaze-following ("look at the dot") challenge:
+cv_engine.estimate_gaze / check_gaze_at_target (real CV, not stubbed), and
+sessions.py's gaze sequence generation + late-reveal. Synthetic landmark
+arrays only — no camera involved.
+"""
+import cv_engine
+import sessions
+
+
+def _make_landmarks(iris_offset_x=0.0, iris_offset_y=0.0):
+    """478 dummy landmarks with only the eye/iris indices cv_engine reads
+    set to known values; everything else is a neutral placeholder."""
+    lm = [(0.5, 0.5, 0.0)] * 478
+
+    # Right eye (image-left): corners span x in [0.30, 0.40], lids span
+    # y in [0.48, 0.52].
+    lm[cv_engine.RIGHT_EYE_OUTER] = (0.30, 0.50, 0.0)
+    lm[cv_engine.RIGHT_EYE_INNER] = (0.40, 0.50, 0.0)
+    lm[cv_engine.RIGHT_EYE_TOP] = (0.35, 0.48, 0.0)
+    lm[cv_engine.RIGHT_EYE_BOTTOM] = (0.35, 0.52, 0.0)
+
+    # Left eye (image-right): corners span x in [0.60, 0.70].
+    lm[cv_engine.LEFT_EYE_OUTER] = (0.70, 0.50, 0.0)
+    lm[cv_engine.LEFT_EYE_INNER] = (0.60, 0.50, 0.0)
+    lm[cv_engine.LEFT_EYE_TOP] = (0.65, 0.48, 0.0)
+    lm[cv_engine.LEFT_EYE_BOTTOM] = (0.65, 0.52, 0.0)
+
+    right_x, right_y = 0.35 + iris_offset_x, 0.50 + iris_offset_y
+    left_x, left_y = 0.65 + iris_offset_x, 0.50 + iris_offset_y
+    for i in cv_engine.RIGHT_EYE_IRIS:
+        lm[i] = (right_x, right_y, 0.0)
+    for i in cv_engine.LEFT_EYE_IRIS:
+        lm[i] = (left_x, left_y, 0.0)
+
+    return lm
+
+
+# ── estimate_gaze ───────────────────────────────────────────────────────────
+
+def test_estimate_gaze_centered_iris_is_near_zero():
+    gx, gy = cv_engine.estimate_gaze(_make_landmarks())
+    assert abs(gx) < 1e-6
+    assert abs(gy) < 1e-6
+
+
+def test_estimate_gaze_shifts_negative_for_image_left_offset():
+    gx, _ = cv_engine.estimate_gaze(_make_landmarks(iris_offset_x=-0.05))
+    assert gx < -0.5
+
+
+def test_estimate_gaze_shifts_positive_for_image_right_offset():
+    gx, _ = cv_engine.estimate_gaze(_make_landmarks(iris_offset_x=0.05))
+    assert gx > 0.5
+
+
+def test_estimate_gaze_shifts_sign_for_vertical_offset():
+    _, gy_up = cv_engine.estimate_gaze(_make_landmarks(iris_offset_y=-0.02))
+    _, gy_down = cv_engine.estimate_gaze(_make_landmarks(iris_offset_y=0.02))
+    assert gy_up < 0
+    assert gy_down > 0
+
+
+def test_estimate_gaze_defensive_on_too_few_landmarks():
+    # Stub extract_landmarks() only returns 468 points (no iris yet).
+    short_landmarks = [(0.5, 0.5, 0.0)] * 468
+    assert cv_engine.estimate_gaze(short_landmarks) == (0.0, 0.0)
+
+
+def test_estimate_gaze_defensive_on_none():
+    assert cv_engine.estimate_gaze(None) == (0.0, 0.0)
+
+
+# ── check_gaze_at_target ─────────────────────────────────────────────────────
+
+def test_check_gaze_at_target_passes_when_eyes_move_to_target():
+    baseline = [_make_landmarks()] * 3
+    toward_target = baseline + [_make_landmarks(iris_offset_x=0.05)] * 5
+    assert cv_engine.check_gaze_at_target(toward_target, target_x=1.0, target_y=0.0) is True
+
+
+def test_check_gaze_at_target_fails_for_wrong_direction():
+    baseline = [_make_landmarks()] * 3
+    toward_right = baseline + [_make_landmarks(iris_offset_x=0.05)] * 5
+    assert cv_engine.check_gaze_at_target(toward_right, target_x=-1.0, target_y=0.0) is False
+
+
+def test_check_gaze_at_target_fails_for_fixed_stare():
+    # Never moves from an already-near-target position — must fail, since
+    # a replay/fixed stare shouldn't be able to pass every target.
+    fixed_stare = [_make_landmarks(iris_offset_x=0.05)] * 8
+    assert cv_engine.check_gaze_at_target(fixed_stare, target_x=1.0, target_y=0.0) is False
+
+
+def test_check_gaze_at_target_fails_with_too_few_frames():
+    assert cv_engine.check_gaze_at_target([_make_landmarks()], target_x=1.0, target_y=0.0) is False
+
+
+def test_check_gaze_at_target_fails_with_no_frames():
+    assert cv_engine.check_gaze_at_target([], target_x=1.0, target_y=0.0) is False
+
+
+# ── sessions.py: gaze sequence generation + late-reveal ────────────────────
+#
+# Targets are no longer pre-sampled up front (see reveal_gaze()'s
+# replay-resistance note): each index's position is chosen lazily on
+# first reveal and re-rolled on every subsequent reveal until it passes,
+# so a failed retry never shows the same spot twice. `last_revealed_target`
+# holds whatever was most recently revealed for each index.
+
+def test_create_gaze_session_has_n_dot_slots():
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    assert session["kind"] == "gaze"
+    assert session["dot_count"] == 3
+    assert session["last_revealed_target"] == [None, None, None]  # nothing revealed yet
+
+
+def test_create_gaze_session_default_is_enroll_count():
+    _, session = sessions.create_gaze_session(aadhaar="123")
+    assert session["dot_count"] == sessions.GAZE_ENROLL_DOT_COUNT == 3
+
+
+def test_create_gaze_session_join_count():
+    _, session = sessions.create_gaze_session(aadhaar="123", dot_count=sessions.GAZE_JOIN_DOT_COUNT)
+    assert session["dot_count"] == 2
+
+
+def test_full_sequence_never_exposed_at_once():
+    """The only way to learn a target is reveal_gaze() one index at a time —
+    nothing in the challenge-creation response exposes the sequence."""
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    # simulate the /enroll/gaze-challenge response shape: session_id + count only
+    challenge_response = {"session_id": session_id, "dot_count": session["dot_count"]}
+    assert "last_revealed_target" not in challenge_response
+    assert set(challenge_response.keys()) == {"session_id", "dot_count"}
+
+
+def test_reveal_gaze_returns_valid_pool_positions_and_records_them():
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    for i in range(3):
+        result = sessions.reveal_gaze(session_id, i)
+        assert "error" not in result
+        assert result["x"] in (-1.0, 0.0, 1.0)
+        assert result["y"] in (-1.0, 0.0, 1.0)
+        assert result["revealed_at"] is not None
+        # verification checks against exactly this stored value
+        assert session["last_revealed_target"][i] == (result["x"], result["y"])
+
+
+def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():
+    """Replay-resistance fix: a failed dot's retry must land on a
+    DIFFERENT position every time — never the one just shown — closing
+    the hole where an attacker who fails once could learn/replay a fixed
+    spot for that index."""
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=1)
+    previous = sessions.reveal_gaze(session_id, 0)
+    sessions.record_gaze_result(session, 0, False)  # failed — eligible for retry
+    for _ in range(10):
+        again = sessions.reveal_gaze(session_id, 0)
+        assert (again["x"], again["y"]) != (previous["x"], previous["y"])
+        sessions.record_gaze_result(session, 0, False)  # still failing, keep retrying
+        previous = again
+
+
+def test_reveal_gaze_keeps_position_fixed_once_passed():
+    """Once a dot has PASSED, its position is fixed in history — a later
+    reveal_gaze() call for that index (e.g. a stale client re-fetch) must
+    not re-roll it."""
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=1)
+    first = sessions.reveal_gaze(session_id, 0)
+    sessions.record_gaze_result(session, 0, True)  # passed — position now fixed
+    again = sessions.reveal_gaze(session_id, 0)
+    assert (again["x"], again["y"]) == (first["x"], first["y"])
+
+
+def test_reveal_gaze_invalid_session():
+    result = sessions.reveal_gaze("nope", 0)
+    assert result["error"] == "invalid_session"
+
+
+def test_reveal_gaze_invalid_index():
+    session_id, _ = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    result = sessions.reveal_gaze(session_id, 99)
+    assert result["error"] == "invalid_index"
+
+
+def test_reveal_gaze_rejects_non_gaze_session():
+    # An action-prompt session (create_session) is not a gaze session.
+    session_id, _ = sessions.create_session(aadhaar="123", prompt_count=3)
+    result = sessions.reveal_gaze(session_id, 0)
+    assert result["error"] == "invalid_session"
+
+
+def test_record_gaze_result_and_gaze_step_passed():
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=2)
+    assert sessions.gaze_step_passed(session) is False  # nothing recorded yet
+
+    sessions.record_gaze_result(session, 0, True)
+    assert sessions.gaze_step_passed(session) is False  # index 1 still pending
+
+    sessions.record_gaze_result(session, 1, True)
+    assert sessions.gaze_step_passed(session) is True
+
+
+def test_gaze_step_fails_if_any_dot_failed():
+    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=2)
+    sessions.record_gaze_result(session, 0, True)
+    sessions.record_gaze_result(session, 1, False)
+    assert sessions.gaze_step_passed(session) is False

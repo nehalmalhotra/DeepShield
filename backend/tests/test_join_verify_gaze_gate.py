@@ -1,0 +1,147 @@
+"""Integration test: /call/join-verify gated on a passed 2-dot gaze session.
+
+Guards the behavior change introduced with the gaze-following feature:
+join-verify must succeed once a referenced gaze session has passed every
+dot, and must fail with "gaze_check_failed" for any session that hasn't
+(missing, unknown, incomplete, or containing a failed dot).
+
+The gaze sessions here are seeded directly via sessions.create_gaze_session()
++ sessions.record_gaze_result() rather than driven through real CV frames,
+because the current cv_engine stub can't yet produce a genuine pass (see
+cv_engine.py's docstring note — extract_landmarks() doesn't emit iris
+landmarks 468-477 yet). That's the right boundary for this test anyway: the
+CV pass/fail math itself is already covered in test_gaze.py; this test is
+about the join-verify GATING logic end to end through the real endpoint.
+"""
+import pytest
+from fastapi.testclient import TestClient
+
+import api.main as m
+import sessions
+from auth_jwt import issue_token
+
+
+@pytest.fixture()
+def client():
+    return TestClient(m.app)
+
+
+def _passed_gaze_session(aadhaar, dot_count=2):
+    session_id, session = sessions.create_gaze_session(aadhaar=aadhaar, dot_count=dot_count)
+    for i in range(dot_count):
+        sessions.record_gaze_result(session, i, True)
+    return session_id
+
+
+def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
+    token = issue_token("111122223333")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    gaze_session_id = _passed_gaze_session("111122223333", dot_count=2)
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": gaze_session_id,
+    })
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert "call_token" in body and body["call_token"]
+
+
+def test_join_verify_fails_with_no_gaze_session_id(client):
+    token = issue_token("444455556666")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r = client.post("/call/join-verify", headers=headers, json={"frames": []})
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"
+    assert "call_token" not in body
+
+
+def test_join_verify_fails_with_unknown_gaze_session_id(client):
+    token = issue_token("121212121212")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": "does-not-exist",
+    })
+
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_fails_with_incomplete_gaze_session(client):
+    """Only one of two dots verified — gaze_step_passed() must still be False."""
+    token = issue_token("777788889999")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    session_id, session = sessions.create_gaze_session(aadhaar="777788889999", dot_count=2)
+    sessions.record_gaze_result(session, 0, True)
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": session_id,
+    })
+
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_fails_when_a_dot_failed(client):
+    token = issue_token("101010101010")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    session_id, session = sessions.create_gaze_session(aadhaar="101010101010", dot_count=2)
+    sessions.record_gaze_result(session, 0, True)
+    sessions.record_gaze_result(session, 1, False)
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": session_id,
+    })
+
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_fails_with_action_prompt_session_id(client):
+    """A regular (non-gaze) session id must not satisfy the gate."""
+    token = issue_token("131313131313")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    action_session_id, _ = sessions.create_session(aadhaar="131313131313", prompt_count=3)
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": action_session_id,
+    })
+
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_fails_with_expired_gaze_session(client):
+    token = issue_token("141414141414")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    gaze_session_id = _passed_gaze_session("141414141414", dot_count=2)
+    sessions.SESSIONS[gaze_session_id]["created"] -= sessions.SESSION_TIMEOUT_SECONDS + 1
+
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": gaze_session_id,
+    })
+
+    body = r.json()
+    assert body["ok"] is False
+    assert body["detail"] == "gaze_check_failed"

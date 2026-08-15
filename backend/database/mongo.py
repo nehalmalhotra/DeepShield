@@ -42,6 +42,7 @@ if MongoClient is None:
     print("WARNING: pymongo not installed — using in-memory store (data will NOT persist)",
           file=sys.stderr)
     users_collection = _InMemoryCollection()
+    print("STARTUP: user store = in-memory (pymongo not installed)")
 else:
     try:
         client = MongoClient("mongodb://localhost:27017/",
@@ -49,7 +50,9 @@ else:
         client.admin.command("ping")
         db = client["deepshield"]
         users_collection = db["users"]
+        print("STARTUP: user store = MongoDB (mongodb://localhost:27017/deepshield)")
     except Exception:
         print("WARNING: MongoDB unreachable — using in-memory store (data will NOT persist)",
               file=sys.stderr)
         users_collection = _InMemoryCollection()
+        print("STARTUP: user store = in-memory (MongoDB unreachable)")

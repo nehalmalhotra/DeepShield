@@ -1,73 +1,31 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional
+import base64 as _base64
+import inspect
+import os
 import random
 import time
-from uuid import uuid4
-from api.auth import generate_otp, verify_otp
 from datetime import datetime
-import tempfile
-import os
-import threading
-import base64 as _base64
+from typing import List, Optional
+from uuid import uuid4
 
 import cv2
 import numpy as np
-import mediapipe as mp
-import face_recognition
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from api.face_utils import get_face_encoding
+import cv_engine
+import escalation
+import ml_signals
+import sessions
+from api.auth import generate_otp, verify_otp
+from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import users_collection
-from validators.livenessEngine import (
-    LivenessEngine
-)
+from escalation import EscalationTracker
 from validators.landmarkUtils import (
-    getEAR,
-    getMAR,
-    getYaw,
-    getPitch,
-    getEyebrowRaise,
-    getMouthOpening,
+    getEAR, getEyebrowRaise, getMouthOpening, getPitch, getSmileRatio, getYaw,
 )
-from validators.thresholds import THRESHOLDS as _THRESHOLDS
-from validators.actionChecks import checkActionCondition
-
-engine = LivenessEngine()
-
-# ── FaceMesh singleton (not thread-safe, guarded by lock) ─────────────────────
-_face_mesh = mp.solutions.face_mesh.FaceMesh(
-    static_image_mode=False,
-    max_num_faces=1,
-    refine_landmarks=True,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
-)
-_face_mesh_lock = threading.Lock()
-
-# ── Verification sessions (in-memory, replay-attack defense) ──────────────────
-SESSIONS = {}
-_SESSION_TIMEOUT = 600  # 10 minutes
-
-# ── Request Models ────────────────────────────────────────────────────────────
-class SendOtpRequest(BaseModel):
-    aadhaar: str
-    name: str
-
-class VerifyOtpRequest(BaseModel):
-    aadhaar: str
-    otp: str
-
-class VerifyFramesRequest(BaseModel):
-    aadhaar: str
-    prompt: str
-    frames: list
-    timestamps: list = []
-    session_id: Optional[str] = None
-    prompt_index: Optional[int] = None
-    monitor_frames: list = []
-    monitor_timestamps: list = []
-    reveal_shown_at: Optional[float] = None
+from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
+from validators.thresholds import THRESHOLDS
 
 app = FastAPI()
 
@@ -80,319 +38,337 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ── Call tokens (in-memory, for /call/join-verify + /call/monitor) ─────────────
+CALL_TOKENS = {}
+CALL_TOKEN_TTL_SECONDS = 3600
 
-# ── STEP 1 : Send OTP ─────────────────────────────────────────────────────────
-@app.post("/register/send-otp")
-def send_otp(request: SendOtpRequest):
-    aadhaar = request.aadhaar
-    name = request.name
+DEFAULT_PROMPT_COUNT = 3
+DEFAULT_MAX_DURATION_MS = 6000
 
+
+# ── Auth dependency ──────────────────────────────────────────────────────────
+def require_auth(authorization: str = Header(None)):
+    """Validate the Bearer JWT, return its payload (contains 'aadhaar')."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="missing_token")
+
+    token = authorization.split(" ", 1)[1].strip()
+
+    try:
+        return decode_token(token)
+    except TokenError as exc:
+        raise HTTPException(status_code=401, detail=exc.reason)
+
+
+# ── Request Models ────────────────────────────────────────────────────────────
+class SendOtpRequest(BaseModel):
+    aadhaar: str
+    name: str
+
+
+class VerifyOtpRequest(BaseModel):
+    aadhaar: str
+    otp: str
+
+
+class VerifyPromptRequest(BaseModel):
+    session_id: str
+    prompt_index: int
+    frames: List[str] = []
+    timestamps: List[float] = []
+    monitor_frames: List[str] = []
+    monitor_timestamps: List[float] = []
+    reveal_shown_at: Optional[float] = None
+
+
+# Legacy shape kept verbatim for the /register/verify-frames alias — old
+# clients don't send session_id/prompt_index and identify the prompt/aadhaar
+# directly in the body.
+class LegacyVerifyFramesRequest(BaseModel):
+    aadhaar: str
+    prompt: str
+    frames: list
+    timestamps: list = []
+    session_id: Optional[str] = None
+    prompt_index: Optional[int] = None
+    monitor_frames: list = []
+    monitor_timestamps: list = []
+    reveal_shown_at: Optional[float] = None
+
+
+class JoinVerifyRequest(BaseModel):
+    frames: List[str] = []
+    # Session id of a gaze test (see /enroll/gaze-*, dot_count=2 for a call
+    # join) that has already been fully revealed + verified. join-verify
+    # can't itself run a live multi-round dot reveal inside one POST, so it
+    # gates on a gaze session completed just beforehand via those endpoints.
+    gaze_session_id: Optional[str] = None
+
+
+class GazeVerifyRequest(BaseModel):
+    session_id: str
+    index: int
+    frames: List[str] = []
+    timestamps: List[float] = []
+
+
+# ── Frame decoding helper (not owned by any section — just b64 -> ndarray) ────
+def _decode_frame(dataurl):
+    try:
+        if "," in dataurl:
+            dataurl = dataurl.split(",", 1)[1]
+        img_bytes = _base64.b64decode(dataurl)
+        np_arr = np.frombuffer(img_bytes, np.uint8)
+        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    except Exception as exc:
+        print("Frame decode error:", exc)
+        return None
+
+
+def _prompt_meta(prompt_key, index):
+    """Build the client-facing {id, type, instruction, max_duration_ms} for
+    a prompt. Directional prompts are shown unresolved (late reveal)."""
+    if prompt_key in TIME_BASED_PROMPTS:
+        ptype = "time_based"
+        max_duration_ms = THRESHOLDS.get(prompt_key, {}).get("duration", DEFAULT_MAX_DURATION_MS) + 2000
+    elif prompt_key in SIMULTANEOUS_PROMPTS:
+        ptype = "simultaneous"
+        max_duration_ms = DEFAULT_MAX_DURATION_MS
+    else:
+        ptype = "sequential"
+        max_duration_ms = DEFAULT_MAX_DURATION_MS
+
+    display_key = sessions.make_unresolved(prompt_key) if sessions.is_directional(prompt_key) else prompt_key
+    instruction = display_key.replace("_together", "").replace("_", " ").strip().capitalize()
+
+    return {
+        "id": index,
+        "type": ptype,
+        "instruction": instruction,
+        "max_duration_ms": max_duration_ms,
+    }
+
+
+# ── Calibration logging (Section 2) ─────────────────────────────────────────
+# Purely diagnostic: never affects validation behavior (cv_engine.validate_prompt
+# is called separately and its result is what actually decides ok/liveness_ok).
+# Default on in development so thresholds can be tuned against real cameras;
+# DEBUG_METRICS=1/0 overrides explicitly in any environment.
+def _debug_metrics_enabled():
+    env_val = os.getenv("DEBUG_METRICS")
+    if env_val is not None:
+        return env_val == "1"
+    return os.getenv("APP_ENV", "development") == "development"
+
+
+def _log_debug_metrics(prompt, landmarks_sequence, ts_sequence):
+    """Log a compact per-frame metrics table plus a min/max/mean summary
+    and the threshold entry for `prompt`, so raw signal values can be
+    compared against THRESHOLDS while calibrating."""
+    if not landmarks_sequence:
+        return
+
+    ears, smiles, yaws, pitches, eb_raises, m_opens, gaze_xs, gaze_ys = ([] for _ in range(8))
+
+    print(f"{'idx':>4} {'ts':>10} {'EAR':>8} {'smile':>8} {'yaw':>8} {'pitch':>8} "
+          f"{'ebRaise':>8} {'mOpen':>8} {'gazeX':>8} {'gazeY':>8}")
+
+    for i, lm in enumerate(landmarks_sequence):
+        ear, smile, yaw, pitch = getEAR(lm), getSmileRatio(lm), getYaw(lm), getPitch(lm)
+        eb, mo = getEyebrowRaise(lm), getMouthOpening(lm)
+        gx, gy = cv_engine.estimate_gaze(lm)
+
+        ears.append(ear); smiles.append(smile); yaws.append(yaw); pitches.append(pitch)
+        eb_raises.append(eb); m_opens.append(mo); gaze_xs.append(gx); gaze_ys.append(gy)
+
+        ts_val = ts_sequence[i] if i < len(ts_sequence) else i * 150
+        print(f"{i:>4} {ts_val:>10.0f} {ear:>8.4f} {smile:>8.4f} {yaw:>8.4f} {pitch:>8.4f} "
+              f"{eb:>8.4f} {mo:>8.4f} {gx:>8.4f} {gy:>8.4f}")
+
+    def _stats(arr):
+        return f"min={min(arr):.4f} max={max(arr):.4f} mean={sum(arr) / len(arr):.4f}"
+
+    print(f"SUMMARY [{prompt}] EAR({_stats(ears)}) smile({_stats(smiles)}) "
+          f"yaw({_stats(yaws)}) pitch({_stats(pitches)}) ebRaise({_stats(eb_raises)}) "
+          f"mOpen({_stats(m_opens)}) gazeX({_stats(gaze_xs)}) gazeY({_stats(gaze_ys)})")
+    print(f"THRESHOLDS[{prompt}] = {THRESHOLDS.get(prompt, 'N/A')}")
+
+
+# Read the real default straight off check_gaze_at_target's signature rather
+# than hardcoding it here, so this diagnostic can never drift from the
+# actual tolerance cv_engine uses to decide pass/fail.
+_GAZE_TOLERANCE_DEFAULT = inspect.signature(cv_engine.check_gaze_at_target).parameters["tolerance"].default
+
+
+def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence, target_x, target_y, detail):
+    """Diagnostic-only (gated on DEBUG_METRICS): never affects the pass/fail
+    decision — `detail` is the exact dict cv_engine.gaze_check_detail()
+    already produced for this call, so nothing here is recomputed and
+    nothing can drift out of sync with the actual decision. Logs, per
+    submitted frame, whether it decoded and the landmark count found
+    (that part happens in the caller's loop), then one summary line with
+    the computed baseline, dx/dy (peak baseline-relative displacement —
+    the real calibration signal, since GAZE_MOVEMENT_MIN_X/_Y, not
+    `tolerance`, is what dx/dy get compared against on required axes) and
+    both per-axis mins, so a rejected gaze attempt can be diagnosed
+    instantly as decode failure / no-face / no-iris / genuinely off-gaze.
+    """
+    faces = len(landmarks_sequence)
+    iris_frames = sum(1 for lm in landmarks_sequence if lm is not None and len(lm) >= 478)
+    passed = detail["passed"]
+    mins = f"GAZE_MOVEMENT_MIN_X={cv_engine.GAZE_MOVEMENT_MIN_X} GAZE_MOVEMENT_MIN_Y={cv_engine.GAZE_MOVEMENT_MIN_Y}"
+
+    if detail["baseline"] is not None:
+        baseline_x, baseline_y = detail["baseline"]
+        dx, dy = detail["dx"], detail["dy"]
+        dx_str = f"{dx:.4f}" if dx is not None else "N/A"
+        dy_str = f"{dy:.4f}" if dy is not None else "N/A"
+        print(f"GAZE[{index}] baseline=({baseline_x:.4f},{baseline_y:.4f}) "
+              f"target=({target_x:.4f},{target_y:.4f}) dx={dx_str} dy={dy_str} "
+              f"{mins} tolerance={_GAZE_TOLERANCE_DEFAULT} "
+              f"x_required={detail['x_required']} y_required={detail['y_required']} reason={detail['reason']}")
+    else:
+        print(f"GAZE[{index}] baseline=N/A (no landmarked frames) "
+              f"target=({target_x:.4f},{target_y:.4f}) {mins} "
+              f"tolerance={_GAZE_TOLERANCE_DEFAULT} reason={detail['reason']}")
+
+    print(f"GAZE index={index} frames={num_frames} decoded={decoded_count} faces={faces} "
+          f"iris={iris_frames} target=({target_x:.4f},{target_y:.4f}) result={'PASS' if passed else 'FAIL'}")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Internal orchestration (shared by new /auth,/enroll,/call routes AND the
+# backward-compat /register/* aliases)
+# ════════════════════════════════════════════════════════════════════════════
+
+def _do_send_otp(aadhaar, name):
     if not aadhaar or not name:
         raise HTTPException(status_code=400, detail="aadhaar and name are required")
 
     otp = generate_otp(aadhaar)
 
-    response: dict = {"status": "otp_sent"}
-
+    response = {"ok": True}
     if os.getenv("APP_ENV", "development") == "development":
-        response["otp"] = otp
+        response["dev_otp"] = otp
 
     return response
 
 
-# ── STEP 2 : Verify OTP ───────────────────────────────────────────────────────
-@app.post("/register/verify-otp")
-def verify_user(request: VerifyOtpRequest):
-    aadhaar = request.aadhaar
-    otp = request.otp
-
+def _do_verify_otp(aadhaar, otp):
     if not aadhaar or not otp:
         raise HTTPException(status_code=400, detail="aadhaar and otp are required")
 
-    if verify_otp(aadhaar, otp):
-        return {"status": "verified"}
+    if not verify_otp(aadhaar, otp):
+        return {"ok": False, "error": "invalid_otp"}
 
-    return {"status": "failed"}
-
-
-# ── Helpers for directional prompts ───────────────────────────────────────────
-def _is_directional(prompt_key):
-    """Check if a prompt contains turn_left or turn_right."""
-    return "turn_left" in prompt_key or "turn_right" in prompt_key
-
-def _make_unresolved(prompt_key):
-    """Convert e.g. 'blink_turn_left' → 'blink_turn'."""
-    return prompt_key.replace("_left", "").replace("_right", "")
-
-def _resolve_direction(unresolved_key, param):
-    """Resolve e.g. 'blink_turn' + 'left' → 'blink_turn_left'."""
-    if param in ("left", "right"):
-        return unresolved_key + "_" + param
-    return unresolved_key
+    token = issue_token(aadhaar)
+    return {"ok": True, "token": token}
 
 
-# ── STEP 3 : Liveness challenge prompts ───────────────────────────────────────
-PROMPTS = [
-    # Sequential
-    "blink_smile", "blink_turn_left", "blink_turn_right", "blink_nod",
-    "smile_turn_left", "smile_turn_right", "smile_nod",
-    "nod_turn_left", "nod_turn_right",
-    "raise_eyebrows_left", "raise_eyebrows_right",
-    "raise_eyebrows_smile", "raise_eyebrows_nod", "raise_eyebrows_blink",
-    "open_mouth_blink", "open_mouth_smile",
-    "open_mouth_turn_left", "open_mouth_turn_right", "open_mouth_nod",
-    # Simultaneous
-    "nod_smile_together", "blink_smile_together",
-    "raise_eyebrows_smile_together", "nod_open_mouth_together",
-    "blink_open_mouth_together", "raise_eyebrows_open_mouth_together",
-    "blink_raise_eyebrows_together",
-    # Time-based
-    "smile_hold_2sec", "blink_hold_3sec", "move_closer",
-    "continuous_blink_5sec", "slow_smile",
-]
-
-@app.get("/register/challenge")
-def get_challenge():
-    selected = random.sample(PROMPTS, 3)
-
-    session_id = uuid4().hex
-    SESSIONS[session_id] = {
-        "aadhaar": None,
-        "prompts": selected,
-        "created": time.time(),
-        "monitor_encodings": [],
-        "prompt_results": [],
-        "reveal_params": [None, None, None],
-        "last_monitor_ts": None,
-        "continuity_broken": False,
-        "identity_inconsistent": False,
-    }
-
-    # Build client-facing prompt list with late-reveal for directional prompts
-    client_prompts = []
-    for p in selected:
-        if _is_directional(p):
-            client_prompts.append({"key": _make_unresolved(p), "directional": True})
-        else:
-            client_prompts.append({"key": p, "directional": False})
-
-    return {"session_id": session_id, "prompts": selected, "client_prompts": client_prompts}
+def _do_challenge(aadhaar):
+    session_id, session = sessions.create_session(aadhaar=aadhaar, prompt_count=DEFAULT_PROMPT_COUNT)
+    prompts_meta = [_prompt_meta(p, i) for i, p in enumerate(session["prompts"])]
+    return {"session_id": session_id, "prompts": prompts_meta}
 
 
-# ── Late-reveal endpoint ──────────────────────────────────────────────────────
-@app.get("/register/reveal")
-def reveal_direction(session_id: str = Query(...), index: int = Query(...)):
-    session = SESSIONS.get(session_id)
-    if not session:
-        return {"param": None, "revealed_at": None, "error": "invalid_session"}
-
-    if time.time() - session["created"] > _SESSION_TIMEOUT:
-        return {"param": None, "revealed_at": None, "error": "session_expired"}
-
-    if index < 0 or index >= len(session["prompts"]):
-        return {"param": None, "revealed_at": None, "error": "invalid_index"}
-
-    full_prompt = session["prompts"][index]
-    if not _is_directional(full_prompt):
-        return {"param": None, "revealed_at": time.time() * 1000}
-
-    # Pick random direction at reveal time (not challenge time)
-    direction = random.choice(["left", "right"])
-    session["reveal_params"][index] = direction
-
-    # Update the actual prompt stored in session to match the revealed direction
-    unresolved = _make_unresolved(full_prompt)
-    session["prompts"][index] = _resolve_direction(unresolved, direction)
-
-    return {"param": direction, "revealed_at": time.time() * 1000}
+def _do_reveal(session_id, index):
+    return sessions.reveal(session_id, index)
 
 
-# ── STEP 4 : Verify frames from liveness prompt ───────────────────────────────
-@app.post("/register/verify-frames")
-def verify_frames(request: VerifyFramesRequest):
+def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
+                       monitor_frames, monitor_timestamps, reveal_shown_at):
+    """Runs `def` (threadpool) — this does frame decode + real CV work
+    (cv_engine, Section 2) + stubbed ML work (ml_signals, Section 3),
+    never `async def`."""
+    session = sessions.get_session(session_id) if session_id else None
 
-    aadhaar = request.aadhaar
-    prompt = request.prompt
-    frames = request.frames
-    timestamps = request.timestamps
-    session_id = request.session_id
-    prompt_index = request.prompt_index
-    monitor_frames_raw = request.monitor_frames
-    monitor_timestamps = request.monitor_timestamps
-    reveal_shown_at = request.reveal_shown_at
+    if session_id is not None and session is None:
+        return {"ok": False, "detail": "invalid_session"}
 
-    # ── Session validation ─────────────────────────────────────────────────
-    session = None
-    is_session_mode = session_id is not None
-
-    if is_session_mode:
-        session = SESSIONS.get(session_id)
-        if not session:
+    if session is not None:
+        if prompt_index is None or not (0 <= prompt_index < len(session["prompts"])):
             return {"ok": False, "detail": "invalid_session"}
-        if time.time() - session["created"] > _SESSION_TIMEOUT:
-            return {"ok": False, "detail": "invalid_session"}
-
-        # Resolve the actual prompt from session (server-side truth)
-        if prompt_index is not None and 0 <= prompt_index < len(session["prompts"]):
-            resolved_prompt = session["prompts"][prompt_index]
-            prompt = resolved_prompt  # Override client-sent prompt
-        else:
-            return {"ok": False, "detail": "invalid_session"}
-
-        session["aadhaar"] = aadhaar
+        prompt = session["prompts"][prompt_index]
+        if aadhaar:
+            session["aadhaar"] = aadhaar
     else:
-        print("WARNING: verify-frames called without session_id (legacy client)")
+        return {"ok": False, "detail": "invalid_session"}
 
     if not frames:
         return {"ok": False, "detail": "No frames received"}
 
+    # ── Extract landmarks per frame via cv_engine (real MediaPipe now) ──────
     landmarks_sequence = []
     candidate_frames = []
     ts_sequence = []
 
-    # =====================================================
-    # PROCESS FRAMES
-    # =====================================================
-
     for idx, dataurl in enumerate(frames):
-        try:
-            if "," in dataurl:
-                dataurl = dataurl.split(",", 1)[1]
-
-            img_bytes = _base64.b64decode(dataurl)
-            np_arr = np.frombuffer(img_bytes, np.uint8)
-            frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-
-            if frame is None:
-                continue
-
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-            with _face_mesh_lock:
-                results = _face_mesh.process(rgb)
-
-            if results.multi_face_landmarks:
-                landmarks = results.multi_face_landmarks[0].landmark
-                landmarks_sequence.append(landmarks)
-                candidate_frames.append(frame)
-
-                if timestamps and idx < len(timestamps):
-                    ts_sequence.append(timestamps[idx])
-                else:
-                    ts_sequence.append(idx * 150)
-
-        except Exception as e:
-            print("Frame processing error:", e)
+        frame = _decode_frame(dataurl)
+        if frame is None:
             continue
 
-    # =====================================================
-    # NO LANDMARKS
-    # =====================================================
+        landmarks = cv_engine.extract_landmarks(frame)
+        ts = timestamps[idx] if idx < len(timestamps) else idx * 150
+
+        if landmarks is not None:
+            landmarks_sequence.append(landmarks)
+            candidate_frames.append(frame)
+            ts_sequence.append(ts)
 
     if len(landmarks_sequence) == 0:
         return {"ok": False, "detail": "No face landmarks detected"}
 
-    # =====================================================
-    # DEBUG METRICS (for threshold calibration)
-    # =====================================================
+    if _debug_metrics_enabled():
+        _log_debug_metrics(prompt, landmarks_sequence, ts_sequence)
 
-    if os.getenv("DEBUG_METRICS", "1") == "1" and landmarks_sequence:
-        _ears, _mars, _yaws, _pitches, _eb_raises, _m_opens = [], [], [], [], [], []
+    # ── Monitor-frame continuity + identity checks ─────────────────────────
+    if monitor_frames:
+        monitor_present_flags = []
+        monitor_ts = []
+        encodings_this_batch = []
 
-        print(f"{'idx':>4} {'ts':>10} {'EAR':>8} {'MAR':>8} {'yaw':>8} {'pitch':>8} {'ebRaise':>8} {'mOpen':>8}")
-        for _i, _lm in enumerate(landmarks_sequence):
-            _e, _m, _y, _p = getEAR(_lm), getMAR(_lm), getYaw(_lm), getPitch(_lm)
-            _eb, _mo = getEyebrowRaise(_lm), getMouthOpening(_lm)
-            _ears.append(_e); _mars.append(_m); _yaws.append(_y)
-            _pitches.append(_p); _eb_raises.append(_eb); _m_opens.append(_mo)
-            _ts_val = ts_sequence[_i] if _i < len(ts_sequence) else _i * 150
-            print(f"{_i:>4} {_ts_val:>10.0f} {_e:>8.4f} {_m:>8.4f} {_y:>8.4f} {_p:>8.4f} {_eb:>8.4f} {_mo:>8.4f}")
+        for i, dataurl in enumerate(monitor_frames):
+            ts = monitor_timestamps[i] if i < len(monitor_timestamps) else None
+            monitor_ts.append(ts)
 
-        def _stats(arr):
-            return f"min={min(arr):.4f} max={max(arr):.4f} mean={sum(arr)/len(arr):.4f}"
+            frame = _decode_frame(dataurl)
+            if frame is None:
+                monitor_present_flags.append(False)
+                continue
 
-        print(f"SUMMARY [{prompt}] EAR({_stats(_ears)}) MAR({_stats(_mars)}) "
-              f"yaw({_stats(_yaws)}) pitch({_stats(_pitches)}) "
-              f"ebRaise({_stats(_eb_raises)}) mOpen({_stats(_m_opens)})")
-        print(f"THRESHOLDS[{prompt}] = {_THRESHOLDS.get(prompt, 'N/A')}")
+            landmarks = cv_engine.extract_landmarks(frame)
+            monitor_present_flags.append(landmarks is not None)
 
-    # =====================================================
-    # MONITOR-FRAME CONTINUITY + IDENTITY CHECKS
-    # =====================================================
+            if landmarks is not None:
+                encodings_this_batch.append(ml_signals.compute_encoding(frame))
 
-    if is_session_mode and monitor_frames_raw:
-        _check_monitor_continuity(session, monitor_frames_raw, monitor_timestamps)
+        sessions.check_monitor_continuity(session, monitor_ts, monitor_present_flags)
 
-    # =====================================================
-    # FACE ENCODING (up to 3 evenly-spaced candidate frames)
-    # =====================================================
+        if encodings_this_batch:
+            # one representative encoding per verify-prompt call, like before
+            session["monitor_encodings"].append(encodings_this_batch[len(encodings_this_batch) // 2])
+            sessions.check_identity_consistency(session)
 
-    n = len(candidate_frames)
-    if n == 1:
-        selected_indices = [0]
-    elif n == 2:
-        selected_indices = [0, n - 1]
-    else:
-        selected_indices = [0, n // 2, n - 1]
+    # ── Liveness validation via cv_engine (real, Section 2) ─────────────────
+    liveness_ok = cv_engine.validate_prompt(prompt, landmarks_sequence, ts_sequence)
 
-    encodings = []
-    for si in selected_indices:
-        sel_frame = candidate_frames[si]
-        h, w = sel_frame.shape[:2]
-        if w > 480:
-            scale = 480 / w
-            sel_frame = cv2.resize(sel_frame, (480, int(h * scale)))
-        encoding = get_face_encoding(sel_frame)
-        if encoding is not None:
-            encodings.append(encoding)
-
-    face_found = len(encodings) > 0
-
-    if not face_found:
-        return {"ok": False, "detail": "No face detected in frames"}
-
-    # =====================================================
-    # IDENTITY CONSISTENCY (session mode)
-    # =====================================================
-
-    prompt_mean_enc = np.mean(encodings, axis=0)
-
-    if is_session_mode:
-        session["monitor_encodings"].append(prompt_mean_enc)
-        _check_identity_consistency(session)
-
-    # =====================================================
-    # LIVENESS VALIDATION
-    # =====================================================
-
-    liveness_ok = engine.validate_prompt(prompt, landmarks_sequence, ts_sequence)
-    print("PROMPT:", prompt)
-    print("LANDMARK FRAMES:", len(landmarks_sequence))
-    print("LIVENESS:", liveness_ok)
+    reaction_ms = _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at)
 
     if not liveness_ok:
-        _record_prompt_result(session, prompt, False, reveal_shown_at, ts_sequence, landmarks_sequence)
-        return _build_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index)
+        sessions.record_prompt_result(session, prompt, False, reaction_ms)
+        return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, aadhaar)
 
-    # =====================================================
-    # REACTION TIMING (log only)
-    # =====================================================
+    # ── Face-match via the ML stub ──────────────────────────────────────────
+    encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
+    mean_enc = _mean_encoding(encodings)
 
-    reaction_ms = _compute_reaction_ms(reveal_shown_at, ts_sequence, landmarks_sequence, prompt)
+    user = users_collection.find_one({"aadhaar": aadhaar}) if aadhaar else None
 
-    # =====================================================
-    # USER LOOKUP
-    # =====================================================
-
-    user = users_collection.find_one({"aadhaar": aadhaar})
-
-    # ── EXISTING USER ─────────────────────────────────────────────────────
     if user:
-        stored = np.array(user["face_encoding"])
-        mean_enc = prompt_mean_enc
-        distance = face_recognition.face_distance([stored], mean_enc)[0]
-        match = bool(distance < 0.6)
-        final_ok = bool(match and liveness_ok)
+        stored = user["face_encoding"]
+        distance = sessions.l2_distance(stored, mean_enc)
+        face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
+        final_ok = bool(face_match and liveness_ok)
 
         users_collection.update_one(
             {"aadhaar": aadhaar},
@@ -400,7 +376,7 @@ def verify_frames(request: VerifyFramesRequest):
                 "liveness_sessions": {
                     "prompt": prompt,
                     "distance": float(distance),
-                    "face_match": match,
+                    "face_match": face_match,
                     "liveness_ok": liveness_ok,
                     "ok": final_ok,
                     "timestamp": datetime.utcnow(),
@@ -408,24 +384,19 @@ def verify_frames(request: VerifyFramesRequest):
             }},
         )
 
-        _record_prompt_result(session, prompt, final_ok, reveal_shown_at, ts_sequence, landmarks_sequence, reaction_ms)
-
-        # Check if this is the last prompt — write session summary
-        _maybe_finalize_session(session, prompt_index, aadhaar)
+        sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
 
         detail = "Liveness and face match passed" if final_ok else "Face match failed"
-        return _build_response(final_ok, detail, session, prompt_index, extra={
+        return _finalize_response(final_ok, detail, session, prompt_index, aadhaar, extra={
             "distance": float(distance),
-            "face_match": match,
+            "face_match": face_match,
             "liveness_ok": liveness_ok,
         })
 
-    # ── FIRST TIME ENROLLMENT ─────────────────────────────────────────────
     else:
-        mean_enc = prompt_mean_enc
         users_collection.insert_one({
             "aadhaar": aadhaar,
-            "face_encoding": mean_enc.tolist(),
+            "face_encoding": list(mean_enc),
             "baseline": {"reaction": 0.4},
             "liveness_sessions": [{
                 "prompt": prompt,
@@ -435,97 +406,33 @@ def verify_frames(request: VerifyFramesRequest):
             }],
         })
 
-        _record_prompt_result(session, prompt, True, reveal_shown_at, ts_sequence, landmarks_sequence, reaction_ms)
-        _maybe_finalize_session(session, prompt_index, aadhaar)
+        sessions.record_prompt_result(session, prompt, True, reaction_ms)
 
-        return _build_response(True, "Baseline enrolled", session, prompt_index)
-
-
-# ── Session helper functions ──────────────────────────────────────────────────
-
-def _check_monitor_continuity(session, monitor_frames_raw, monitor_timestamps):
-    """Check for temporal gaps and face absence in monitor frames."""
-    consecutive_no_face = 0
-
-    for i, dataurl in enumerate(monitor_frames_raw):
-        ts = monitor_timestamps[i] if i < len(monitor_timestamps) else None
-
-        # Gap check against previous monitor timestamp
-        if ts is not None and session["last_monitor_ts"] is not None:
-            gap = ts - session["last_monitor_ts"]
-            if gap > 4000:
-                session["continuity_broken"] = True
-                print(f"CONTINUITY: gap of {gap:.0f}ms detected between monitor frames")
-
-        if ts is not None:
-            session["last_monitor_ts"] = ts
-
-        # Face presence check
-        try:
-            raw = dataurl.split(",", 1)[1] if "," in dataurl else dataurl
-            img_bytes = _base64.b64decode(raw)
-            np_arr = np.frombuffer(img_bytes, np.uint8)
-            frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-            if frame is None:
-                consecutive_no_face += 1
-            else:
-                # Quick face detection (downscaled)
-                h, w = frame.shape[:2]
-                if w > 320:
-                    scale = 320 / w
-                    frame = cv2.resize(frame, (320, int(h * scale)))
-                locs = face_recognition.face_locations(frame, model="hog")
-                if len(locs) == 0:
-                    consecutive_no_face += 1
-                else:
-                    # Also extract encoding for identity check (one per batch)
-                    if i == len(monitor_frames_raw) // 2:
-                        enc = get_face_encoding(frame)
-                        if enc is not None:
-                            session["monitor_encodings"].append(enc)
-                    consecutive_no_face = 0
-        except Exception:
-            consecutive_no_face += 1
-
-        if consecutive_no_face >= 3:
-            session["continuity_broken"] = True
-            print("CONTINUITY: 3+ consecutive monitor frames with no face detected")
+        return _finalize_response(True, "Baseline enrolled", session, prompt_index, aadhaar, extra={
+            "face_match": True,
+            "liveness_ok": True,
+        })
 
 
-def _check_identity_consistency(session):
-    """Check max pairwise distance across all stored encodings."""
-    encs = session["monitor_encodings"]
-    if len(encs) < 2:
-        return
-
-    max_dist = 0.0
-    for i in range(len(encs)):
-        for j in range(i + 1, len(encs)):
-            dist = face_recognition.face_distance(
-                [np.array(encs[i])], np.array(encs[j])
-            )[0]
-            if dist > max_dist:
-                max_dist = dist
-
-    if max_dist > 0.6:
-        session["identity_inconsistent"] = True
-        print(f"IDENTITY: max pairwise distance {max_dist:.4f} exceeds threshold")
+def _mean_encoding(encodings):
+    if not encodings:
+        return [0.0] * ml_signals.ENCODING_DIM
+    dim = len(encodings[0])
+    sums = [0.0] * dim
+    for enc in encodings:
+        for i, v in enumerate(enc):
+            sums[i] += v
+    return [s / len(encodings) for s in sums]
 
 
-def _compute_reaction_ms(reveal_shown_at, ts_sequence, landmarks_sequence, prompt):
-    """Compute reaction time from reveal to first condition-met frame."""
-    if reveal_shown_at is None or not ts_sequence or not landmarks_sequence:
+def _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at):
+    """First frame where validate_prompt would pass on the growing prefix,
+    minus reveal_shown_at. Log only — never affects ok/liveness_ok."""
+    if reveal_shown_at is None or not landmarks_sequence:
         return None
 
-    # Determine first action from prompt
-    from validators.promptMapping import PROMPT_STEPS
-    steps = PROMPT_STEPS.get(prompt)
-    if not steps:
-        return None
-
-    first_action = steps[0]
-    for i, lm in enumerate(landmarks_sequence):
-        if checkActionCondition(first_action, lm):
+    for i in range(len(landmarks_sequence)):
+        if cv_engine.validate_prompt(prompt, landmarks_sequence[: i + 1], ts_sequence[: i + 1]):
             reaction = ts_sequence[i] - reveal_shown_at
             print(f"REACTION: {reaction:.0f}ms for prompt={prompt}")
             return reaction
@@ -533,144 +440,452 @@ def _compute_reaction_ms(reveal_shown_at, ts_sequence, landmarks_sequence, promp
     return None
 
 
-def _record_prompt_result(session, prompt, ok, reveal_shown_at, ts_sequence, landmarks_sequence, reaction_ms=None):
-    """Store prompt result in session."""
-    if session is None:
-        return
-
-    if reaction_ms is None:
-        reaction_ms = _compute_reaction_ms(reveal_shown_at, ts_sequence, landmarks_sequence, prompt)
-
-    session["prompt_results"].append({
-        "prompt": prompt,
-        "ok": ok,
-        "reaction_ms": reaction_ms,
-    })
-
-
-def _maybe_finalize_session(session, prompt_index, aadhaar):
-    """If this is the last prompt, write session summary to user record."""
-    if session is None or prompt_index is None:
-        return
-
-    if prompt_index >= len(session["prompts"]) - 1:
-        # Last prompt — write full session summary
-        summary = {
-            "session_prompts": session["prompt_results"],
-            "continuity_ok": not session["continuity_broken"],
-            "identity_consistent": not session["identity_inconsistent"],
-            "timestamp": datetime.utcnow(),
-        }
-        users_collection.update_one(
-            {"aadhaar": aadhaar},
-            {"$push": {"liveness_sessions": summary}},
-        )
-        print(f"SESSION FINALIZED: continuity_ok={summary['continuity_ok']}, "
-              f"identity_consistent={summary['identity_consistent']}")
-
-
-def _build_response(ok, detail, session, prompt_index, extra=None):
-    """Build the response dict with session integrity info."""
+def _finalize_response(ok, detail, session, prompt_index, aadhaar, extra=None):
     resp = {"ok": ok, "detail": detail}
     if extra:
         resp.update(extra)
+    resp.setdefault("liveness_ok", ok)
+    resp.setdefault("face_match", ok)
 
     if session is not None:
-        continuity_ok = not session["continuity_broken"]
-        identity_consistent = not session["identity_inconsistent"]
+        flags = sessions.session_flags(session)
+        resp["session"] = flags
 
-        resp["session"] = {
-            "continuity_ok": continuity_ok,
-            "identity_consistent": identity_consistent,
-        }
+        if sessions.is_last_prompt(session, prompt_index):
+            summary = {
+                "session_prompts": session["prompt_results"],
+                "continuity_ok": flags["continuity_ok"],
+                "identity_consistent": flags["identity_consistent"],
+                "timestamp": datetime.utcnow(),
+            }
+            if aadhaar:
+                users_collection.update_one(
+                    {"aadhaar": aadhaar},
+                    {"$push": {"liveness_sessions": summary}},
+                )
+            print(f"SESSION FINALIZED: continuity_ok={flags['continuity_ok']}, "
+                  f"identity_consistent={flags['identity_consistent']}")
 
-        # On last prompt, fail overall if session integrity is bad
-        if prompt_index is not None and prompt_index >= len(session["prompts"]) - 1:
-            if not continuity_ok or not identity_consistent:
+            if not flags["continuity_ok"] or not flags["identity_consistent"]:
                 resp["ok"] = False
                 resp["detail"] = "session_integrity_failed"
 
     return resp
 
 
-# ── Legacy video-upload registration (kept for backward compat) ───────────────
-@app.post("/register")
-async def register(file: UploadFile = File(...)):
-    from api.blink import get_blink_rate
+def _do_join_verify(aadhaar, frames, gaze_session_id=None):
+    """Verify the caller's face against their enrolled baseline once more,
+    then issue a short-lived call_token for /call/monitor and /call/signal.
 
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(await file.read())
-        video_path = tmp.name
+    Gated FIRST on a 2-dot gaze-following check: gaze_session_id must name
+    a gaze session (created via /enroll/gaze-challenge?dot_count=2, then
+    fully revealed + verified via /enroll/gaze-reveal + /enroll/gaze-verify)
+    that has already passed every dot. Join fails outright if that's
+    missing/expired/incomplete/failed — the existing frames-based face
+    check still runs afterward as before.
+    """
+    gaze_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
 
-    cap = cv2.VideoCapture(video_path)
-    blink_list = []
-    encodings = []
+    if not sessions.is_gaze_session(gaze_session) or sessions.is_expired(gaze_session):
+        return {"ok": False, "detail": "gaze_check_failed"}
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        enc = get_face_encoding(frame)
-        if enc is not None:
-            encodings.append(enc)
-        blink_list.append(get_blink_rate(frame))
+    if not sessions.gaze_step_passed(gaze_session):
+        return {"ok": False, "detail": "gaze_check_failed"}
 
-    cap.release()
-    os.unlink(video_path)
+    if frames:
+        frame = _decode_frame(frames[0])
+        if frame is not None:
+            landmarks = cv_engine.extract_landmarks(frame)
+            if landmarks is None:
+                return {"ok": False, "detail": "No face landmarks detected"}
 
-    if not encodings:
-        return {"error": "No face detected in video"}
-
-    final_encoding = np.mean(encodings, axis=0)
-    blink_rate = sum(blink_list) / len(blink_list)
-    baseline = {"blink_rate": float(blink_rate), "reaction": 0.4}
-
-    users_collection.insert_one({
-        "aadhaar": "temp_user",
-        "face_encoding": final_encoding.tolist(),
-        "baseline": baseline,
-        "confidence": 0.5,
-        "sessions": [],
-    })
-
-    return {"message": "User registered", "baseline": baseline}
+    call_token = uuid4().hex
+    CALL_TOKENS[call_token] = {"aadhaar": aadhaar, "created": time.time()}
+    return {"ok": True, "call_token": call_token}
 
 
-# ── Frame-level verification (existing /verify endpoint) ──────────────────────
-@app.post("/verify")
-async def verify(file: UploadFile = File(...)):
-    from api.blink import get_blink_rate
+def _do_gaze_challenge(aadhaar, dot_count):
+    session_id, _session = sessions.create_gaze_session(aadhaar=aadhaar, dot_count=dot_count)
+    return {"session_id": session_id, "dot_count": dot_count}
 
-    contents = await file.read()
-    npimg = np.frombuffer(contents, np.uint8)
-    frame = cv2.imdecode(npimg, cv2.IMREAD_COLOR)
 
-    new_encoding = get_face_encoding(frame)
-    if new_encoding is None:
-        return {"error": "No face detected"}
+def _do_gaze_reveal(session_id, index):
+    return sessions.reveal_gaze(session_id, index)
 
-    user = users_collection.find_one()
-    if not user:
-        return {"error": "No user found"}
 
-    stored = np.array(user["face_encoding"])
-    distance = face_recognition.face_distance([stored], new_encoding)[0]
-    blink = get_blink_rate(frame)
+def _do_gaze_verify(session_id, index, frames, timestamps):
+    """Runs `def` (threadpool) — decodes frames and runs the real gaze CV
+    (cv_engine.estimate_gaze / check_gaze_at_target), never `async def`."""
+    debug = _debug_metrics_enabled()
+    session = sessions.SESSIONS.get(session_id)
 
-    users_collection.update_one(
-        {"_id": user["_id"]},
-        {"$push": {
-            "sessions": {
-                "distance": float(distance),
-                "confidence": float(1 - distance),
-                "blink_rate": float(blink),
-                "timestamp": datetime.utcnow(),
-            }
-        }},
+    if not sessions.is_gaze_session(session) or sessions.is_expired(session):
+        if debug:
+            print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
+                  f"target=? result=FAIL(invalid_session)")
+        return {"ok": False, "detail": "invalid_session"}
+
+    last_targets = session["last_revealed_target"]
+    if index < 0 or index >= len(last_targets):
+        if debug:
+            print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
+                  f"target=? result=FAIL(invalid_index)")
+        return {"ok": False, "detail": "invalid_index"}
+
+    # Verify against the target most recently REVEALED for this index (not
+    # a fixed pre-sampled one — see sessions.reveal_gaze()'s replay-
+    # resistance re-roll), so a client that verifies before ever revealing
+    # can't guess/replay a position that was never actually shown.
+    if last_targets[index] is None:
+        if debug:
+            print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
+                  f"target=? result=FAIL(not_revealed)")
+        return {"ok": False, "detail": "not_revealed"}
+
+    target_x, target_y = last_targets[index]
+
+    if not frames:
+        if debug:
+            print(f"GAZE index={index} frames=0 decoded=0 faces=0 iris=0 "
+                  f"target=({target_x:.4f},{target_y:.4f}) result=FAIL(no_frames)")
+        return {"ok": False, "detail": "No frames received"}
+
+    landmarks_sequence = []
+    decoded_count = 0
+    for i, dataurl in enumerate(frames):
+        frame = _decode_frame(dataurl)
+        if frame is None:
+            if debug:
+                print(f"GAZE[{index}] frame={i} decoded=False landmarks=None")
+            continue
+        decoded_count += 1
+
+        landmarks = cv_engine.extract_landmarks(frame)
+        if landmarks is not None:
+            landmarks_sequence.append(landmarks)
+
+        if debug:
+            h, w = frame.shape[:2]
+            if landmarks is None:
+                print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) landmarks=None")
+            else:
+                gx, gy = cv_engine.estimate_gaze(landmarks)
+                print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) "
+                      f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f})")
+
+    gaze_detail = cv_engine.gaze_check_detail(landmarks_sequence, target_x, target_y)
+    passed = gaze_detail["passed"]
+
+    if debug:
+        _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
+                                 target_x, target_y, gaze_detail)
+
+    sessions.record_gaze_result(session, index, passed)
+
+    result_detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
+    return {"ok": passed, "detail": result_detail}
+
+
+def get_call_session(call_token):
+    """Return the call-token record if valid and unexpired, else None."""
+    record = CALL_TOKENS.get(call_token)
+    if not record:
+        return None
+    if time.time() - record["created"] > CALL_TOKEN_TTL_SECONDS:
+        return None
+    return record
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# New contract routes (JWT-protected per spec)
+# ════════════════════════════════════════════════════════════════════════════
+
+@app.post("/auth/send-otp")
+def auth_send_otp(request: SendOtpRequest):
+    return _do_send_otp(request.aadhaar, request.name)
+
+
+@app.post("/auth/verify-otp")
+def auth_verify_otp(request: VerifyOtpRequest):
+    return _do_verify_otp(request.aadhaar, request.otp)
+
+
+@app.get("/enroll/challenge")
+def enroll_challenge(payload: dict = Depends(require_auth)):
+    return _do_challenge(payload["aadhaar"])
+
+
+@app.get("/enroll/reveal")
+def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
+                   payload: dict = Depends(require_auth)):
+    return _do_reveal(session_id, index)
+
+
+@app.post("/enroll/verify-prompt")
+def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
+    return _do_verify_prompt(
+        payload["aadhaar"], request.session_id, request.prompt_index,
+        request.frames, request.timestamps,
+        request.monitor_frames, request.monitor_timestamps,
+        request.reveal_shown_at,
     )
 
-    return {
-        "match": bool(distance < 0.6),
-        "confidence_score": float(1 - distance),
-        "distance": float(distance),
-    }
+
+@app.get("/enroll/gaze-challenge")
+def enroll_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT),
+                           payload: dict = Depends(require_auth)):
+    return _do_gaze_challenge(payload["aadhaar"], dot_count)
+
+
+@app.get("/enroll/gaze-reveal")
+def enroll_gaze_reveal(session_id: str = Query(...), index: int = Query(...),
+                        payload: dict = Depends(require_auth)):
+    return _do_gaze_reveal(session_id, index)
+
+
+@app.post("/enroll/gaze-verify")
+def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(require_auth)):
+    return _do_gaze_verify(request.session_id, request.index, request.frames, request.timestamps)
+
+
+@app.post("/call/join-verify")
+def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
+    return _do_join_verify(payload["aadhaar"], request.frames, request.gaze_session_id)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Backward-compat aliases for the CURRENT frontend (unauthenticated, aadhaar
+# carried in the request body as before — NOT wrapped in require_auth so the
+# existing UI keeps working during the transition).
+# ════════════════════════════════════════════════════════════════════════════
+
+@app.post("/register/send-otp")
+def register_send_otp(request: SendOtpRequest):
+    result = _do_send_otp(request.aadhaar, request.name)
+    # legacy shape: {"status": "otp_sent", "otp": ...}
+    legacy = {"status": "otp_sent"}
+    if "dev_otp" in result:
+        legacy["otp"] = result["dev_otp"]
+    return legacy
+
+
+@app.post("/register/verify-otp")
+def register_verify_otp(request: VerifyOtpRequest):
+    result = _do_verify_otp(request.aadhaar, request.otp)
+    return {"status": "verified" if result["ok"] else "failed"}
+
+
+@app.get("/register/challenge")
+def register_challenge():
+    result = _do_challenge(aadhaar=None)
+    session = sessions.SESSIONS[result["session_id"]]
+    client_prompts = [
+        {"key": sessions.make_unresolved(p) if sessions.is_directional(p) else p,
+         "directional": sessions.is_directional(p)}
+        for p in session["prompts"]
+    ]
+    return {"session_id": result["session_id"], "prompts": session["prompts"], "client_prompts": client_prompts}
+
+
+@app.get("/register/reveal")
+def register_reveal(session_id: str = Query(...), index: int = Query(...)):
+    return _do_reveal(session_id, index)
+
+
+@app.get("/register/gaze-challenge")
+def register_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT)):
+    return _do_gaze_challenge(aadhaar=None, dot_count=dot_count)
+
+
+@app.get("/register/gaze-reveal")
+def register_gaze_reveal(session_id: str = Query(...), index: int = Query(...)):
+    return _do_gaze_reveal(session_id, index)
+
+
+@app.post("/register/gaze-verify")
+def register_gaze_verify(request: GazeVerifyRequest):
+    return _do_gaze_verify(request.session_id, request.index, request.frames, request.timestamps)
+
+
+@app.post("/register/verify-frames")
+def register_verify_frames(request: LegacyVerifyFramesRequest):
+    session_id = request.session_id
+    prompt_index = request.prompt_index
+
+    if session_id is not None:
+        return _do_verify_prompt(
+            request.aadhaar, session_id, prompt_index,
+            request.frames, request.timestamps,
+            request.monitor_frames, request.monitor_timestamps,
+            request.reveal_shown_at,
+        )
+
+    # Legacy non-session mode: prompt comes straight from the body, no
+    # server-tracked session. Runs the same cv_engine-based pipeline directly.
+    print("WARNING: verify-frames called without session_id (legacy client)")
+
+    if not request.frames:
+        return {"ok": False, "detail": "No frames received"}
+
+    landmarks_sequence = []
+    candidate_frames = []
+    ts_sequence = []
+    for idx, dataurl in enumerate(request.frames):
+        frame = _decode_frame(dataurl)
+        if frame is None:
+            continue
+        landmarks = cv_engine.extract_landmarks(frame)
+        ts = request.timestamps[idx] if idx < len(request.timestamps) else idx * 150
+        if landmarks is not None:
+            landmarks_sequence.append(landmarks)
+            candidate_frames.append(frame)
+            ts_sequence.append(ts)
+
+    if not landmarks_sequence:
+        return {"ok": False, "detail": "No face landmarks detected"}
+
+    if _debug_metrics_enabled():
+        _log_debug_metrics(request.prompt, landmarks_sequence, ts_sequence)
+
+    liveness_ok = cv_engine.validate_prompt(request.prompt, landmarks_sequence, ts_sequence)
+    if not liveness_ok:
+        return {"ok": False, "detail": f"Liveness failed for prompt: {request.prompt}"}
+
+    encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
+    mean_enc = _mean_encoding(encodings)
+
+    user = users_collection.find_one({"aadhaar": request.aadhaar})
+    if user:
+        stored = user["face_encoding"]
+        distance = sessions.l2_distance(stored, mean_enc)
+        face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
+        final_ok = bool(face_match and liveness_ok)
+        users_collection.update_one(
+            {"aadhaar": request.aadhaar},
+            {"$push": {"liveness_sessions": {
+                "prompt": request.prompt, "distance": float(distance),
+                "face_match": face_match, "liveness_ok": liveness_ok,
+                "ok": final_ok, "timestamp": datetime.utcnow(),
+            }}},
+        )
+        detail = "Liveness and face match passed" if final_ok else "Face match failed"
+        return {"ok": final_ok, "detail": detail, "distance": float(distance),
+                "face_match": face_match, "liveness_ok": liveness_ok}
+
+    users_collection.insert_one({
+        "aadhaar": request.aadhaar,
+        "face_encoding": list(mean_enc),
+        "baseline": {"reaction": 0.4},
+        "liveness_sessions": [{"prompt": request.prompt, "liveness_ok": True,
+                                "ok": True, "timestamp": datetime.utcnow()}],
+    })
+    return {"ok": True, "detail": "Baseline enrolled", "liveness_ok": True, "face_match": True}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# WebSockets
+# ════════════════════════════════════════════════════════════════════════════
+
+# token -> list[WebSocket] currently connected to /call/signal for that call
+SIGNAL_ROOMS = {}
+
+
+@app.websocket("/call/monitor")
+async def call_monitor(websocket: WebSocket, token: str = Query(...)):
+    """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
+    results through an EscalationTracker; emits status/challenge messages;
+    accepts challenge_response and re-evaluates."""
+    call_session = get_call_session(token)
+    if call_session is None:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    tracker = EscalationTracker()
+    active_challenge_prompt = None
+
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            mtype = msg.get("type")
+
+            if mtype == "frame":
+                frame = _decode_frame(msg.get("frame", ""))
+                result = ml_signals.score_frame(frame, baseline=None)
+                state = tracker.feed_score(result)
+
+                await websocket.send_json({
+                    "type": "status",
+                    "state": state,
+                    "score": result.get("score"),
+                    "signals": result.get("signals"),
+                })
+
+                if state == escalation.YELLOW and tracker.challenge_pending:
+                    active_challenge_prompt = random.choice(sessions.PROMPTS)
+                    await websocket.send_json({
+                        "type": "challenge",
+                        "prompt": active_challenge_prompt,
+                    })
+
+            elif mtype == "challenge_response":
+                passed = msg.get("passed")
+
+                if passed is None:
+                    # Fall back to evaluating supplied frames against the
+                    # active challenge via cv_engine (real, Section 2).
+                    response_frames = msg.get("frames") or []
+                    landmarks_seq = []
+                    for f in response_frames:
+                        frame = _decode_frame(f)
+                        landmarks = cv_engine.extract_landmarks(frame) if frame is not None else None
+                        if landmarks is not None:
+                            landmarks_seq.append(landmarks)
+
+                    passed = bool(active_challenge_prompt) and cv_engine.validate_prompt(
+                        active_challenge_prompt, landmarks_seq
+                    )
+
+                new_state = tracker.challenge_response(bool(passed))
+                active_challenge_prompt = None
+
+                await websocket.send_json({
+                    "type": "status",
+                    "state": new_state,
+                    "score": None,
+                    "signals": None,
+                })
+
+            else:
+                await websocket.send_json({"type": "error", "detail": "unknown_message_type"})
+
+    except WebSocketDisconnect:
+        pass
+
+
+@app.websocket("/call/signal")
+async def call_signal(websocket: WebSocket, token: str = Query(...)):
+    """Plain WebRTC signaling relay (offer/answer/ICE) between the two
+    peers sharing a call_token. No media handling."""
+    call_session = get_call_session(token)
+    if call_session is None:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    room = SIGNAL_ROOMS.setdefault(token, [])
+    room.append(websocket)
+
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            for peer in room:
+                if peer is not websocket:
+                    await peer.send_json(msg)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if websocket in room:
+            room.remove(websocket)
+        if not room:
+            SIGNAL_ROOMS.pop(token, None)

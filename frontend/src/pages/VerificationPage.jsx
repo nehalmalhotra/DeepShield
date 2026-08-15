@@ -30,15 +30,55 @@ const styles = `
     background: radial-gradient(ellipse, rgba(0,212,255,.1) 0%, transparent 70%);
     pointer-events: none; z-index: 0;
   }
+  /* Gaze stage: the whole page is locked to one viewport-height column
+     (NavBar + hero + camera + status card) with NO page scroll, so the
+     "GAZE CHECK n OF 3" card and Ready/Retry buttons are always visible
+     alongside the camera on a normal ~768-900px-tall laptop screen. */
+  .vp--gaze { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+
   .vp-inner { position: relative; z-index: 1; max-width: 860px; margin: 0 auto; padding: 32px 24px 80px; }
+  .vp-inner--gaze { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 24px 20px; width: 100%; }
+
   .vp-hero { text-align: center; margin-bottom: 36px; }
+  .vp-hero--gaze { margin-bottom: 10px; flex: 0 0 auto; }
   .vp-hero h1 { font-family: 'Cinzel', serif; font-size: clamp(26px,4vw,40px); font-weight: 600; color: #fff; margin-bottom: 8px; }
+  .vp-hero--gaze h1 { font-size: clamp(18px,2.4vw,26px); margin-bottom: 4px; }
   .vp-hero p  { font-size: 16px; color: var(--muted); font-weight: 300; }
+  .vp-hero--gaze p { font-size: 13px; }
   .vp-grid { display: grid; grid-template-columns: 1fr 340px; gap: 24px; }
   @media(max-width:700px){ .vp-grid { grid-template-columns: 1fr; } }
 
+  /* Single column, and — unlike a plain grid row — a flex column that can
+     actually SHRINK (min-height:0) so the camera box below is free to
+     size itself against the real remaining space instead of overflowing
+     the viewport. */
+  .vp-grid--gaze {
+    display: flex; flex-direction: column; align-items: center;
+    flex: 1; min-height: 0; gap: 14px;
+  }
+  .panel--gaze { flex: 0 0 auto; width: 100%; max-width: 480px; }
+
   .cam-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; position: relative; }
   .cam-card canvas { width: 100%; display: block; border-radius: 14px; transform: scaleX(-1); }
+  /* Fixed 4:3 box (matches the 640x480 capture) that fills whatever
+     vertical space the flex column above actually has left — bounded by
+     explicit max-width/max-height caps so it can never grow past a
+     sensible on-screen size or push the card below off-screen. flex
+     lets it shrink (min-height:0 is required for that in a flex column);
+     aspect-ratio + width:auto then derive the width FROM the resolved
+     height, so the box is never distorted. */
+  .cam-card--gaze {
+    flex: 1 1 0; min-height: 0; width: auto;
+    max-width: min(720px, 92vw);
+    max-height: 60vh;
+    aspect-ratio: 4 / 3;
+    margin: 0 auto;
+  }
+  /* object-fit: cover is the safety net if the live camera doesn't hand
+     back exactly 4:3 frames — it fills the fixed box without distortion
+     (cropping instead of stretching), so the dot-overlay math below (a
+     plain % of this same box) still lines up with what's on screen. */
+  .cam-card--gaze canvas { height: 100%; object-fit: cover; }
   .cam-label { position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px; background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.1); border-radius: 20px; padding: 4px 12px; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--cyan); }
   .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: blinkanim 1.4s infinite; }
   @keyframes blinkanim { 0%,100%{opacity:1} 50%{opacity:.3} }
@@ -91,6 +131,24 @@ const styles = `
   .direction-reveal { font-family: 'Cinzel', serif; font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
 
   .loading { text-align:center; padding:80px 24px; font-family:'Cinzel',serif; font-size:22px; color:#fff; }
+
+  .gaze-dot {
+    /* Sized relative to the (now bounded, max ~720px) video box via a vw
+       clamp rather than a flat px value, so it stays large/high-contrast
+       whether the box is at its max size or shrunk on a short viewport. */
+    position: absolute; width: clamp(22px, 4.5vw, 36px); height: clamp(22px, 4.5vw, 36px);
+    border-radius: 50%;
+    background: var(--cyan); border: 3px solid #fff;
+    box-shadow: 0 0 24px 8px rgba(0,188,212,.85);
+    transform: translate(-50%, -50%);
+    transition: left .45s cubic-bezier(.4,0,.2,1), top .45s cubic-bezier(.4,0,.2,1);
+    z-index: 5; pointer-events: none;
+  }
+  .gaze-dot::after {
+    content: ''; position: absolute; inset: -9px; border-radius: 50%;
+    border: 2px solid rgba(0,188,212,.5); animation: gazepulse 1.2s ease-out infinite;
+  }
+  @keyframes gazepulse { 0%{ transform:scale(.6); opacity:1; } 100%{ transform:scale(1.8); opacity:0; } }
 `;
 
 const PROMPT_LABELS = {
@@ -118,7 +176,14 @@ function promptDuration(key = "") {
   return 5;
 }
 
-const PHASE = { INTRO: "intro", INSTRUCTIONS: "instructions", COUNTDOWN: "countdown", REVEAL: "reveal", CAPTURING: "capturing", CHECKING: "checking", RESULT: "result", DONE: "done" };
+const PHASE = {
+  INTRO: "intro", INSTRUCTIONS: "instructions", COUNTDOWN: "countdown", REVEAL: "reveal",
+  CAPTURING: "capturing", CHECKING: "checking", RESULT: "result", DONE: "done",
+  // Gaze-following ("look at the dot") phase — runs before the action prompts.
+  GAZE_READY: "gaze_ready", GAZE_SHOW: "gaze_show", GAZE_CHECK: "gaze_check", GAZE_RESULT: "gaze_result",
+};
+
+const GAZE_DOT_VISIBLE_MS = 1500;
 
 export default function VerificationPage() {
   const navigate = useNavigate();
@@ -137,6 +202,18 @@ export default function VerificationPage() {
   const [revealDirection, setRevealDirection] = useState(null);
   const [revealShownAt, setRevealShownAt] = useState(null);
   const [sessionIntegrity, setSessionIntegrity] = useState(null);
+
+  // ── Gaze-following ("look at the dot") phase state ──
+  // stage gates which card renders: the gaze dots run first, then the
+  // existing random action prompts. Falls open to "actions" if the gaze
+  // challenge never loads, so a backend hiccup here doesn't block enrollment.
+  const [stage, setStage] = useState("gaze");
+  const [gazeSessionId, setGazeSessionId] = useState(null);
+  const [gazeDotCount, setGazeDotCount] = useState(0);
+  const [gazeIndex, setGazeIndex] = useState(0);
+  const [gazeDot, setGazeDot] = useState(null); // {x,y} in backend/raw-frame convention, each in [-1,1]
+  const [gazeResult, setGazeResult] = useState(null);
+  const gazeShownAtRef = useRef(null);
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -165,6 +242,21 @@ export default function VerificationPage() {
       })
       .catch(() => setPrompts([]))
       .finally(() => setLoading(false));
+
+    // Gaze challenge is fetched independently (and doesn't gate `loading`):
+    // if it fails or hasn't resolved yet, handleStartVerification falls
+    // straight through to the action prompts instead of blocking the page.
+    fetch("http://127.0.0.1:8000/register/gaze-challenge")
+      .then(r => r.json())
+      .then(d => {
+        if (d.session_id && d.dot_count > 0) {
+          setGazeSessionId(d.session_id);
+          setGazeDotCount(d.dot_count);
+        } else {
+          setStage("actions");
+        }
+      })
+      .catch(() => setStage("actions"));
   }, []);
 
   /* ── Camera + canvas loop ── */
@@ -359,7 +451,112 @@ export default function VerificationPage() {
 
   const handleStartVerification = () => {
     monitorActive.current = true;
-    setPhase(PHASE.INSTRUCTIONS);
+    if (stage === "gaze" && gazeSessionId && gazeDotCount > 0) {
+      setPhase(PHASE.GAZE_READY);
+    } else {
+      setStage("actions");
+      setPhase(PHASE.INSTRUCTIONS);
+    }
+  };
+
+  /* ── Gaze phase: reveal the next dot, show it, capture frames ── */
+  const handleGazeReady = useCallback(() => {
+    console.log(`[gaze] requesting gaze-reveal index=${gazeIndex} (dot ${gazeIndex + 1}/${gazeDotCount})`);
+    fetch(`http://127.0.0.1:8000/register/gaze-reveal?session_id=${gazeSessionId}&index=${gazeIndex}`)
+      .then(r => r.json())
+      .then(d => {
+        if (d.error || d.x == null) {
+          // Gaze step is unusable (expired/invalid session) — fail open,
+          // skip straight to the action prompts rather than stalling the user.
+          console.warn(`[gaze] reveal failed for index=${gazeIndex}:`, d.error || "no target");
+          setStage("actions");
+          setPhase(PHASE.INSTRUCTIONS);
+          return;
+        }
+        console.log(`[gaze] revealed dot for index=${gazeIndex} at (${d.x}, ${d.y})`);
+        setGazeDot({ x: d.x, y: d.y });
+        gazeShownAtRef.current = Date.now();
+
+        framesRef.current = [];
+        timestampsRef.current = [];
+        lastCaptureRef.current = 0;
+        capturingRef.current = true;
+        setPhase(PHASE.GAZE_SHOW);
+
+        setTimeout(() => {
+          capturingRef.current = false;
+          submitGazeFrames();
+        }, GAZE_DOT_VISIBLE_MS);
+      })
+      .catch(() => {
+        setStage("actions");
+        setPhase(PHASE.INSTRUCTIONS);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gazeSessionId, gazeIndex, gazeDotCount]);
+
+  const submitGazeFrames = useCallback(() => {
+    const frames = [...framesRef.current];
+    const timestamps = [...timestampsRef.current];
+    framesRef.current = [];
+    timestampsRef.current = [];
+
+    // Frames are captured unmirrored (the canvas pixels drawn from <video>
+    // are raw; only the CSS preview is mirrored via scaleX(-1)), so a real
+    // frame's base64 payload should be tens of thousands of chars. A
+    // near-empty/blank capture is a few hundred — this line makes that
+    // distinction visible without opening devtools' network tab.
+    const avgLen = frames.length
+      ? Math.round(frames.reduce((sum, f) => sum + f.length, 0) / frames.length)
+      : 0;
+    console.log(`[gaze] POST gaze-verify index=${gazeIndex} frames=${frames.length} avgBase64Len=${avgLen}`);
+
+    setPhase(PHASE.GAZE_CHECK);
+
+    fetch("http://127.0.0.1:8000/register/gaze-verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: gazeSessionId, index: gazeIndex, frames, timestamps }),
+    })
+      .then(r => r.json())
+      .then(data => {
+        const ok = !!data.ok;
+        console.log(`[gaze] gaze-verify result index=${gazeIndex} ok=${ok} detail=${data.detail || ""}`);
+        setGazeResult({ ok, detail: data.detail || "" });
+        setPhase(PHASE.GAZE_RESULT);
+        if (ok) setTimeout(() => advanceGazeOrFinish(), 1200);
+      })
+      .catch(() => {
+        setGazeResult({ ok: false, detail: "Network error" });
+        setPhase(PHASE.GAZE_RESULT);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gazeSessionId, gazeIndex]);
+
+  const advanceGazeOrFinish = useCallback(() => {
+    const next = gazeIndex + 1;
+    if (next >= gazeDotCount) {
+      console.log(`[gaze] all ${gazeDotCount} dots passed — gaze step complete`);
+      setStage("actions");
+      setPhase(PHASE.INSTRUCTIONS);
+    } else {
+      console.log(`[gaze] dot ${gazeIndex} passed — advancing index ${gazeIndex} -> ${next}`);
+      setGazeIndex(next);
+      setGazeDot(null);
+      setGazeResult(null);
+      setPhase(PHASE.GAZE_READY);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gazeIndex, gazeDotCount]);
+
+  // Explicit retry only: the user must press the button, so a failed dot
+  // never auto-reposts on its own — this re-enters GAZE_READY at the SAME
+  // gazeIndex (no increment), and the next reveal fetch (handleGazeReady)
+  // is only fired by the following user click.
+  const handleGazeRetry = () => {
+    console.log(`[gaze] explicit retry requested for index=${gazeIndex}`);
+    setGazeResult(null);
+    setPhase(PHASE.GAZE_READY);
   };
 
   /* ─── Render ── */
@@ -372,7 +569,7 @@ export default function VerificationPage() {
   const passed = results.filter(r => r.ok).length;
 
   return (
-    <div className="vp">
+    <div className={`vp ${stage === "gaze" ? "vp--gaze" : ""}`}>
       <style>{styles}</style>
       <NavBar />
 
@@ -380,33 +577,94 @@ export default function VerificationPage() {
         <div className="overlay">
           <div className="overlay-card">
             <h2>How verification works</h2>
-            <p>You'll get 3 quick challenges. Read each instruction, then perform the actions clearly while facing the camera. Good lighting helps.</p>
+            <p>First, follow a dot around the screen with your eyes. Then you'll get 3 quick challenges — read each instruction and perform the actions clearly while facing the camera. Good lighting helps.</p>
             <button className="start-btn" onClick={handleStartVerification}>Start</button>
           </div>
         </div>
       )}
 
-      <div className="vp-inner">
-        <div className="vp-hero">
+      <div className={`vp-inner ${stage === "gaze" ? "vp-inner--gaze" : ""}`}>
+        <div className={`vp-hero ${stage === "gaze" ? "vp-hero--gaze" : ""}`}>
           <h1>Liveness Verification</h1>
           <p>Follow the on-screen prompts to confirm you are a real person</p>
         </div>
 
-        <div className="vp-grid">
-          <div className="cam-card">
+        <div className={`vp-grid ${stage === "gaze" ? "vp-grid--gaze" : ""}`}>
+          <div className={`cam-card ${stage === "gaze" ? "cam-card--gaze" : ""}`}>
             <canvas ref={canvasRef} />
             <video ref={videoRef} style={{ display: "none" }} playsInline muted autoPlay />
             <div className="cam-label"><div className="live-dot" />Live Camera</div>
+
+            {/*
+              Gaze dot overlay. This div is a SIBLING of <canvas>, so it is
+              NOT affected by the canvas's own `transform: scaleX(-1)` — its
+              left/top percentages are plain screen/DOM coordinates, i.e.
+              exactly what the user sees (the mirrored preview is a purely
+              visual flip of the video pixels, unrelated to this element's
+              own position).
+
+              The backend's (x, y) is in RAW, UNMIRRORED capture-frame space
+              (same convention estimate_gaze() uses server-side): x=-1 means
+              "toward image-left" in the actual camera frame. Because the
+              preview mirrors that frame for a natural self-view, a raw
+              image-left point is what appears on the user's SCREEN-RIGHT.
+              So: drawing the dot at screen-right (DOM left ~100%) means the
+              user must look toward the raw frame's left (negative gaze_x) —
+              i.e. screen_x = -raw_x. y is unaffected (no vertical mirroring).
+            */}
+            {stage === "gaze" && gazeDot && phase !== PHASE.GAZE_READY && (
+              <div
+                className="gaze-dot"
+                style={{
+                  left: `${((-gazeDot.x + 1) / 2) * 100}%`,
+                  top: `${((gazeDot.y + 1) / 2) * 100}%`,
+                }}
+              />
+            )}
           </div>
 
-          <div className="panel">
-            {phase === PHASE.DONE ? (
+          <div className={`panel ${stage === "gaze" ? "panel--gaze" : ""}`}>
+            {stage === "gaze" && (
+              <div className="prompt-card">
+                <div className="prompt-label">Gaze Check {gazeIndex + 1} of {gazeDotCount}</div>
+                <div className="prompt-text">Follow the Dot</div>
+
+                {phase === PHASE.GAZE_READY && (
+                  <>
+                    <div className="prompt-instruction">Follow the dot with your eyes — keep your head still.</div>
+                    <button className="ready-btn" onClick={handleGazeReady}>Ready</button>
+                  </>
+                )}
+
+                {phase === PHASE.GAZE_SHOW && (
+                  <div style={{ padding: "20px 0" }}><div className="countdown-sub">Look at the dot…</div></div>
+                )}
+
+                {phase === PHASE.GAZE_CHECK && (
+                  <div style={{ padding: "20px 0" }}><div className="spinner" /><div className="countdown-sub">Checking…</div></div>
+                )}
+
+                {phase === PHASE.GAZE_RESULT && gazeResult && (
+                  <div className="result-inline">
+                    <div className="icon" style={{ color: gazeResult.ok ? "var(--green)" : "var(--red)" }}>{gazeResult.ok ? "✓" : "✗"}</div>
+                    <div className="msg" style={{ color: gazeResult.ok ? "var(--green)" : "var(--red)" }}>{gazeResult.ok ? "Tracked!" : "Not tracked — try again"}</div>
+                    {!gazeResult.ok && (
+                      <div style={{ marginTop: 12 }}>
+                        <button className="retry-btn" onClick={handleGazeRetry}>Retry</button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {stage === "actions" && phase === PHASE.DONE ? (
               <div className="prompt-card">
                 <div style={{ color: "var(--green)", fontSize: 40, marginBottom: 12 }}>✓</div>
                 <div className="prompt-text">Verification Complete</div>
                 <p style={{ color: "var(--muted)", fontSize: 15 }}>{passed} / {prompts.length} checks passed. Redirecting…</p>
               </div>
-            ) : (
+            ) : stage === "actions" && (
               <div className="prompt-card">
                 <div className="prompt-label">Step {index + 1} of {prompts.length}</div>
                 <div className="prompt-text">{currentLabel}</div>

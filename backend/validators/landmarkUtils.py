@@ -1,5 +1,7 @@
 import math
 
+from validators.thresholds import BLINK_EAR_THRESHOLD, FRONTAL_YAW_MAX
+
 LM = {
     "LEFT_EYE_TOP": 159,
     "LEFT_EYE_BOT": 145,
@@ -136,6 +138,39 @@ def getFaceSize(lm):
     )
 
 
+def getSmileRatio(lm):
+    """Mouth width normalized by face (cheek-to-cheek) width.
+
+    Smiling stretches the mouth corners outward, so this ratio increases
+    with a smile — unlike getMAR() (mouth height/width), which conflates a
+    smile with simply opening the mouth. Used relative to a per-sequence
+    neutral baseline (see LivenessEngine), not as a flat threshold.
+    """
+    mouthW = abs(
+        lm[LM["MOUTH_LEFT"]].x -
+        lm[LM["MOUTH_RIGHT"]].x
+    )
+
+    faceW = abs(
+        lm[LM["LEFT_CHEEK"]].x -
+        lm[LM["RIGHT_CHEEK"]].x
+    )
+
+    if faceW == 0:
+        return 0
+
+    return mouthW / faceW
+
+
+def isFrontal(lm, max_yaw=FRONTAL_YAW_MAX):
+    """True if the head is roughly forward-facing (|yaw| <= max_yaw).
+
+    Expression checks (smile/eyebrow-raise/mouth-opening) should only be
+    judged on frontal frames — head rotation corrupts those ratios.
+    """
+    return abs(getYaw(lm)) <= max_yaw
+
+
 def isBlinkTransition(
     currentEAR,
     prevEAR,
@@ -146,3 +181,34 @@ def isBlinkTransition(
         prevEAR > threshold and
         currentEAR < threshold
     )
+
+
+class BlinkCycleDetector:
+    """Tracks EAR over a stream of frames and reports a completed blink
+    only once per full open -> closed -> open cycle (not just the closing
+    edge isBlinkTransition() detects), so a single noisy low-EAR frame
+    can't be counted as a blink on its own.
+    """
+
+    STATE_OPEN = "open"
+    STATE_CLOSED = "closed"
+
+    def __init__(self, threshold=BLINK_EAR_THRESHOLD):
+        self.threshold = threshold
+        self.state = self.STATE_OPEN
+
+    def reset(self):
+        self.state = self.STATE_OPEN
+
+    def feed(self, ear):
+        """Feed the next frame's EAR. Returns True exactly on the frame
+        that completes a full blink cycle (the reopening)."""
+        if self.state == self.STATE_OPEN and ear < self.threshold:
+            self.state = self.STATE_CLOSED
+            return False
+
+        if self.state == self.STATE_CLOSED and ear >= self.threshold:
+            self.state = self.STATE_OPEN
+            return True
+
+        return False

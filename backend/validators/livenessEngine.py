@@ -1,15 +1,15 @@
 from validators.landmarkUtils import (
+    BlinkCycleDetector,
     getEAR,
-    getMAR,
-    getYaw,
+    getSmileRatio,
     getPitch,
     getEyebrowRaise,
     getMouthOpening,
     getFaceSize,
-    isBlinkTransition,
+    isFrontal,
 )
 
-from validators.thresholds import THRESHOLDS
+from validators.thresholds import THRESHOLDS, NEUTRAL_BASELINE_FRAMES, SMILE_RATIO_DELTA
 
 from validators.promptMapping import (
     PROMPT_STEPS,
@@ -30,11 +30,13 @@ class LivenessEngine:
 
         self.blink_count = 0
 
-        self.prev_ear = 1.0
-
         self.face_baseline_size = None
 
-        self.max_mar = 0
+        self.max_smile_delta = 0
+
+        self.blink_detector = BlinkCycleDetector()
+
+        self.neutral_smile_ratio = 0.0
 
     # =====================================================
     # RESET
@@ -46,11 +48,30 @@ class LivenessEngine:
 
         self.blink_count = 0
 
-        self.prev_ear = 1.0
-
         self.face_baseline_size = None
 
-        self.max_mar = 0
+        self.max_smile_delta = 0
+
+        self.blink_detector = BlinkCycleDetector()
+
+        self.neutral_smile_ratio = 0.0
+
+    def _compute_neutral_smile_ratio(self, landmarks_sequence):
+        """Average smile ratio over the first NEUTRAL_BASELINE_FRAMES
+        frames of the sequence, establishing the per-attempt "resting
+        expression" that smile detection is judged relative to."""
+        if not landmarks_sequence:
+            return 0.0
+
+        n = min(NEUTRAL_BASELINE_FRAMES, len(landmarks_sequence))
+        return sum(getSmileRatio(lm) for lm in landmarks_sequence[:n]) / n
+
+    def _is_smiling(self, lm):
+        """Smile = frontal frame + mouth-width ratio risen enough above
+        this attempt's neutral baseline (see _compute_neutral_smile_ratio)."""
+        if not isFrontal(lm):
+            return False
+        return (getSmileRatio(lm) - self.neutral_smile_ratio) > SMILE_RATIO_DELTA
 
     # =====================================================
     # MAIN VALIDATION
@@ -68,6 +89,11 @@ class LivenessEngine:
         # Synthesize timestamps if not provided or length-mismatched
         if ts_sequence is None or len(ts_sequence) != len(landmarks_sequence):
             ts_sequence = [i * 150 for i in range(len(landmarks_sequence))]
+
+        # Neutral baseline for smile detection — computed once per attempt
+        # so every branch below (sequential/simultaneous/time-based) judges
+        # "smiling" relative to this attempt's own resting expression.
+        self.neutral_smile_ratio = self._compute_neutral_smile_ratio(landmarks_sequence)
 
         # ---------------------------------------------
         # TIME BASED
@@ -127,32 +153,28 @@ class LivenessEngine:
 
         consecutive = 0
 
-        # Track prev_ear for blink-transition detection within this method
-        seq_prev_ear = 1.0
-
         for lm in landmarks_sequence:
 
             action = steps[current_step]
 
-            # ─── Blink uses transition detection, not consecutive frames ───
+            # ─── Blink requires a full open->closed->open cycle, not just
+            # the closing edge, so a single noisy low-EAR frame can't be
+            # counted as a blink on its own. ───
             if action == "blink":
 
-                current_ear = getEAR(lm)
-
-                if isBlinkTransition(current_ear, seq_prev_ear):
-                    # Blink detected — advance to next step immediately
+                if self.blink_detector.feed(getEAR(lm)):
+                    # Full blink cycle completed — advance to next step
                     current_step += 1
                     consecutive = 0
                     if current_step >= len(steps):
                         return True
 
-                seq_prev_ear = current_ear
-
             else:
                 # All other actions use consecutive-frames mechanism
                 condition_met = checkActionCondition(
                     action,
-                    lm
+                    lm,
+                    self.neutral_smile_ratio
                 )
 
                 if condition_met:
@@ -174,9 +196,6 @@ class LivenessEngine:
                     if current_step >= len(steps):
 
                         return True
-
-                # Still track EAR for upcoming blink steps
-                seq_prev_ear = getEAR(lm)
 
         return False
 
@@ -207,31 +226,39 @@ class LivenessEngine:
 
             # -----------------------------------------
 
+            # Expression components (smile / eyebrow-raise / mouth-opening)
+            # are gated to roughly frontal frames via _is_smiling() /
+            # isFrontal() below — head rotation corrupts those ratios.
+            # blink (EAR) and nod (pitch) are not expression checks and
+            # aren't gated.
+
             if prompt == "nod_smile_together":
 
                 both_met = (
                     getPitch(lm) > 0.06 and
-                    getMAR(lm) > 0.12
+                    self._is_smiling(lm)
                 )
 
             elif prompt == "blink_smile_together":
 
                 both_met = (
                     getEAR(lm) < 0.018 and
-                    getMAR(lm) > 0.12
+                    self._is_smiling(lm)
                 )
 
             elif prompt == "raise_eyebrows_smile_together":
 
                 both_met = (
+                    isFrontal(lm) and
                     getEyebrowRaise(lm) > 0.035 and
-                    getMAR(lm) > 0.12
+                    self._is_smiling(lm)
                 )
 
             elif prompt == "nod_open_mouth_together":
 
                 both_met = (
                     getPitch(lm) > 0.06 and
+                    isFrontal(lm) and
                     getMouthOpening(lm) > 0.025
                 )
 
@@ -239,12 +266,14 @@ class LivenessEngine:
 
                 both_met = (
                     getEAR(lm) < 0.018 and
+                    isFrontal(lm) and
                     getMouthOpening(lm) > 0.025
                 )
 
             elif prompt == "raise_eyebrows_open_mouth_together":
 
                 both_met = (
+                    isFrontal(lm) and
                     getEyebrowRaise(lm) > 0.035 and
                     getMouthOpening(lm) > 0.025
                 )
@@ -253,6 +282,7 @@ class LivenessEngine:
 
                 both_met = (
                     getEAR(lm) < 0.018 and
+                    isFrontal(lm) and
                     getEyebrowRaise(lm) > 0.035
                 )
 
@@ -295,9 +325,7 @@ class LivenessEngine:
 
             if prompt == "smile_hold_2sec":
 
-                mar = getMAR(lm)
-
-                if mar > config["mar"]:
+                if self._is_smiling(lm):
 
                     if hold_start is None:
                         hold_start = ts
@@ -362,16 +390,12 @@ class LivenessEngine:
 
             elif prompt == "continuous_blink_5sec":
 
-                current_ear = getEAR(lm)
-
-                if isBlinkTransition(
-                    current_ear,
-                    self.prev_ear
-                ):
+                # Full open->closed->open cycle per blink, not just the
+                # closing edge — a single noisy low-EAR frame can't inflate
+                # the count.
+                if self.blink_detector.feed(getEAR(lm)):
 
                     self.blink_count += 1
-
-                self.prev_ear = current_ear
 
                 if (
                     self.blink_count >=
@@ -386,12 +410,14 @@ class LivenessEngine:
 
             elif prompt == "slow_smile":
 
-                mar = getMAR(lm)
+                if isFrontal(lm):
 
-                self.max_mar = max(
-                    self.max_mar,
-                    mar
-                )
+                    smile_delta = getSmileRatio(lm) - self.neutral_smile_ratio
+
+                    self.max_smile_delta = max(
+                        self.max_smile_delta,
+                        smile_delta
+                    )
 
                 # elapsed from first frame
                 elapsed_ms = ts - ts_sequence[0]
@@ -399,7 +425,7 @@ class LivenessEngine:
                 if (
                     elapsed_ms >= config["duration"]
                     and
-                    self.max_mar > config["mar"]
+                    self.max_smile_delta > SMILE_RATIO_DELTA
                 ):
 
                     return True

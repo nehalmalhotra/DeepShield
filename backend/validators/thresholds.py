@@ -1,3 +1,27 @@
+# ── Shared tunable constants (calibrate these against real cameras via
+# DEBUG_METRICS, not the per-action THRESHOLDS entries below) ──────────────
+
+# How many leading frames of a captured sequence establish the "neutral"
+# baseline for ratio-based checks (smile) that compare against a per-user
+# resting expression instead of a flat absolute threshold.
+NEUTRAL_BASELINE_FRAMES = 3
+
+# Minimum increase in the face-width-normalized mouth-width ratio (see
+# landmarkUtils.getSmileRatio) over the neutral baseline required to count
+# as "smiling". Deliberately width-based, not the height/width "MAR" — MAR
+# alone can't tell a smile from simply opening the mouth.
+SMILE_RATIO_DELTA = 0.04
+
+# Expression checks (smile / eyebrow-raise / mouth-opening) are only
+# trusted on frames where the head is roughly forward-facing — a large yaw
+# corrupts these ratios (e.g. an in-profile mouth reads narrower).
+FRONTAL_YAW_MAX = 0.15
+
+# EAR threshold for "eye closed", used by BlinkCycleDetector to detect a
+# full open->closed->open blink cycle (not just the closing edge).
+BLINK_EAR_THRESHOLD = 0.018
+
+
 THRESHOLDS = {
 
     "blink_smile": {

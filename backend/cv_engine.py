@@ -1,0 +1,298 @@
+# Section 2 — real CV engine. extract_landmarks() runs MediaPipe Face Mesh;
+# validate_prompt() delegates to the real facial-action engine in
+# validators/ (livenessEngine.py, landmarkUtils.py, actionChecks.py,
+# thresholds.py, promptMapping.py). The rest of the backend still imports
+# ONLY the functions in this module — it never touches MediaPipe, the
+# validators/ internals, or any model directly.
+import threading
+from collections import namedtuple
+
+import cv2
+import mediapipe as mp
+
+from validators.livenessEngine import LivenessEngine
+
+# ── Landmark format — the seam between extract_landmarks() and its two
+# consumers in this module ───────────────────────────────────────────────
+#
+# estimate_gaze()/check_gaze_at_target() below index landmarks positionally
+# (landmarks[i][0], [1]); validators/landmarkUtils.py (used by
+# validate_prompt() -> LivenessEngine) indexes them by attribute
+# (lm[i].x, .y). A namedtuple satisfies BOTH at once — it IS a tuple
+# ([0]/[1] work) and also exposes named fields (.x/.y/.z work) — so
+# extract_landmarks() returns a list of these and neither consumer needs
+# its own conversion/adapter step.
+Point = namedtuple("Point", ["x", "y", "z"])
+
+_TOTAL_LANDMARKS = 478  # 468 face mesh points + 10 iris points (468-477)
+
+# ── MediaPipe Face Mesh singleton ───────────────────────────────────────
+# refine_landmarks=True is what makes the iris landmarks (468-477) exist at
+# all — required by estimate_gaze(). FaceMesh.process() is not thread-safe,
+# so every call goes through _face_mesh_lock.
+_face_mesh = mp.solutions.face_mesh.FaceMesh(
+    static_image_mode=False,
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5,
+)
+_face_mesh_lock = threading.Lock()
+
+# Single shared engine instance — validate_prompt() resets all of its
+# per-call state (self.reset()) at the top of every call, so reuse across
+# calls/threads is safe.
+_liveness_engine = LivenessEngine()
+
+
+def extract_landmarks(frame_bgr):
+    """Run MediaPipe Face Mesh on a BGR frame.
+
+    Returns a list of _TOTAL_LANDMARKS (478) Point(x, y, z) landmarks
+    (normalized [0,1] image coordinates; indices 468-477 are the iris,
+    since refine_landmarks=True), or None if no face was found.
+    """
+    if frame_bgr is None:
+        return None
+
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
+    with _face_mesh_lock:
+        results = _face_mesh.process(rgb)
+
+    if not results.multi_face_landmarks:
+        return None
+
+    raw_landmarks = results.multi_face_landmarks[0].landmark
+    return [Point(lm.x, lm.y, lm.z) for lm in raw_landmarks]
+
+
+def validate_prompt(prompt_key, landmarks_sequence, timestamps=None):
+    """Check whether the facial action(s) named by prompt_key were actually
+    performed across landmarks_sequence (one frame's Point list per entry,
+    as returned by extract_landmarks() above).
+
+    Delegates to the real engine (validators.livenessEngine.LivenessEngine):
+    smile is judged by a face-width-normalized mouth-width ratio relative
+    to a neutral baseline (not a flat mouth-aspect-ratio threshold), blink
+    requires a full open->closed->open cycle, time-based prompts (hold/
+    continuous/slow) use the supplied capture timestamps, and expression
+    checks (smile/eyebrows/mouth) are only judged on roughly frontal frames.
+    See validators/ for the implementation.
+    """
+    return _liveness_engine.validate_prompt(prompt_key, landmarks_sequence, timestamps)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Gaze-following ("look at the dot") liveness check — unchanged by the
+# Section 2 work above. This was already real (not a stub) and already
+# tested; extract_landmarks() now returning real 478-point Point lists
+# (instead of the old 468-point stub) means the length guard below stops
+# short-circuiting to neutral (0, 0) on real frames — no code change here
+# was needed for that to start working.
+#
+# MediaPipe Face Mesh landmark indices used (with refine_landmarks=True,
+# 478 total landmarks; indices 468-477 are the iris points):
+#   Right eye (image-left)  corners: 33  (outer), 133 (inner)
+#   Right eye (image-left)  lids:    159 (top),   145 (bottom)
+#   Right eye iris:                  468 (center), 469-472 (contour)
+#   Left eye  (image-right) corners: 263 (outer), 362 (inner)
+#   Left eye  (image-right) lids:    386 (top),   374 (bottom)
+#   Left eye  iris:                  473 (center), 474-477 (contour)
+# ════════════════════════════════════════════════════════════════════════════
+
+_TOTAL_LANDMARKS_WITH_IRIS = 478
+
+RIGHT_EYE_OUTER = 33
+RIGHT_EYE_INNER = 133
+RIGHT_EYE_TOP = 159
+RIGHT_EYE_BOTTOM = 145
+RIGHT_EYE_IRIS = (468, 469, 470, 471, 472)
+
+LEFT_EYE_OUTER = 263
+LEFT_EYE_INNER = 362
+LEFT_EYE_TOP = 386
+LEFT_EYE_BOTTOM = 374
+LEFT_EYE_IRIS = (473, 474, 475, 476, 477)
+
+# Minimum baseline-relative gaze displacement, in the target's direction,
+# required before an axis counts as "moved toward the target". THIS is the
+# real calibration knob for the gaze check — not `tolerance` below. Real
+# eye movement (measured from live captures) only ever displaces the
+# estimate_gaze() output by roughly 0.1-0.3 for even a full corner-to-corner
+# look, so grading against a target's raw ±1.0 coordinate (the old
+# behavior) could never be satisfied — the eyes physically can't move the
+# iris that far relative to the eye-corner landmarks. GAZE_MOVEMENT_MIN_*
+# instead asks "did you move a believable amount in the right direction
+# from where you started", which sits comfortably below the measured real
+# range while still rejecting a fixed stare or camera noise. Tune these
+# against real measured gaze magnitudes, not the target scale.
+#
+# Split per axis because the two axes are NOT physically comparable:
+# horizontal iris travel is roughly bounded by the eye-corner-to-corner
+# span, but vertical travel is additionally choked by the eyelids
+# occluding the iris before it can move as far — measured live, looking
+# left/right swings dx ~0.11-0.14, but looking up only swings dy ~0.02-0.05.
+# A single shared minimum tuned to the horizontal range (0.06) made every
+# straight-up target fail despite genuine movement, so each axis gets its
+# own threshold instead of forcing one number to fit both ranges.
+GAZE_MOVEMENT_MIN_X = 0.06   # horizontal — unchanged, matches measured ~0.11-0.14
+GAZE_MOVEMENT_MIN_Y = 0.03   # vertical — lower, matches measured ~0.02-0.05
+
+# A target coordinate at/near 0 (GAZE_TARGET_POOL values are exactly one of
+# -1.0/0.0/1.0) doesn't call for movement on that axis at all — e.g. a
+# pure-left target only cares about x. 0.5 cleanly separates "axis is -1/1"
+# from "axis is 0" for that exact value set.
+GAZE_TARGET_AXIS_EPS = 0.5
+
+# How many of the leading frames establish the "neutral" baseline gaze.
+GAZE_BASELINE_FRAMES = 3
+
+# Need at least this many usable (landmarked) frames to evaluate at all.
+MIN_FRAMES_FOR_GAZE_CHECK = 3
+
+
+def _eye_gaze(landmarks, iris_idxs, outer_idx, inner_idx, top_idx, bottom_idx):
+    """Gaze offset for a single eye, each axis in roughly [-1, 1]."""
+    iris_pts = [landmarks[i] for i in iris_idxs]
+    iris_x = sum(p[0] for p in iris_pts) / len(iris_pts)
+    iris_y = sum(p[1] for p in iris_pts) / len(iris_pts)
+
+    outer, inner = landmarks[outer_idx], landmarks[inner_idx]
+    x_min, x_max = min(outer[0], inner[0]), max(outer[0], inner[0])
+
+    top, bottom = landmarks[top_idx], landmarks[bottom_idx]
+    y_min, y_max = min(top[1], bottom[1]), max(top[1], bottom[1])
+
+    gx = 0.0 if (x_max - x_min) < 1e-6 else ((iris_x - x_min) / (x_max - x_min) - 0.5) * 2.0
+    gy = 0.0 if (y_max - y_min) < 1e-6 else ((iris_y - y_min) / (y_max - y_min) - 0.5) * 2.0
+
+    return gx, gy
+
+
+def estimate_gaze(landmarks):
+    """Return (gaze_x, gaze_y), each roughly in [-1, 1], estimating where
+    the eyes point: -1 = looking left/up, +1 = looking right/down, 0 =
+    center.
+
+    Computed as the iris center (mean of that eye's iris landmarks) mapped
+    to its position between the eye's corner/lid landmarks, averaged across
+    both eyes. Coordinates are in the RAW (unmirrored) captured-frame space
+    — the same space extract_landmarks() operates in.
+    """
+    if landmarks is None or len(landmarks) < _TOTAL_LANDMARKS_WITH_IRIS:
+        return (0.0, 0.0)
+
+    right_gx, right_gy = _eye_gaze(
+        landmarks, RIGHT_EYE_IRIS, RIGHT_EYE_OUTER, RIGHT_EYE_INNER, RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM
+    )
+    left_gx, left_gy = _eye_gaze(
+        landmarks, LEFT_EYE_IRIS, LEFT_EYE_OUTER, LEFT_EYE_INNER, LEFT_EYE_TOP, LEFT_EYE_BOTTOM
+    )
+
+    gaze_x = (right_gx + left_gx) / 2.0
+    gaze_y = (right_gy + left_gy) / 2.0
+
+    gaze_x = max(-1.0, min(1.0, gaze_x))
+    gaze_y = max(-1.0, min(1.0, gaze_y))
+
+    return (gaze_x, gaze_y)
+
+
+def _peak_axis_displacement(baseline_val, values, sign):
+    """Largest baseline-relative displacement across `values`, signed so a
+    move in the direction `sign` (+1/-1) reads positive. A frame that only
+    ever moves the *wrong* way yields a negative peak (never crosses zero).
+    """
+    if sign == 0 or not values:
+        return 0.0
+    return max((v - baseline_val) * sign for v in values)
+
+
+def _peak_axis_drift(baseline_val, values):
+    """Largest absolute baseline-relative displacement, direction-agnostic
+    — used for axes the target doesn't call for, purely to cap drift."""
+    if not values:
+        return 0.0
+    return max(abs(v - baseline_val) for v in values)
+
+
+def gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance=0.35):
+    """Shared implementation behind check_gaze_at_target() — computes the
+    baseline, the peak baseline-relative displacement per axis, and the
+    pass/fail decision, and returns all of it (not just the bool) so
+    callers that want to log *why* (e.g. main.py's DEBUG_METRICS gaze
+    summary) can do so without recomputing anything or risking it drifting
+    out of sync with the actual decision.
+
+    Grades on DIRECTION + RELATIVE MOVEMENT from baseline, NOT absolute
+    distance to the target's raw ±1.0 coordinate — estimate_gaze() only
+    ever swings roughly ±0.1-0.3 for genuine eye movement (it measures iris
+    position relative to the eye corners, not gaze angle in scene space),
+    so a target-distance check could never be satisfied. Instead: the first
+    GAZE_BASELINE_FRAMES frames establish a neutral baseline gaze, then for
+    each axis the target actually calls for (sign of target_x / target_y;
+    GAZE_TARGET_POOL values are exactly -1.0/0.0/1.0), the peak
+    baseline-relative displacement in that direction must reach that axis's
+    own minimum (GAZE_MOVEMENT_MIN_X horizontally, GAZE_MOVEMENT_MIN_Y
+    vertically — vertical range is physically smaller, eyelids occlude the
+    iris) — the target's absolute value is never required. An axis the
+    target doesn't call for (~0) needs no movement, but its peak drift is
+    still capped by `tolerance` so a large off-axis wander doesn't quietly
+    pass (e.g. drifting far up while "passing" a pure-left target). A fixed
+    stare fails because its peak displacement from its own baseline never
+    reaches the required axis's minimum.
+
+    Returns a dict: passed, baseline (x, y) or None, dx, dy (peak
+    displacements, or None if never computed), x_required, y_required,
+    reason (short diagnostic string).
+    """
+    frames = [lm for lm in landmarks_sequence if lm is not None]
+    if len(frames) < MIN_FRAMES_FOR_GAZE_CHECK:
+        return {"passed": False, "baseline": None, "dx": None, "dy": None,
+                "x_required": None, "y_required": None, "reason": "insufficient_frames"}
+
+    gazes = [estimate_gaze(lm) for lm in frames]
+
+    baseline_n = min(GAZE_BASELINE_FRAMES, len(gazes))
+    baseline_x = sum(g[0] for g in gazes[:baseline_n]) / baseline_n
+    baseline_y = sum(g[1] for g in gazes[:baseline_n]) / baseline_n
+
+    evaluation_gazes = gazes[baseline_n:] or gazes
+    if not evaluation_gazes:
+        return {"passed": False, "baseline": (baseline_x, baseline_y), "dx": None, "dy": None,
+                "x_required": None, "y_required": None, "reason": "no_evaluation_frames"}
+
+    gx_values = [gx for gx, _ in evaluation_gazes]
+    gy_values = [gy for _, gy in evaluation_gazes]
+
+    x_required = abs(target_x) > GAZE_TARGET_AXIS_EPS
+    y_required = abs(target_y) > GAZE_TARGET_AXIS_EPS
+
+    if x_required:
+        dx = _peak_axis_displacement(baseline_x, gx_values, 1.0 if target_x > 0 else -1.0)
+        x_ok = dx >= GAZE_MOVEMENT_MIN_X
+    else:
+        dx = _peak_axis_drift(baseline_x, gx_values)
+        x_ok = dx <= tolerance
+
+    if y_required:
+        dy = _peak_axis_displacement(baseline_y, gy_values, 1.0 if target_y > 0 else -1.0)
+        y_ok = dy >= GAZE_MOVEMENT_MIN_Y
+    else:
+        dy = _peak_axis_drift(baseline_y, gy_values)
+        y_ok = dy <= tolerance
+
+    passed = x_ok and y_ok
+    reason = "pass" if passed else ("no_x_movement" if not x_ok else "no_y_movement")
+
+    return {"passed": passed, "baseline": (baseline_x, baseline_y), "dx": dx, "dy": dy,
+            "x_required": x_required, "y_required": y_required, "reason": reason}
+
+
+def check_gaze_at_target(landmarks_sequence, target_x, target_y, tolerance=0.35):
+    """Given frames captured while a dot was shown at normalized position
+    (target_x, target_y) in [-1,1], return True if the gaze moved the right
+    way from its own neutral baseline. See gaze_check_detail() for the full
+    reasoning and diagnostic detail this delegates to."""
+    return gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance)["passed"]

@@ -10,20 +10,9 @@ jobs:
   backend-tests:
     name: Backend Tests
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:14
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: deepshield_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-
+    # No external services needed: database/mongo.py falls back to an
+    # in-memory store when MongoDB is unreachable, which is what we want
+    # for CI — the stub-based backend is fully self-contained.
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -34,10 +23,9 @@ jobs:
         run: |
           cd backend
           pip install -r requirements.txt
-          pip install pytest pytest-asyncio httpx
       - name: Run tests
         env:
-          DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/deepshield_test
+          APP_ENV: development
           SECRET_KEY: test-secret
           JWT_SECRET: test-jwt-secret
         run: |
