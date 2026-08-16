@@ -90,7 +90,8 @@ py -3.10 -m venv .venv
 # Or Command Prompt: .\.venv\Scripts\activate.bat
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env      # fill in your credentials
+Copy-Item .env.example .env  # fill in your credentials
+$env:APP_ENV="development"   
 uvicorn api.main:app --reload
 ```
 
