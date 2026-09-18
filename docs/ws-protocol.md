@@ -280,23 +280,63 @@ Clients must not hardcode this table: use `duration_seconds` from the `challenge
 
 ---
 
-## 8. `/call/signal` (WebRTC signaling relay)
+## 8. `/call/signal` (WebRTC signalling relay)
 
 ```
 ws://<host>/call/signal?token=<call_token>
+wss://<host>/call/signal?token=<call_token>
 ```
 
-A dumb relay. Every JSON message received is forwarded verbatim to every other socket connected with the **same call token**, and to no one else. The server parses nothing and adds nothing: offer/answer/ICE shapes are entirely between the peers.
+Peers are grouped by the call session's **`room_id`**, not by call token. The people in a call hold different call tokens, so the room is what puts them in the same group. Join a room (`POST /call/rooms` or `POST /call/rooms/{room_id}/join`) before connecting.
 
-| Condition | Behaviour |
+### Close codes
+
+| Code | Meaning |
 |---|---|
-| Token unknown, expired, **or revoked** | Close 4401 before accept (note: revoked is 4401 here, not 4403 — unlike `/call/monitor`) |
-| Non-JSON message | Socket closes |
-| Last peer disconnects | The relay group for that token is discarded |
+| 4401 | Call token unknown, expired, or missing |
+| 4403 | Call token revoked by a `red` escalation (same meaning as on `/call/monitor`) |
+| 4409 | Call token is valid but is not in a room — join one first |
 
-Peers are grouped by call token, **not** by room. Two users in the same room hold two different call tokens and therefore land in two different relay groups, so they cannot currently reach each other through this route. Room-scoped signaling is not implemented.
+All three are sent before the handshake is accepted.
 
----
+### Relaying
+
+Every JSON message received is forwarded to **every other peer in the same room**, with one field added:
+
+| Field | Type | Set by | Notes |
+|---|---|---|---|
+| `from` | string | **server** | The sender's `member_id`. Always overwrites any `from` the client supplied. |
+
+Address one peer by including `to`:
+
+| Field | Type | Set by | Notes |
+|---|---|---|---|
+| `to` | string | client | A `member_id` in the same room. Only that peer receives the message. Omitted or empty → all other peers receive it. Forwarded to the recipient unchanged. |
+
+Example — Alice (`mid-a`) sends:
+
+```json
+{"kind": "offer", "sdp": "v=0...", "to": "mid-b"}
+```
+
+Bob (`mid-b`) receives, and nobody else does:
+
+```json
+{"kind": "offer", "sdp": "v=0...", "to": "mid-b", "from": "mid-a"}
+```
+
+The server reads only `to`, sets only `from`, and neither parses nor validates anything else: offer/answer/ICE shapes are entirely between the peers.
+
+### Group lifetime
+
+| Event | Behaviour |
+|---|---|
+| Last peer disconnects | The group is **kept**. A reconnecting peer lands back in the same group. |
+| Room is evicted (`ROOM_TTL_SECONDS`) or deleted | The orphaned group is pruned on the next `/call/signal` connection |
+| Non-JSON message | The sender's socket closes; other peers are unaffected |
+| Send to a peer fails | That peer is dropped from the group |
+
+A message sent while no other peer is connected is **not** buffered — it is dropped.
 
 ## 9. REST routes
 

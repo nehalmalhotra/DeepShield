@@ -40,12 +40,23 @@ def test_documented_constants_match_the_code():
 
 
 def test_documented_close_codes_are_the_ones_the_code_sends():
+    """The set of app-defined close codes in the code == the set in the doc.
+
+    Matched by value rather than by source text, so a `close(code=X if ... else
+    Y)` still counts -- but a NEW code added to either side without the other
+    fails here.
+    """
     source = Path(main.__file__).read_text(encoding="utf-8")
 
-    assert "code=4401" in source
-    assert "code=4403" in source
+    in_code = set()
+    for call in re.findall(r"websocket\.close\(code=([^)]*)\)", source):
+        in_code.update(int(n) for n in re.findall(r"4\d{3}", call))
+
     text = _doc_text()
-    assert "| 4401 |" in text and "| 4403 |" in text
+    in_doc = {int(n) for n in re.findall(r"^\| (4\d{3}) \|", text, re.MULTILINE)}
+
+    assert in_code == {4401, 4403, 4409}, in_code
+    assert in_code == in_doc, f"code={in_code} doc={in_doc}"
 
 
 def test_documented_signals_keys_match_the_stub():

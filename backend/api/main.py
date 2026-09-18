@@ -953,8 +953,22 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
 # WebSockets
 # ════════════════════════════════════════════════════════════════════════════
 
-# token -> list[WebSocket] currently connected to /call/signal for that call
+# room_id -> list of {"ws", "member_id"} currently connected to /call/signal.
+# Keyed by ROOM, not by call token: the two people in a call hold two
+# different call tokens, so token-keyed groups could never reach each other.
 SIGNAL_ROOMS = {}
+
+
+def _prune_signal_rooms():
+    """Drop signalling groups whose room no longer exists.
+
+    A group is not discarded when its last peer disconnects -- the group is
+    the room, and a peer that reconnects must land back in the same one. This
+    only clears groups for rooms that have actually been evicted, so the map
+    cannot grow without bound.
+    """
+    for room_id in [r for r in SIGNAL_ROOMS if rooms.get_room(r) is None]:
+        del SIGNAL_ROOMS[room_id]
 
 
 def _member_id(call_session):
@@ -1269,27 +1283,54 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
 @app.websocket("/call/signal")
 async def call_signal(websocket: WebSocket, token: str = Query(...)):
-    """Plain WebRTC signaling relay (offer/answer/ICE) between the two
-    peers sharing a call_token. No media handling."""
+    """WebRTC signalling relay (offer/answer/ICE), scoped to a room.
+
+    Every message is forwarded verbatim to the other peers in the SAME ROOM
+    with a server-set "from": <sender member_id>. A message carrying
+    "to": <member_id> is delivered only to that peer. No media handling, and
+    nothing else in the payload is read or rewritten.
+    """
     call_session = get_call_session(token)
     if call_session is None:
-        await websocket.close(code=4401)
+        revoked = get_call_session(token, include_revoked=True)
+        await websocket.close(code=4403 if revoked else 4401)
+        return
+
+    room_id = call_session.get("room_id")
+    if not room_id:
+        # Signalling is meaningless without a room to signal inside: the
+        # caller must POST /call/rooms or /call/rooms/{id}/join first.
+        await websocket.close(code=4409)
         return
 
     await websocket.accept()
-    room = SIGNAL_ROOMS.setdefault(token, [])
-    room.append(websocket)
+    member_id = _member_id(call_session)
+    _prune_signal_rooms()
+    peers = SIGNAL_ROOMS.setdefault(room_id, [])
+    entry = {"ws": websocket, "member_id": member_id}
+    peers.append(entry)
 
     try:
         while True:
             msg = await websocket.receive_json()
-            for peer in room:
-                if peer is not websocket:
-                    await peer.send_json(msg)
+            # "from" is server-set and overwrites anything the client sent.
+            payload = {**msg, "from": member_id}
+            target = msg.get("to")
+
+            for peer in list(peers):
+                if peer["ws"] is websocket:
+                    continue
+                if target and peer["member_id"] != target:
+                    continue
+                try:
+                    await peer["ws"].send_json(payload)
+                except Exception:
+                    if peer in peers:
+                        peers.remove(peer)
     except WebSocketDisconnect:
         pass
+    except Exception:
+        pass
     finally:
-        if websocket in room:
-            room.remove(websocket)
-        if not room:
-            SIGNAL_ROOMS.pop(token, None)
+        if entry in peers:
+            peers.remove(entry)
