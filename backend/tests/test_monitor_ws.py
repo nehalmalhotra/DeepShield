@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
+import rooms
 
 
 def _call_token():
@@ -39,3 +40,65 @@ def test_monitor_websocket_rejects_invalid_call_token():
             pass
 
     assert exc_info.value.code == 4401
+
+
+def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
+    rooms.ROOMS.clear()
+    rooms._PHONE_ROOMS.clear()
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "9876543210", "Alice")
+    rooms.join_room(room_id, "9123456780", "Bob")
+    main.CALL_TOKENS.clear()
+    main.CALL_TOKENS["token-a"] = {
+        "phone": "9876543210", "name": "Alice", "room_id": room_id,
+        "created": main.time.time(),
+    }
+    main.CALL_TOKENS["token-b"] = {
+        "phone": "9123456780", "name": "Bob", "room_id": room_id,
+        "created": main.time.time(),
+    }
+    client = TestClient(main.app)
+
+    websocket_a = client.websocket_connect("/call/monitor?token=token-a")
+    websocket_a.__enter__()
+    websocket_b = client.websocket_connect("/call/monitor?token=token-b")
+    websocket_b.__enter__()
+
+    try:
+        snapshot_a = websocket_a.receive_json()
+        snapshot_b = websocket_b.receive_json()
+        assert snapshot_a["type"] == "room_snapshot"
+        assert any(member["name"] == "Bob" for member in snapshot_a["members"])
+        assert snapshot_b["type"] == "room_snapshot"
+
+        # B receives the green presence update emitted when B connects.
+        assert websocket_a.receive_json() == {
+            "type": "member_update",
+            "name": "Bob",
+            "phone_masked": "******6780",
+            "state": "green",
+        }
+
+        websocket_a.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        assert websocket_a.receive_json()["state"] == "yellow"
+        assert websocket_a.receive_json()["type"] == "challenge"
+        assert websocket_b.receive_json() == {
+            "type": "member_update",
+            "name": "Alice",
+            "phone_masked": "******3210",
+            "state": "yellow",
+        }
+
+        websocket_a.__exit__(None, None, None)
+        assert websocket_b.receive_json() == {
+            "type": "member_update",
+            "name": "Alice",
+            "phone_masked": "******3210",
+            "state": "offline",
+        }
+    finally:
+        try:
+            websocket_a.__exit__(None, None, None)
+        except Exception:
+            pass
+        websocket_b.__exit__(None, None, None)

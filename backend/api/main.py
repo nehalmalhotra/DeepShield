@@ -782,6 +782,53 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
 SIGNAL_ROOMS = {}
 
 
+async def _update_room_member(call_session, websocket, state):
+    room_id = call_session.get("room_id")
+    if not room_id:
+        return
+    room = rooms.get_room(room_id)
+    if room is None:
+        return
+    phone = call_session["phone"]
+    member = room["members"].get(phone)
+    if member is None or member["ws"] is not websocket:
+        return
+    state_changed = member["state"] != state
+    member["state"] = state
+    member["last_seen"] = time.time()
+    room["last_activity"] = member["last_seen"]
+    if state_changed:
+        await rooms.broadcast(room_id, {
+            "type": "member_update",
+            "name": member["name"],
+            "phone_masked": f"******{phone[-4:]}",
+            "state": state,
+        }, exclude_phone=phone)
+
+
+async def _mark_room_member_offline(call_session, websocket):
+    room_id = call_session.get("room_id")
+    if not room_id:
+        return
+    room = rooms.get_room(room_id)
+    if room is None:
+        return
+    phone = call_session["phone"]
+    member = room["members"].get(phone)
+    if member is None or member["ws"] is not websocket:
+        return
+    member["state"] = "offline"
+    member["ws"] = None
+    member["last_seen"] = time.time()
+    room["last_activity"] = member["last_seen"]
+    await rooms.broadcast(room_id, {
+        "type": "member_update",
+        "name": member["name"],
+        "phone_masked": f"******{phone[-4:]}",
+        "state": "offline",
+    }, exclude_phone=phone)
+
+
 @app.websocket("/call/monitor")
 async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
@@ -797,6 +844,27 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     tracker.last_challenge_at = time.time()
     active_challenge_prompt = None
     challenge_started_at = None
+    room_id = call_session.get("room_id")
+
+    if room_id:
+        room = rooms.get_room(room_id)
+        member = room["members"].get(call_session["phone"]) if room else None
+        if member is not None:
+            member["ws"] = websocket
+            member["state"] = tracker.state
+            member["last_seen"] = time.time()
+            room["last_activity"] = member["last_seen"]
+            await websocket.send_json({
+                "type": "room_snapshot",
+                "room_id": room_id,
+                "members": rooms.snapshot(room_id),
+            })
+            await rooms.broadcast(room_id, {
+                "type": "member_update",
+                "name": member["name"],
+                "phone_masked": f"******{call_session['phone'][-4:]}",
+                "state": tracker.state,
+            }, exclude_phone=call_session["phone"])
 
     try:
         while True:
@@ -817,6 +885,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 new_state = tracker.challenge_response(False)
                 active_challenge_prompt = None
                 challenge_started_at = None
+                await _update_room_member(call_session, websocket, new_state)
                 await websocket.send_json({
                     "type": "status",
                     "state": new_state,
@@ -833,6 +902,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                     result = {**result, "score": float(msg["debug_score"])}
                 state = tracker.feed_score(result)
+                await _update_room_member(call_session, websocket, state)
 
                 await websocket.send_json({
                     "type": "status",
@@ -881,6 +951,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 new_state = tracker.challenge_response(bool(passed))
                 active_challenge_prompt = None
                 challenge_started_at = None
+                await _update_room_member(call_session, websocket, new_state)
 
                 await websocket.send_json({
                     "type": "status",
@@ -894,6 +965,10 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     except WebSocketDisconnect:
         pass
+    except Exception:
+        pass
+    finally:
+        await _mark_room_member_offline(call_session, websocket)
 
 
 @app.websocket("/call/signal")

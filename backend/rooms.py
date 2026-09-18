@@ -1,10 +1,10 @@
 import os
 import secrets
-import string
 import time
 
 
 ROOM_TTL_SECONDS = float(os.getenv("ROOM_TTL_SECONDS", "7200"))
+MEMBER_STALE_SECONDS = float(os.getenv("MEMBER_STALE_SECONDS", "30"))
 ROOM_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ROOM_ID_LENGTH = 6
 
@@ -90,6 +90,8 @@ def snapshot(room_id):
     result = []
     for phone, member in room["members"].items():
         state = member["state"]
+        if now - member["last_seen"] > MEMBER_STALE_SECONDS:
+            state = "stale"
         result.append({
             "name": member["name"],
             "phone_masked": f"******{phone[-4:]}",
