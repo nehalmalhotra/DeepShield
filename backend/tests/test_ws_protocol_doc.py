@@ -103,3 +103,38 @@ def test_documented_message_types_are_the_ones_implemented():
 
     for message_type in ("frame", "challenge_response"):
         assert re.search(rf"^### `{message_type}`$", text, re.MULTILINE), message_type
+
+
+def test_every_field_the_server_puts_in_a_challenge_is_documented():
+    """A field added to challenge_message() without a doc row fails here."""
+    text = _doc_text()
+
+    for field in main.challenge_message("blink_smile"):
+        if field == "type":
+            continue
+        assert f"| `{field}` |" in text, f"challenge.{field} is not documented"
+
+    # remaining_seconds is the one clients must count down from.
+    assert "| `remaining_seconds` | number |" in text
+    assert "**What to count down from.**" in text
+
+
+def test_doc_records_that_passed_is_debug_gated():
+    """The client-asserted challenge result is debug-only; §3 must say so in
+    the same terms as debug_score, or an extension author will trust it."""
+    text = _doc_text()
+
+    gate = "`DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`"
+    # Stated for BOTH the frame debug_score and the challenge_response passed.
+    assert text.count(gate) >= 2
+    assert "the same gate as `debug_score`" in text
+    assert "the result is server-decided" in text
+
+
+def test_doc_records_the_signalling_relay_fields():
+    text = _doc_text()
+
+    assert "| `from` | string | **server** |" in text
+    assert "| `to` | string | client |" in text
+    # Grouped by room, not by token — the whole point of the rewrite.
+    assert "not by call token" in text
