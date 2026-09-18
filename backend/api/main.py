@@ -577,11 +577,19 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
+    tracker = EscalationTracker()
+    tracker.last_challenge_at = time.time()
     CALL_TOKENS[call_token] = {
         "phone": phone,
         "name": user.get("name"),
         "room_id": None,
         "created": time.time(),
+        # Escalation state lives on the call session, not on the monitor
+        # socket, so a dropped/re-opened socket resumes where it left off
+        # instead of silently restarting at green.
+        "tracker": tracker,
+        "challenge_prompt": None,
+        "challenge_started_at": None,
     }
     return {"ok": True, "call_token": call_token}
 
@@ -863,21 +871,55 @@ async def _mark_room_member_offline(call_session, websocket):
     }, exclude_phone=phone)
 
 
+def _call_tracker(call_session):
+    """The call session's EscalationTracker, created on first use.
+
+    Sessions minted by /call/join-verify always carry one; this also covers
+    sessions built directly (tests, future call-token sources).
+    """
+    tracker = call_session.get("tracker")
+    if tracker is None:
+        tracker = EscalationTracker()
+        tracker.last_challenge_at = time.time()
+        call_session["tracker"] = tracker
+    return tracker
+
+
+def _clear_challenge(call_session):
+    call_session["challenge_prompt"] = None
+    call_session["challenge_started_at"] = None
+
+
+def _expire_stale_challenge(call_session, tracker):
+    """Resolve, as failed, a challenge whose deadline passed while the
+    monitor socket was disconnected. Returns True if one was resolved."""
+    started_at = call_session.get("challenge_started_at")
+    if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
+        return False
+    tracker.challenge_response(False)
+    _clear_challenge(call_session)
+    return True
+
+
 @app.websocket("/call/monitor")
 async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
-    results through an EscalationTracker; emits status/challenge messages;
-    accepts challenge_response and re-evaluates."""
+    results through the call session's EscalationTracker; emits status/challenge
+    messages; accepts challenge_response and re-evaluates.
+
+    The tracker belongs to the call token, so reconnecting with the same token
+    resumes the existing state, any pending challenge, and its deadline -- a
+    deadline that lapsed while disconnected is resolved as a failed challenge
+    before the first status message goes out.
+    """
     call_session = get_call_session(token)
     if call_session is None:
         await websocket.close(code=4401)
         return
 
     await websocket.accept()
-    tracker = EscalationTracker()
-    tracker.last_challenge_at = time.time()
-    active_challenge_prompt = None
-    challenge_started_at = None
+    tracker = _call_tracker(call_session)
+    _expire_stale_challenge(call_session, tracker)
     room_id = call_session.get("room_id")
 
     if room_id:
@@ -900,11 +942,27 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 "state": tracker.state,
             }, exclude_phone=call_session["phone"])
 
+    # Opening status: green on a fresh connection, and wherever the call
+    # session already stood on a reconnect.
+    await websocket.send_json({
+        "type": "status",
+        "state": tracker.state,
+        "score": None,
+        "signals": None,
+    })
+    if call_session.get("challenge_prompt"):
+        await websocket.send_json({
+            "type": "challenge",
+            "prompt": call_session["challenge_prompt"],
+        })
+
     try:
         while True:
             receive_timeout = None
-            if challenge_started_at is not None:
-                receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (time.time() - challenge_started_at)
+            if call_session.get("challenge_started_at") is not None:
+                receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (
+                    time.time() - call_session["challenge_started_at"]
+                )
 
             try:
                 if receive_timeout is not None and receive_timeout <= 0:
@@ -917,8 +975,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     )
             except asyncio.TimeoutError:
                 new_state = tracker.challenge_response(False)
-                active_challenge_prompt = None
-                challenge_started_at = None
+                _clear_challenge(call_session)
                 await _update_room_member(call_session, websocket, new_state)
                 await websocket.send_json({
                     "type": "status",
@@ -948,24 +1005,25 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 should_challenge = (
                     state == escalation.YELLOW and
                     tracker.challenge_pending and
-                    active_challenge_prompt is None
+                    call_session.get("challenge_prompt") is None
                 )
-                if state == escalation.GREEN and active_challenge_prompt is None:
+                if state == escalation.GREEN and call_session.get("challenge_prompt") is None:
                     should_challenge = (
                         time.time() - tracker.last_challenge_at >= CHALLENGE_INTERVAL_SECONDS
                     )
 
                 if should_challenge:
-                    active_challenge_prompt = random.choice(sessions.PROMPTS)
                     tracker.last_challenge_at = time.time()
-                    challenge_started_at = tracker.last_challenge_at
+                    call_session["challenge_prompt"] = random.choice(sessions.PROMPTS)
+                    call_session["challenge_started_at"] = tracker.last_challenge_at
                     await websocket.send_json({
                         "type": "challenge",
-                        "prompt": active_challenge_prompt,
+                        "prompt": call_session["challenge_prompt"],
                     })
 
             elif mtype == "challenge_response":
                 passed = msg.get("passed")
+                active_challenge_prompt = call_session.get("challenge_prompt")
 
                 if passed is None:
                     # Fall back to evaluating supplied frames against the
@@ -983,8 +1041,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     )
 
                 new_state = tracker.challenge_response(bool(passed))
-                active_challenge_prompt = None
-                challenge_started_at = None
+                _clear_challenge(call_session)
                 await _update_room_member(call_session, websocket, new_state)
 
                 await websocket.send_json({

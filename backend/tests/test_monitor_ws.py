@@ -18,6 +18,11 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
     client = TestClient(main.app)
 
     with client.websocket_connect(f"/call/monitor?token={_call_token()}") as websocket:
+        # Opening status for a fresh call session.
+        assert websocket.receive_json() == {
+            "type": "status", "state": "green", "score": None, "signals": None,
+        }
+
         websocket.send_json({"type": "frame", "frame": ""})
         assert websocket.receive_json()["state"] == "green"
 
@@ -70,6 +75,10 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
         assert snapshot_a["type"] == "room_snapshot"
         assert any(member["name"] == "Bob" for member in snapshot_a["members"])
         assert snapshot_b["type"] == "room_snapshot"
+
+        # Each socket's own opening status follows its room snapshot.
+        assert websocket_a.receive_json()["type"] == "status"
+        assert websocket_b.receive_json()["type"] == "status"
 
         # B receives the green presence update emitted when B connects.
         assert websocket_a.receive_json() == {
