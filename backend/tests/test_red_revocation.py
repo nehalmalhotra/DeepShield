@@ -5,7 +5,7 @@ closes the monitor socket with 4403. The revoked token is then dead for the
 monitor socket (4403 rather than 4401) and for the room REST routes (401).
 Recovery is a fresh /call/join-verify: a new gaze gate, a new token, a new
 tracker at green -- and re-joining the room the old token was in replaces
-that phone's entry instead of adding a second one.
+that member's entry instead of adding a second one.
 """
 import pytest
 from fastapi.testclient import TestClient
@@ -22,11 +22,11 @@ PHONE = "9876543210"
 @pytest.fixture(autouse=True)
 def clear_state():
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     main.CALL_TOKENS.clear()
     yield
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     main.CALL_TOKENS.clear()
 
 
@@ -35,11 +35,23 @@ def client():
     return TestClient(main.app)
 
 
+def _seed_enrolled_user(phone=PHONE, name="Alice", member_id="mid-red"):
+    """One users_collection record with a known member_id, so a hand-built
+    call token and a real /call/join-verify resolve to the SAME member."""
+    fields = {"name": name, "face_encoding": [0.1] * 128, "member_id": member_id}
+    if main.users_collection.find_one({"phone": phone}) is None:
+        main.users_collection.insert_one({"phone": phone, **fields})
+    else:
+        main.users_collection.update_one({"phone": phone}, {"$set": fields})
+    return member_id
+
+
 def _call_token(token="red-test-token", phone=PHONE, name="Alice"):
     tracker = main.EscalationTracker()
     tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
+        "member_id": "mid-red",
         "name": name,
         "room_id": None,
         "created": main.time.time(),
@@ -111,6 +123,7 @@ def test_room_routes_treat_a_revoked_token_as_unauthorized(client):
 
 
 def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
+    _seed_enrolled_user()
     token = _call_token()
     room_id = client.post(
         "/call/rooms", headers={"Authorization": f"Bearer {token}"},
@@ -119,14 +132,6 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
     _drive_to_red(client, token)
 
     # Recovery: a brand-new gaze gate + join-verify mints a fresh token.
-    main.users_collection.update_one(
-        {"phone": PHONE}, {"$set": {"name": "Alice", "face_encoding": [0.1] * 128}},
-    )
-    if main.users_collection.find_one({"phone": PHONE}) is None:
-        main.users_collection.insert_one({
-            "phone": PHONE, "name": "Alice", "face_encoding": [0.1] * 128,
-        })
-
     gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=2)
     for i in range(2):
         sessions.record_gaze_result(gaze_session, i, True)
@@ -140,6 +145,8 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
 
     assert new_token != token
     assert main.CALL_TOKENS[new_token]["tracker"].state == "green"
+    # Same person: the new token resolves to the record's existing member_id.
+    assert main.CALL_TOKENS[new_token]["member_id"] == "mid-red"
 
     rejoined = client.post(
         f"/call/rooms/{room_id}/join",
@@ -148,6 +155,6 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
 
     assert rejoined.status_code == 200
     members = rejoined.json()["members"]
-    entries = [m for m in members if m["phone_masked"] == f"******{PHONE[-4:]}"]
+    entries = [m for m in members if m["member_id"] == "mid-red"]
     assert len(entries) == 1
     assert entries[0]["state"] == "offline"

@@ -9,11 +9,19 @@ ROOM_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ROOM_ID_LENGTH = 6
 
 ROOMS = {}
-_PHONE_ROOMS = {}
+# member_id -> room_id. Members are keyed by member_id, never by phone: two
+# accounts can share a phone's last 4 digits (all phone_masked shows), so the
+# mask is a display field and the member_id is the identity.
+_MEMBER_ROOMS = {}
 
 
 class RoomNotFoundError(Exception):
     pass
+
+
+def mask_phone(phone):
+    """Display form of a phone: ****** + last 4 digits."""
+    return f"******{(phone or '')[-4:]}"
 
 
 def evict_expired():
@@ -24,9 +32,9 @@ def evict_expired():
     ]
     for room_id in expired_ids:
         room = ROOMS.pop(room_id)
-        for phone in room["members"]:
-            if _PHONE_ROOMS.get(phone) == room_id:
-                del _PHONE_ROOMS[phone]
+        for member_id in room["members"]:
+            if _MEMBER_ROOMS.get(member_id) == room_id:
+                del _MEMBER_ROOMS[member_id]
 
 
 def create_room():
@@ -55,45 +63,48 @@ def _require_room(room_id):
     return room
 
 
-def join_room(room_id, phone, name):
+def join_room(room_id, member_id, phone, name):
     room = _require_room(room_id)
-    previous_room_id = _PHONE_ROOMS.get(phone)
+    previous_room_id = _MEMBER_ROOMS.get(member_id)
     if previous_room_id and previous_room_id != room_id:
         previous_room = ROOMS.get(previous_room_id)
         if previous_room is not None:
-            previous_room["members"].pop(phone, None)
+            previous_room["members"].pop(member_id, None)
             previous_room["last_activity"] = time.time()
 
     now = time.time()
-    member = room["members"].get(phone)
+    member = room["members"].get(member_id)
 
     if member is None:
-        room["members"][phone] = {
+        room["members"][member_id] = {
+            "member_id": member_id,
             "name": name,
+            "phone_masked": mask_phone(phone),
             "state": "offline",
             "last_seen": now,
             "ws": None,
         }
     else:
-        # Same phone re-joining the room it is already in (a fresh call token
-        # after a RED revocation, say): update the one entry in place rather
-        # than adding a second, and drop it back to offline until its new
-        # monitor socket connects.
+        # Same person re-joining the room they are already in (a fresh call
+        # token after a RED revocation, say): update the one entry in place
+        # rather than adding a second, and drop it back to offline until the
+        # new monitor socket connects.
         member["name"] = name
+        member["phone_masked"] = mask_phone(phone)
         member["state"] = "offline"
         member["last_seen"] = now
         member["ws"] = None
 
     room["last_activity"] = now
-    _PHONE_ROOMS[phone] = room_id
+    _MEMBER_ROOMS[member_id] = room_id
     return room
 
 
-def leave_room(room_id, phone):
+def leave_room(room_id, member_id):
     room = _require_room(room_id)
-    room["members"].pop(phone, None)
-    if _PHONE_ROOMS.get(phone) == room_id:
-        del _PHONE_ROOMS[phone]
+    room["members"].pop(member_id, None)
+    if _MEMBER_ROOMS.get(member_id) == room_id:
+        del _MEMBER_ROOMS[member_id]
     room["last_activity"] = time.time()
 
 
@@ -101,13 +112,14 @@ def snapshot(room_id):
     room = _require_room(room_id)
     now = time.time()
     result = []
-    for phone, member in room["members"].items():
+    for member_id, member in room["members"].items():
         state = member["state"]
         if now - member["last_seen"] > MEMBER_STALE_SECONDS:
             state = "stale"
         result.append({
+            "member_id": member_id,
             "name": member["name"],
-            "phone_masked": f"******{phone[-4:]}",
+            "phone_masked": member["phone_masked"],
             "state": state,
             "last_seen": member["last_seen"],
         })
@@ -115,11 +127,11 @@ def snapshot(room_id):
     return result
 
 
-async def broadcast(room_id, message, exclude_phone=None):
+async def broadcast(room_id, message, exclude_member_id=None):
     room = _require_room(room_id)
     room["last_activity"] = time.time()
-    for phone, member in list(room["members"].items()):
-        if phone == exclude_phone or member["ws"] is None:
+    for member_id, member in list(room["members"].items()):
+        if member_id == exclude_member_id or member["ws"] is None:
             continue
         try:
             await member["ws"].send_json(message)

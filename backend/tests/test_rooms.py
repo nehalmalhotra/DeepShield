@@ -6,10 +6,10 @@ import rooms
 @pytest.fixture(autouse=True)
 def clear_rooms():
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     yield
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
 
 
 def test_create_room_yields_unique_six_character_ids():
@@ -23,30 +23,57 @@ def test_create_room_yields_unique_six_character_ids():
 def test_join_adds_member():
     room_id = rooms.create_room()
 
-    rooms.join_room(room_id, "9876543210", "Alice")
+    rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
 
-    assert rooms.ROOMS[room_id]["members"]["9876543210"]["name"] == "Alice"
-    assert rooms.ROOMS[room_id]["members"]["9876543210"]["state"] == "offline"
+    assert rooms.ROOMS[room_id]["members"]["m-alice"]["name"] == "Alice"
+    assert rooms.ROOMS[room_id]["members"]["m-alice"]["state"] == "offline"
 
 
 def test_joining_second_room_moves_member():
     first = rooms.create_room()
     second = rooms.create_room()
 
-    rooms.join_room(first, "9876543210", "Alice")
-    rooms.join_room(second, "9876543210", "Alice")
+    rooms.join_room(first, "m-alice", "9876543210", "Alice")
+    rooms.join_room(second, "m-alice", "9876543210", "Alice")
 
-    assert "9876543210" not in rooms.ROOMS[first]["members"]
-    assert "9876543210" in rooms.ROOMS[second]["members"]
+    assert "m-alice" not in rooms.ROOMS[first]["members"]
+    assert "m-alice" in rooms.ROOMS[second]["members"]
+
+
+def test_rejoining_the_same_room_replaces_the_entry_in_place():
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
+    rooms.ROOMS[room_id]["members"]["m-alice"]["state"] = "green"
+
+    rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
+
+    assert len(rooms.ROOMS[room_id]["members"]) == 1
+    assert rooms.ROOMS[room_id]["members"]["m-alice"]["state"] == "offline"
+
+
+def test_two_members_sharing_a_phone_suffix_stay_separate():
+    """phone_masked collides on the last 4 digits; member_id must not."""
+    room_id = rooms.create_room()
+
+    rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
+    rooms.join_room(room_id, "m-bob", "9000003210", "Bob")
+
+    members = rooms.snapshot(room_id)
+
+    assert len(members) == 2
+    assert {m["phone_masked"] for m in members} == {"******3210"}
+    assert {m["member_id"] for m in members} == {"m-alice", "m-bob"}
+    assert {m["name"] for m in members} == {"Alice", "Bob"}
 
 
 def test_snapshot_masks_phone():
     room_id = rooms.create_room()
-    rooms.join_room(room_id, "+919876543210", "Alice")
+    rooms.join_room(room_id, "m-alice", "+919876543210", "Alice")
 
     members = rooms.snapshot(room_id)
 
     assert members == [{
+        "member_id": "m-alice",
         "name": "Alice",
         "phone_masked": "******3210",
         "state": "offline",

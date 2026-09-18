@@ -3,6 +3,7 @@ import asyncio
 import inspect
 import os
 import random
+import secrets
 import time
 from datetime import datetime
 from typing import List, Optional
@@ -287,6 +288,33 @@ def _do_send_otp(phone, name):
     return response
 
 
+def _new_member_id():
+    """A stable, non-guessable public id for one account.
+
+    12 hex chars. Generated once per user record and never changed: it is the
+    identity the room protocol and the extension key members by, because
+    phone_masked (****** + last 4) is a display field two accounts can share.
+    """
+    return secrets.token_hex(6)
+
+
+def ensure_member_id(user, phone):
+    """The record's member_id, generated and persisted if it has none.
+
+    Lazy backfill for records created before member ids existed, so an old
+    account gets one the first time it needs it rather than on a migration.
+    """
+    member_id = (user or {}).get("member_id")
+    if member_id:
+        return member_id
+
+    member_id = _new_member_id()
+    users_collection.update_one({"phone": phone}, {"$set": {"member_id": member_id}})
+    if user is not None:
+        user["member_id"] = member_id
+    return member_id
+
+
 def _upsert_user(phone, name):
     """Create or update the single users_collection record for `phone`.
 
@@ -298,8 +326,12 @@ def _upsert_user(phone, name):
     user = users_collection.find_one({"phone": phone})
 
     if user is None:
-        users_collection.insert_one({"phone": phone, "name": name})
+        users_collection.insert_one({
+            "phone": phone, "name": name, "member_id": _new_member_id(),
+        })
         return name
+
+    ensure_member_id(user, phone)
 
     if name:
         users_collection.update_one({"phone": phone}, {"$set": {"name": name}})
@@ -581,6 +613,7 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     tracker.last_challenge_at = time.time()
     CALL_TOKENS[call_token] = {
         "phone": phone,
+        "member_id": ensure_member_id(user, phone),
         "name": user.get("name"),
         "room_id": None,
         "created": time.time(),
@@ -789,7 +822,8 @@ def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require
 @app.post("/call/rooms")
 def create_call_room(call_session: dict = Depends(require_call_token)):
     room_id = rooms.create_room()
-    rooms.join_room(room_id, call_session["phone"], call_session["name"])
+    rooms.join_room(room_id, _member_id(call_session),
+                    call_session["phone"], call_session["name"])
     call_session["room_id"] = room_id
     return {"room_id": room_id}
 
@@ -797,7 +831,8 @@ def create_call_room(call_session: dict = Depends(require_call_token)):
 @app.post("/call/rooms/{room_id}/join")
 def join_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
     try:
-        rooms.join_room(room_id, call_session["phone"], call_session["name"])
+        rooms.join_room(room_id, _member_id(call_session),
+                        call_session["phone"], call_session["name"])
     except rooms.RoomNotFoundError:
         raise HTTPException(status_code=404, detail="room_not_found")
     call_session["room_id"] = room_id
@@ -807,7 +842,7 @@ def join_call_room(room_id: str, call_session: dict = Depends(require_call_token
 @app.post("/call/rooms/{room_id}/leave")
 def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
     try:
-        rooms.leave_room(room_id, call_session["phone"])
+        rooms.leave_room(room_id, _member_id(call_session))
     except rooms.RoomNotFoundError:
         raise HTTPException(status_code=404, detail="room_not_found")
     if call_session.get("room_id") == room_id:
@@ -820,7 +855,7 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
     room = rooms.get_room(room_id)
     if room is None:
         raise HTTPException(status_code=404, detail="room_not_found")
-    if call_session["phone"] not in room["members"]:
+    if _member_id(call_session) not in room["members"]:
         raise HTTPException(status_code=403, detail="not_room_member")
     return {"room_id": room_id, "members": rooms.snapshot(room_id)}
 
@@ -833,15 +868,42 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
 SIGNAL_ROOMS = {}
 
 
-async def _update_room_member(call_session, websocket, state):
+def _member_id(call_session):
+    """The call session's member id.
+
+    Sessions minted by /call/join-verify always carry one; this also covers
+    sessions built directly (tests, future call-token sources) by deriving a
+    stable per-session id rather than letting them collide under None.
+    """
+    member_id = call_session.get("member_id")
+    if not member_id:
+        member_id = _new_member_id()
+        call_session["member_id"] = member_id
+    return member_id
+
+
+def _member_update_message(member):
+    """The member_update payload for a room member entry."""
+    return {
+        "type": "member_update",
+        "member_id": member["member_id"],
+        "name": member["name"],
+        "phone_masked": member["phone_masked"],
+        "state": member["state"],
+    }
+
+
+def _own_member(call_session):
+    """(room_id, room, member) for this call session, or (None, None, None)."""
     room_id = call_session.get("room_id")
-    if not room_id:
-        return
-    room = rooms.get_room(room_id)
+    room = rooms.get_room(room_id) if room_id else None
     if room is None:
-        return
-    phone = call_session["phone"]
-    member = room["members"].get(phone)
+        return None, None, None
+    return room_id, room, room["members"].get(_member_id(call_session))
+
+
+async def _update_room_member(call_session, websocket, state):
+    room_id, room, member = _own_member(call_session)
     if member is None or member["ws"] is not websocket:
         return
     state_changed = member["state"] != state
@@ -849,35 +911,20 @@ async def _update_room_member(call_session, websocket, state):
     member["last_seen"] = time.time()
     room["last_activity"] = member["last_seen"]
     if state_changed:
-        await rooms.broadcast(room_id, {
-            "type": "member_update",
-            "name": member["name"],
-            "phone_masked": f"******{phone[-4:]}",
-            "state": state,
-        }, exclude_phone=phone)
+        await rooms.broadcast(room_id, _member_update_message(member),
+                              exclude_member_id=member["member_id"])
 
 
 async def _mark_room_member_offline(call_session, websocket):
-    room_id = call_session.get("room_id")
-    if not room_id:
-        return
-    room = rooms.get_room(room_id)
-    if room is None:
-        return
-    phone = call_session["phone"]
-    member = room["members"].get(phone)
+    room_id, room, member = _own_member(call_session)
     if member is None or member["ws"] is not websocket:
         return
     member["state"] = "offline"
     member["ws"] = None
     member["last_seen"] = time.time()
     room["last_activity"] = member["last_seen"]
-    await rooms.broadcast(room_id, {
-        "type": "member_update",
-        "name": member["name"],
-        "phone_masked": f"******{phone[-4:]}",
-        "state": "offline",
-    }, exclude_phone=phone)
+    await rooms.broadcast(room_id, _member_update_message(member),
+                          exclude_member_id=member["member_id"])
 
 
 def _call_tracker(call_session):
@@ -913,24 +960,15 @@ def _expire_stale_challenge(call_session, tracker):
 async def _broadcast_member_state(call_session, state):
     """Set this member's room state and tell the room, without requiring an
     owning socket (used when the call token is revoked and its socket dies)."""
-    room_id = call_session.get("room_id")
-    room = rooms.get_room(room_id) if room_id else None
-    if room is None:
-        return
-    phone = call_session["phone"]
-    member = room["members"].get(phone)
+    room_id, room, member = _own_member(call_session)
     if member is None:
         return
     member["state"] = state
     member["ws"] = None
     member["last_seen"] = time.time()
     room["last_activity"] = member["last_seen"]
-    await rooms.broadcast(room_id, {
-        "type": "member_update",
-        "name": member["name"],
-        "phone_masked": f"******{phone[-4:]}",
-        "state": state,
-    }, exclude_phone=phone)
+    await rooms.broadcast(room_id, _member_update_message(member),
+                          exclude_member_id=member["member_id"])
 
 
 async def _revoke_call_session(call_session, websocket, score=None, signals=None):
@@ -976,7 +1014,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     if room_id:
         room = rooms.get_room(room_id)
-        member = room["members"].get(call_session["phone"]) if room else None
+        member = room["members"].get(_member_id(call_session)) if room else None
         if member is not None:
             member["ws"] = websocket
             member["state"] = tracker.state
@@ -985,14 +1023,11 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             await websocket.send_json({
                 "type": "room_snapshot",
                 "room_id": room_id,
+                "self_member_id": member["member_id"],
                 "members": rooms.snapshot(room_id),
             })
-            await rooms.broadcast(room_id, {
-                "type": "member_update",
-                "name": member["name"],
-                "phone_masked": f"******{call_session['phone'][-4:]}",
-                "state": tracker.state,
-            }, exclude_phone=call_session["phone"])
+            await rooms.broadcast(room_id, _member_update_message(member),
+                                  exclude_member_id=member["member_id"])
 
     # A challenge whose deadline lapsed while disconnected has just resolved
     # to RED, which revokes the token exactly as it would mid-call.

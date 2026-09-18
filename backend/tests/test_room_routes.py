@@ -10,17 +10,18 @@ import rooms
 @pytest.fixture(autouse=True)
 def clear_state():
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     main.CALL_TOKENS.clear()
     yield
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     main.CALL_TOKENS.clear()
 
 
-def add_call_token(token, phone, name):
+def add_call_token(token, phone, name, member_id=None):
     main.CALL_TOKENS[token] = {
         "phone": phone,
+        "member_id": member_id or f"mid-{token}",
         "name": name,
         "room_id": None,
         "created": time.time(),

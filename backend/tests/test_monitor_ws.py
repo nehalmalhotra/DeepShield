@@ -26,7 +26,9 @@ class _closing:
 
 def _call_token():
     token = "monitor-test-token"
-    main.CALL_TOKENS[token] = {"phone": "9876543210", "created": main.time.time()}
+    main.CALL_TOKENS[token] = {
+        "phone": "9876543210", "member_id": "mid-monitor", "created": main.time.time(),
+    }
     return token
 
 
@@ -70,17 +72,17 @@ def test_monitor_websocket_rejects_invalid_call_token():
 
 def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
     rooms.ROOMS.clear()
-    rooms._PHONE_ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     room_id = rooms.create_room()
-    rooms.join_room(room_id, "9876543210", "Alice")
-    rooms.join_room(room_id, "9123456780", "Bob")
+    rooms.join_room(room_id, "mid-a", "9876543210", "Alice")
+    rooms.join_room(room_id, "mid-b", "9123456780", "Bob")
     main.CALL_TOKENS.clear()
     main.CALL_TOKENS["token-a"] = {
-        "phone": "9876543210", "name": "Alice", "room_id": room_id,
+        "phone": "9876543210", "member_id": "mid-a", "name": "Alice", "room_id": room_id,
         "created": main.time.time(),
     }
     main.CALL_TOKENS["token-b"] = {
-        "phone": "9123456780", "name": "Bob", "room_id": room_id,
+        "phone": "9123456780", "member_id": "mid-b", "name": "Bob", "room_id": room_id,
         "created": main.time.time(),
     }
     client = TestClient(main.app)
@@ -104,6 +106,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
         # B receives the green presence update emitted when B connects.
         assert websocket_a.receive_json() == {
             "type": "member_update",
+            "member_id": "mid-b",
             "name": "Bob",
             "phone_masked": "******6780",
             "state": "green",
@@ -114,6 +117,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
         assert websocket_a.receive_json()["type"] == "challenge"
         assert websocket_b.receive_json() == {
             "type": "member_update",
+            "member_id": "mid-a",
             "name": "Alice",
             "phone_masked": "******3210",
             "state": "yellow",
@@ -122,6 +126,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
         websocket_a.__exit__(None, None, None)
         assert websocket_b.receive_json() == {
             "type": "member_update",
+            "member_id": "mid-a",
             "name": "Alice",
             "phone_masked": "******3210",
             "state": "offline",

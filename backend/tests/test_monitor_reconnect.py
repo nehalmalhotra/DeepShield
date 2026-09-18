@@ -26,6 +26,7 @@ def client():
 def _call_token(token="reconnect-test-token"):
     main.CALL_TOKENS[token] = {
         "phone": "9876543210",
+        "member_id": "mid-reconnect",
         "name": "Alice",
         "room_id": None,
         "created": main.time.time(),
