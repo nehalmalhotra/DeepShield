@@ -10,9 +10,9 @@ from auth_jwt import TokenError, decode_token, issue_token
 
 
 def test_issue_and_decode_roundtrip():
-    token = issue_token("123456789012")
+    token = issue_token("9876543210")
     payload = decode_token(token)
-    assert payload["aadhaar"] == "123456789012"
+    assert payload["phone"] == "9876543210"
     assert "exp" in payload
 
 
@@ -29,7 +29,7 @@ def test_decode_garbage_token_raises_invalid():
 
 
 def test_decode_expired_token_raises():
-    token = issue_token("123456789012", expire_minutes=-1)
+    token = issue_token("9876543210", expire_minutes=-1)
     with pytest.raises(TokenError) as exc_info:
         decode_token(token)
     assert exc_info.value.reason == "token_expired"
@@ -37,7 +37,7 @@ def test_decode_expired_token_raises():
 
 def test_decode_wrong_secret_raises_invalid():
     bad_token = jwt.encode(
-        {"aadhaar": "123", "exp": int(time.time()) + 60},
+        {"phone": "9876543210", "exp": int(time.time()) + 60},
         "wrong-secret",
         algorithm=auth_jwt.JWT_ALGORITHM,
     )
@@ -68,7 +68,7 @@ def test_enroll_challenge_rejects_garbage_token(client):
 
 
 def test_enroll_challenge_accepts_valid_token(client):
-    token = issue_token("999888777666")
+    token = issue_token("9998887776")
     r = client.get("/enroll/challenge", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200
     assert "session_id" in r.json()

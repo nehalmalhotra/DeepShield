@@ -45,7 +45,7 @@ import websockets
 
 BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:8000")
 WS_URL = os.getenv("WS_URL", BASE_URL.replace("http://", "ws://").replace("https://", "wss://"))
-AADHAAR = "999900001111"
+PHONE = "9999000011"
 NAME = "Smoke Test User"
 
 
@@ -69,7 +69,7 @@ def main():
 
     with httpx.Client(base_url=BASE_URL, timeout=10.0) as client:
         step("POST /auth/send-otp")
-        r = client.post("/auth/send-otp", json={"aadhaar": AADHAAR, "name": NAME})
+        r = client.post("/auth/send-otp", json={"phone": PHONE, "name": NAME})
         r.raise_for_status()
         body = r.json()
         print(body)
@@ -77,7 +77,7 @@ def main():
         assert dev_otp, "expected dev_otp in response (run server with APP_ENV=development)"
 
         step("POST /auth/verify-otp")
-        r = client.post("/auth/verify-otp", json={"aadhaar": AADHAAR, "otp": dev_otp})
+        r = client.post("/auth/verify-otp", json={"phone": PHONE, "otp": dev_otp})
         r.raise_for_status()
         body = r.json()
         print(body)

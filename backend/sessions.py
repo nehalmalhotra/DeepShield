@@ -1,7 +1,7 @@
 """Enrollment session management.
 
 Module-level SESSIONS dict keyed by session_id (uuid4 hex), created by
-GET /enroll/challenge (and its legacy alias GET /register/challenge).
+GET /enroll/challenge.
 Sessions expire after SESSION_TIMEOUT_SECONDS.
 
 This module owns:
@@ -80,13 +80,13 @@ def is_expired(session):
     return time.time() - session["created"] > SESSION_TIMEOUT_SECONDS
 
 
-def create_session(aadhaar=None, prompt_count=3):
+def create_session(phone=None, prompt_count=3):
     """Create a new enrollment session, returns (session_id, session)."""
     selected = random.sample(PROMPTS, prompt_count)
     session_id = uuid4().hex
 
     session = {
-        "aadhaar": aadhaar,
+        "phone": phone,
         "prompts": selected,
         "created": time.time(),
         "monitor_encodings": [],
@@ -230,7 +230,7 @@ GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
 
 
-def create_gaze_session(aadhaar=None, dot_count=GAZE_ENROLL_DOT_COUNT):
+def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     """Create a dedicated gaze-challenge session. Returns (session_id, session).
 
     Targets are NOT pre-sampled up front (that let a failed retry always
@@ -247,7 +247,7 @@ def create_gaze_session(aadhaar=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     session_id = uuid4().hex
     session = {
         "kind": "gaze",
-        "aadhaar": aadhaar,
+        "phone": phone,
         "created": time.time(),
         "dot_count": dot_count,
         "last_revealed_target": [None] * dot_count,

@@ -18,7 +18,7 @@ DeepShield closes this gap.
 
 | Phase          | Description                                                                                               |
 | -------------- | --------------------------------------------------------------------------------------------------------- |
-| **Enrollment** | One-time Aadhaar OTP verification + liveness challenges. Encrypted behavioral baseline stored securely.   |
+| **Enrollment** | One-time phone OTP verification + liveness challenges. Encrypted behavioral baseline stored securely.     |
 | **Monitoring** | Live frame capture → physiological & behavioral signal extraction → comparison against personal baseline. |
 | **Inference**  | Real-time suspicion scores for all participants with anomaly alerts and live certification badges.        |
 
@@ -36,7 +36,7 @@ DeepShield closes this gap.
 ```
 deepshield/
 ├── frontend/        # React.js — session UI, badge overlay, registration
-├── backend/         # FastAPI — REST/WebSocket API, Aadhaar integration
+├── backend/         # FastAPI — REST/WebSocket API, phone integration
 ├── ml/              # PyTorch — deepfake detection (FaceForensics++/GenConViT)
 ├── cv/              # MediaPipe — landmark detection, rPPG, blink, lip-sync
 ├── database/        # PostgreSQL — user baselines, session data
@@ -50,7 +50,7 @@ deepshield/
 **Frontend:** React.js · getUserMedia API · Canvas API · HTML/CSS/JS  
 **Backend:** Python · FastAPI · REST + WebSockets · JWT · HTTPS  
 **ML/CV:** PyTorch · FaceForensics++ · GenConViT · MediaPipe Face Mesh · NumPy  
-**Identity:** UIDAI Aadhaar Sandbox API · PostgreSQL / Firebase  
+**Identity:** Phone OTP · PostgreSQL / Firebase
 **Deployment:** Vercel (frontend) · Render (backend)
 
 ---
@@ -60,7 +60,7 @@ deepshield/
 - Minimum 720p webcam
 - Web browser environment (Chrome / Firefox / Edge)
 - Inference latency target: **< 200ms**
-- Sandbox Aadhaar API (production requires licensing)
+- SMS delivery provider configuration required for production
 - Adequate ambient lighting required for rPPG
 
 ---
@@ -120,7 +120,7 @@ psql -U postgres -f schemas/init.sql
 
 | Month | Milestone                                                                                   |
 | ----- | ------------------------------------------------------------------------------------------- |
-| 1     | Literature review, environment setup, Aadhaar sandbox registration                          |
+| 1     | Literature review, environment setup, phone OTP registration                                |
 | 2     | rPPG extraction, blink detection, head motion tracking, lip-sync analysis, baseline builder |
 | 3     | FastAPI backend, REST/WebSocket endpoints, PostgreSQL schema, getUserMedia capture          |
 | 4     | Registration UI, badge overlay, integration testing, spoof attack simulations               |
@@ -134,7 +134,7 @@ psql -U postgres -f schemas/init.sql
 | ------------------- | -------------------------------------------------------------------------------------------------- |
 | **ML**              | rPPG signal extraction, anomaly detection engine, behavioral baseline modeling, model optimization |
 | **Computer Vision** | Blink pattern recognition, head motion dynamics, lip-sync coordination, frame processing pipeline  |
-| **Backend**         | Aadhaar API integration, PostgreSQL schema, FastAPI REST endpoints                                 |
+| **Backend**         | Phone OTP integration, PostgreSQL schema, FastAPI REST endpoints                                   |
 | **Frontend**        | Chrome extension, registration UI, dashboard interface, badge rendering                            |
 | **QA**              | Integration testing, spoof attack simulations, performance benchmarking, demo preparation          |
 

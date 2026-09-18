@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 import cv_engine
 import escalation
@@ -48,7 +48,7 @@ DEFAULT_MAX_DURATION_MS = 6000
 
 # ── Auth dependency ──────────────────────────────────────────────────────────
 def require_auth(authorization: str = Header(None)):
-    """Validate the Bearer JWT, return its payload (contains 'aadhaar')."""
+    """Validate the Bearer JWT, return its payload (contains 'phone')."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="missing_token")
 
@@ -62,13 +62,29 @@ def require_auth(authorization: str = Header(None)):
 
 # ── Request Models ────────────────────────────────────────────────────────────
 class SendOtpRequest(BaseModel):
-    aadhaar: str
+    phone: str
     name: str
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value):
+        if not ((len(value) == 10 and value.isdigit()) or
+                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
+            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
+        return value
 
 
 class VerifyOtpRequest(BaseModel):
-    aadhaar: str
+    phone: str
     otp: str
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value):
+        if not ((len(value) == 10 and value.isdigit()) or
+                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
+            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
+        return value
 
 
 class VerifyPromptRequest(BaseModel):
@@ -82,10 +98,10 @@ class VerifyPromptRequest(BaseModel):
 
 
 # Legacy shape kept verbatim for the /register/verify-frames alias — old
-# clients don't send session_id/prompt_index and identify the prompt/aadhaar
+# clients don't send session_id/prompt_index and identify the prompt/phone
 # directly in the body.
 class LegacyVerifyFramesRequest(BaseModel):
-    aadhaar: str
+    phone: str
     prompt: str
     frames: list
     timestamps: list = []
@@ -241,11 +257,11 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
 # backward-compat /register/* aliases)
 # ════════════════════════════════════════════════════════════════════════════
 
-def _do_send_otp(aadhaar, name):
-    if not aadhaar or not name:
-        raise HTTPException(status_code=400, detail="aadhaar and name are required")
+def _do_send_otp(phone, name):
+    if not phone or not name:
+        raise HTTPException(status_code=400, detail="phone and name are required")
 
-    otp = generate_otp(aadhaar)
+    otp = generate_otp(phone)
 
     response = {"ok": True}
     if os.getenv("APP_ENV", "development") == "development":
@@ -254,19 +270,19 @@ def _do_send_otp(aadhaar, name):
     return response
 
 
-def _do_verify_otp(aadhaar, otp):
-    if not aadhaar or not otp:
-        raise HTTPException(status_code=400, detail="aadhaar and otp are required")
+def _do_verify_otp(phone, otp):
+    if not phone or not otp:
+        raise HTTPException(status_code=400, detail="phone and otp are required")
 
-    if not verify_otp(aadhaar, otp):
+    if not verify_otp(phone, otp):
         return {"ok": False, "error": "invalid_otp"}
 
-    token = issue_token(aadhaar)
+    token = issue_token(phone)
     return {"ok": True, "token": token}
 
 
-def _do_challenge(aadhaar):
-    session_id, session = sessions.create_session(aadhaar=aadhaar, prompt_count=DEFAULT_PROMPT_COUNT)
+def _do_challenge(phone):
+    session_id, session = sessions.create_session(phone=phone, prompt_count=DEFAULT_PROMPT_COUNT)
     prompts_meta = [_prompt_meta(p, i) for i, p in enumerate(session["prompts"])]
     return {"session_id": session_id, "prompts": prompts_meta}
 
@@ -275,7 +291,7 @@ def _do_reveal(session_id, index):
     return sessions.reveal(session_id, index)
 
 
-def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
+def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
                        monitor_frames, monitor_timestamps, reveal_shown_at):
     """Runs `def` (threadpool) — this does frame decode + real CV work
     (cv_engine, Section 2) + stubbed ML work (ml_signals, Section 3),
@@ -289,8 +305,6 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
         if prompt_index is None or not (0 <= prompt_index < len(session["prompts"])):
             return {"ok": False, "detail": "invalid_session"}
         prompt = session["prompts"][prompt_index]
-        if aadhaar:
-            session["aadhaar"] = aadhaar
     else:
         return {"ok": False, "detail": "invalid_session"}
 
@@ -356,13 +370,13 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
 
     if not liveness_ok:
         sessions.record_prompt_result(session, prompt, False, reaction_ms)
-        return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, aadhaar)
+        return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
     # ── Face-match via the ML stub ──────────────────────────────────────────
     encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
     mean_enc = _mean_encoding(encodings)
 
-    user = users_collection.find_one({"aadhaar": aadhaar}) if aadhaar else None
+    user = users_collection.find_one({"phone": phone}) if phone else None
 
     if user:
         stored = user["face_encoding"]
@@ -371,7 +385,7 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
         final_ok = bool(face_match and liveness_ok)
 
         users_collection.update_one(
-            {"aadhaar": aadhaar},
+            {"phone": phone},
             {"$push": {
                 "liveness_sessions": {
                     "prompt": prompt,
@@ -387,7 +401,7 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
         sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
 
         detail = "Liveness and face match passed" if final_ok else "Face match failed"
-        return _finalize_response(final_ok, detail, session, prompt_index, aadhaar, extra={
+        return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
             "distance": float(distance),
             "face_match": face_match,
             "liveness_ok": liveness_ok,
@@ -395,7 +409,7 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
 
     else:
         users_collection.insert_one({
-            "aadhaar": aadhaar,
+            "phone": phone,
             "face_encoding": list(mean_enc),
             "baseline": {"reaction": 0.4},
             "liveness_sessions": [{
@@ -408,7 +422,7 @@ def _do_verify_prompt(aadhaar, session_id, prompt_index, frames, timestamps,
 
         sessions.record_prompt_result(session, prompt, True, reaction_ms)
 
-        return _finalize_response(True, "Baseline enrolled", session, prompt_index, aadhaar, extra={
+        return _finalize_response(True, "Baseline enrolled", session, prompt_index, phone, extra={
             "face_match": True,
             "liveness_ok": True,
         })
@@ -440,7 +454,7 @@ def _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_a
     return None
 
 
-def _finalize_response(ok, detail, session, prompt_index, aadhaar, extra=None):
+def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
     resp = {"ok": ok, "detail": detail}
     if extra:
         resp.update(extra)
@@ -458,9 +472,9 @@ def _finalize_response(ok, detail, session, prompt_index, aadhaar, extra=None):
                 "identity_consistent": flags["identity_consistent"],
                 "timestamp": datetime.utcnow(),
             }
-            if aadhaar:
+            if phone:
                 users_collection.update_one(
-                    {"aadhaar": aadhaar},
+                    {"phone": phone},
                     {"$push": {"liveness_sessions": summary}},
                 )
             print(f"SESSION FINALIZED: continuity_ok={flags['continuity_ok']}, "
@@ -473,7 +487,7 @@ def _finalize_response(ok, detail, session, prompt_index, aadhaar, extra=None):
     return resp
 
 
-def _do_join_verify(aadhaar, frames, gaze_session_id=None):
+def _do_join_verify(phone, frames, gaze_session_id=None):
     """Verify the caller's face against their enrolled baseline once more,
     then issue a short-lived call_token for /call/monitor and /call/signal.
 
@@ -500,12 +514,12 @@ def _do_join_verify(aadhaar, frames, gaze_session_id=None):
                 return {"ok": False, "detail": "No face landmarks detected"}
 
     call_token = uuid4().hex
-    CALL_TOKENS[call_token] = {"aadhaar": aadhaar, "created": time.time()}
+    CALL_TOKENS[call_token] = {"phone": phone, "created": time.time()}
     return {"ok": True, "call_token": call_token}
 
 
-def _do_gaze_challenge(aadhaar, dot_count):
-    session_id, _session = sessions.create_gaze_session(aadhaar=aadhaar, dot_count=dot_count)
+def _do_gaze_challenge(phone, dot_count):
+    session_id, _session = sessions.create_gaze_session(phone=phone, dot_count=dot_count)
     return {"session_id": session_id, "dot_count": dot_count}
 
 
@@ -602,17 +616,17 @@ def get_call_session(call_token):
 
 @app.post("/auth/send-otp")
 def auth_send_otp(request: SendOtpRequest):
-    return _do_send_otp(request.aadhaar, request.name)
+    return _do_send_otp(request.phone, request.name)
 
 
 @app.post("/auth/verify-otp")
 def auth_verify_otp(request: VerifyOtpRequest):
-    return _do_verify_otp(request.aadhaar, request.otp)
+    return _do_verify_otp(request.phone, request.otp)
 
 
 @app.get("/enroll/challenge")
 def enroll_challenge(payload: dict = Depends(require_auth)):
-    return _do_challenge(payload["aadhaar"])
+    return _do_challenge(payload["phone"])
 
 
 @app.get("/enroll/reveal")
@@ -624,7 +638,7 @@ def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
 @app.post("/enroll/verify-prompt")
 def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
     return _do_verify_prompt(
-        payload["aadhaar"], request.session_id, request.prompt_index,
+        payload["phone"], request.session_id, request.prompt_index,
         request.frames, request.timestamps,
         request.monitor_frames, request.monitor_timestamps,
         request.reveal_shown_at,
@@ -634,7 +648,7 @@ def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(r
 @app.get("/enroll/gaze-challenge")
 def enroll_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT),
                            payload: dict = Depends(require_auth)):
-    return _do_gaze_challenge(payload["aadhaar"], dot_count)
+    return _do_gaze_challenge(payload["phone"], dot_count)
 
 
 @app.get("/enroll/gaze-reveal")
@@ -650,18 +664,18 @@ def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(requi
 
 @app.post("/call/join-verify")
 def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
-    return _do_join_verify(payload["aadhaar"], request.frames, request.gaze_session_id)
+    return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Backward-compat aliases for the CURRENT frontend (unauthenticated, aadhaar
+# Backward-compat aliases for the CURRENT frontend (unauthenticated, phone
 # carried in the request body as before — NOT wrapped in require_auth so the
 # existing UI keeps working during the transition).
 # ════════════════════════════════════════════════════════════════════════════
 
 @app.post("/register/send-otp")
 def register_send_otp(request: SendOtpRequest):
-    result = _do_send_otp(request.aadhaar, request.name)
+    result = _do_send_otp(request.phone, request.name)
     # legacy shape: {"status": "otp_sent", "otp": ...}
     legacy = {"status": "otp_sent"}
     if "dev_otp" in result:
@@ -671,13 +685,13 @@ def register_send_otp(request: SendOtpRequest):
 
 @app.post("/register/verify-otp")
 def register_verify_otp(request: VerifyOtpRequest):
-    result = _do_verify_otp(request.aadhaar, request.otp)
+    result = _do_verify_otp(request.phone, request.otp)
     return {"status": "verified" if result["ok"] else "failed"}
 
 
 @app.get("/register/challenge")
 def register_challenge():
-    result = _do_challenge(aadhaar=None)
+    result = _do_challenge(phone=None)
     session = sessions.SESSIONS[result["session_id"]]
     client_prompts = [
         {"key": sessions.make_unresolved(p) if sessions.is_directional(p) else p,
@@ -694,7 +708,7 @@ def register_reveal(session_id: str = Query(...), index: int = Query(...)):
 
 @app.get("/register/gaze-challenge")
 def register_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT)):
-    return _do_gaze_challenge(aadhaar=None, dot_count=dot_count)
+    return _do_gaze_challenge(phone=None, dot_count=dot_count)
 
 
 @app.get("/register/gaze-reveal")
@@ -714,7 +728,7 @@ def register_verify_frames(request: LegacyVerifyFramesRequest):
 
     if session_id is not None:
         return _do_verify_prompt(
-            request.aadhaar, session_id, prompt_index,
+            request.phone, session_id, prompt_index,
             request.frames, request.timestamps,
             request.monitor_frames, request.monitor_timestamps,
             request.reveal_shown_at,
@@ -754,14 +768,14 @@ def register_verify_frames(request: LegacyVerifyFramesRequest):
     encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
     mean_enc = _mean_encoding(encodings)
 
-    user = users_collection.find_one({"aadhaar": request.aadhaar})
+    user = users_collection.find_one({"phone": request.phone})
     if user:
         stored = user["face_encoding"]
         distance = sessions.l2_distance(stored, mean_enc)
         face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
         final_ok = bool(face_match and liveness_ok)
         users_collection.update_one(
-            {"aadhaar": request.aadhaar},
+            {"phone": request.phone},
             {"$push": {"liveness_sessions": {
                 "prompt": request.prompt, "distance": float(distance),
                 "face_match": face_match, "liveness_ok": liveness_ok,
@@ -773,7 +787,7 @@ def register_verify_frames(request: LegacyVerifyFramesRequest):
                 "face_match": face_match, "liveness_ok": liveness_ok}
 
     users_collection.insert_one({
-        "aadhaar": request.aadhaar,
+        "phone": request.phone,
         "face_encoding": list(mean_enc),
         "baseline": {"reaction": 0.4},
         "liveness_sessions": [{"prompt": request.prompt, "liveness_ok": True,

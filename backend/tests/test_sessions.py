@@ -5,7 +5,7 @@ import sessions
 
 
 def _fresh_session(prompt_count=3):
-    session_id, session = sessions.create_session(aadhaar="test-aadhaar", prompt_count=prompt_count)
+    session_id, session = sessions.create_session(phone="9876543210", prompt_count=prompt_count)
     return session_id, session
 
 
@@ -13,7 +13,7 @@ def test_create_and_get_session_roundtrip():
     session_id, session = _fresh_session()
     fetched = sessions.get_session(session_id)
     assert fetched is session
-    assert fetched["aadhaar"] == "test-aadhaar"
+    assert fetched["phone"] == "9876543210"
     assert len(fetched["prompts"]) == 3
 
 

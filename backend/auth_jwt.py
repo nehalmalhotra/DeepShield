@@ -1,7 +1,7 @@
 """JWT issuance and validation for authenticated endpoints.
 
-On successful /auth/verify-otp (or the legacy /register/verify-otp alias),
-the caller gets a JWT containing the aadhaar and an expiry. All /enroll/*
+On successful /auth/verify-otp, the caller gets a JWT containing the phone and
+an expiry. All /enroll/*
 and /call/* endpoints require a valid Bearer token via `require_auth`.
 """
 import os
@@ -22,11 +22,11 @@ class TokenError(Exception):
         super().__init__(reason)
 
 
-def issue_token(aadhaar, expire_minutes=None):
-    """Issue a JWT containing the aadhaar and an expiry claim."""
+def issue_token(phone, expire_minutes=None):
+    """Issue a JWT containing the phone and an expiry claim."""
     minutes = expire_minutes if expire_minutes is not None else ACCESS_TOKEN_EXPIRE_MINUTES
     payload = {
-        "aadhaar": aadhaar,
+        "phone": phone,
         "iat": int(time.time()),
         "exp": int(time.time()) + minutes * 60,
     }

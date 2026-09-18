@@ -108,26 +108,26 @@ def test_check_gaze_at_target_fails_with_no_frames():
 # holds whatever was most recently revealed for each index.
 
 def test_create_gaze_session_has_n_dot_slots():
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=3)
     assert session["kind"] == "gaze"
     assert session["dot_count"] == 3
     assert session["last_revealed_target"] == [None, None, None]  # nothing revealed yet
 
 
 def test_create_gaze_session_default_is_enroll_count():
-    _, session = sessions.create_gaze_session(aadhaar="123")
+    _, session = sessions.create_gaze_session(phone="9876543210")
     assert session["dot_count"] == sessions.GAZE_ENROLL_DOT_COUNT == 3
 
 
 def test_create_gaze_session_join_count():
-    _, session = sessions.create_gaze_session(aadhaar="123", dot_count=sessions.GAZE_JOIN_DOT_COUNT)
+    _, session = sessions.create_gaze_session(phone="9876543210", dot_count=sessions.GAZE_JOIN_DOT_COUNT)
     assert session["dot_count"] == 2
 
 
 def test_full_sequence_never_exposed_at_once():
     """The only way to learn a target is reveal_gaze() one index at a time —
     nothing in the challenge-creation response exposes the sequence."""
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=3)
     # simulate the /enroll/gaze-challenge response shape: session_id + count only
     challenge_response = {"session_id": session_id, "dot_count": session["dot_count"]}
     assert "last_revealed_target" not in challenge_response
@@ -135,7 +135,7 @@ def test_full_sequence_never_exposed_at_once():
 
 
 def test_reveal_gaze_returns_valid_pool_positions_and_records_them():
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=3)
     for i in range(3):
         result = sessions.reveal_gaze(session_id, i)
         assert "error" not in result
@@ -151,7 +151,7 @@ def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():
     DIFFERENT position every time — never the one just shown — closing
     the hole where an attacker who fails once could learn/replay a fixed
     spot for that index."""
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=1)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
     previous = sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, False)  # failed — eligible for retry
     for _ in range(10):
@@ -165,7 +165,7 @@ def test_reveal_gaze_keeps_position_fixed_once_passed():
     """Once a dot has PASSED, its position is fixed in history — a later
     reveal_gaze() call for that index (e.g. a stale client re-fetch) must
     not re-roll it."""
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=1)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
     first = sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, True)  # passed — position now fixed
     again = sessions.reveal_gaze(session_id, 0)
@@ -178,20 +178,20 @@ def test_reveal_gaze_invalid_session():
 
 
 def test_reveal_gaze_invalid_index():
-    session_id, _ = sessions.create_gaze_session(aadhaar="123", dot_count=3)
+    session_id, _ = sessions.create_gaze_session(phone="9876543210", dot_count=3)
     result = sessions.reveal_gaze(session_id, 99)
     assert result["error"] == "invalid_index"
 
 
 def test_reveal_gaze_rejects_non_gaze_session():
     # An action-prompt session (create_session) is not a gaze session.
-    session_id, _ = sessions.create_session(aadhaar="123", prompt_count=3)
+    session_id, _ = sessions.create_session(phone="9876543210", prompt_count=3)
     result = sessions.reveal_gaze(session_id, 0)
     assert result["error"] == "invalid_session"
 
 
 def test_record_gaze_result_and_gaze_step_passed():
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=2)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=2)
     assert sessions.gaze_step_passed(session) is False  # nothing recorded yet
 
     sessions.record_gaze_result(session, 0, True)
@@ -202,7 +202,7 @@ def test_record_gaze_result_and_gaze_step_passed():
 
 
 def test_gaze_step_fails_if_any_dot_failed():
-    session_id, session = sessions.create_gaze_session(aadhaar="123", dot_count=2)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=2)
     sessions.record_gaze_result(session, 0, True)
     sessions.record_gaze_result(session, 1, False)
     assert sessions.gaze_step_passed(session) is False
