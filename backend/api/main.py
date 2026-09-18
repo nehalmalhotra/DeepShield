@@ -21,6 +21,7 @@ import cv_engine
 import escalation
 import ml_signals
 import sessions
+import rooms
 from api.auth import generate_otp, is_otp_on_cooldown, verify_otp
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import users_collection
@@ -649,6 +650,16 @@ def get_call_session(call_token):
     return record
 
 
+def require_call_token(authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="missing_token")
+    call_token = authorization.split(" ", 1)[1].strip()
+    call_session = get_call_session(call_token)
+    if call_session is None:
+        raise HTTPException(status_code=401, detail="invalid_call_token")
+    return call_session
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # New contract routes (JWT-protected per spec)
 # ════════════════════════════════════════════════════════════════════════════
@@ -722,6 +733,45 @@ def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require
         return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
+
+
+@app.post("/call/rooms")
+def create_call_room(call_session: dict = Depends(require_call_token)):
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, call_session["phone"], call_session["name"])
+    call_session["room_id"] = room_id
+    return {"room_id": room_id}
+
+
+@app.post("/call/rooms/{room_id}/join")
+def join_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+    try:
+        rooms.join_room(room_id, call_session["phone"], call_session["name"])
+    except rooms.RoomNotFoundError:
+        raise HTTPException(status_code=404, detail="room_not_found")
+    call_session["room_id"] = room_id
+    return {"room_id": room_id, "members": rooms.snapshot(room_id)}
+
+
+@app.post("/call/rooms/{room_id}/leave")
+def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+    try:
+        rooms.leave_room(room_id, call_session["phone"])
+    except rooms.RoomNotFoundError:
+        raise HTTPException(status_code=404, detail="room_not_found")
+    if call_session.get("room_id") == room_id:
+        call_session["room_id"] = None
+    return {"ok": True}
+
+
+@app.get("/call/rooms/{room_id}")
+def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+    room = rooms.get_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail="room_not_found")
+    if call_session["phone"] not in room["members"]:
+        raise HTTPException(status_code=403, detail="not_room_member")
+    return {"room_id": room_id, "members": rooms.snapshot(room_id)}
 
 
 # ════════════════════════════════════════════════════════════════════════════
