@@ -36,7 +36,9 @@ def _passed_gaze_session(phone, dot_count=2):
 def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
     token = issue_token("1111222233")
     headers = {"Authorization": f"Bearer {token}"}
-    m.users_collection.insert_one({"phone": "1111222233", "name": "Alice"})
+    m.users_collection.insert_one({
+        "phone": "1111222233", "name": "Alice", "face_encoding": [0.1] * 128,
+    })
 
     gaze_session_id = _passed_gaze_session("1111222233", dot_count=2)
 

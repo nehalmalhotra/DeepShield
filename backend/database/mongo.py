@@ -31,9 +31,10 @@ class _InMemoryCollection:
         if document is None:
             return SimpleNamespace(matched_count=0, modified_count=0)
 
-        push_updates = update.get("$push", {})
+        for field, value in update.get("$set", {}).items():
+            document[field] = value
 
-        for field, value in push_updates.items():
+        for field, value in update.get("$push", {}).items():
             document.setdefault(field, []).append(value)
 
         return SimpleNamespace(matched_count=1, modified_count=1)

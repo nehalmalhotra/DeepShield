@@ -22,7 +22,7 @@ import escalation
 import ml_signals
 import sessions
 import rooms
-from api.auth import generate_otp, is_otp_on_cooldown, verify_otp
+from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import users_collection
 from escalation import EscalationTracker
@@ -278,7 +278,7 @@ def _do_send_otp(phone, name):
     if is_otp_on_cooldown(phone):
         raise HTTPException(status_code=429, detail="otp_cooldown")
 
-    otp = generate_otp(phone)
+    otp = generate_otp(phone, name)
 
     response = {"ok": True}
     if os.getenv("APP_ENV", "development") == "development":
@@ -287,14 +287,39 @@ def _do_send_otp(phone, name):
     return response
 
 
+def _upsert_user(phone, name):
+    """Create or update the single users_collection record for `phone`.
+
+    There is exactly one record per phone for the whole lifetime of the
+    account: it is born here at verify-otp time (holding only phone + name)
+    and later gains face_encoding/baseline/liveness_sessions when the user
+    enrolls. Returns the name now stored on it.
+    """
+    user = users_collection.find_one({"phone": phone})
+
+    if user is None:
+        users_collection.insert_one({"phone": phone, "name": name})
+        return name
+
+    if name:
+        users_collection.update_one({"phone": phone}, {"$set": {"name": name}})
+        return name
+
+    return user.get("name")
+
+
 def _do_verify_otp(phone, otp):
     if not phone or not otp:
         raise HTTPException(status_code=400, detail="phone and otp are required")
 
+    # Read the name off the OTP record first — verify_otp() consumes it.
+    name = get_otp_name(phone)
+
     if not verify_otp(phone, otp):
         raise HTTPException(status_code=401, detail="invalid_otp")
 
-    token = issue_token(phone)
+    name = _upsert_user(phone, name)
+    token = issue_token(phone, name)
     return {"ok": True, "token": token}
 
 
@@ -399,7 +424,7 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
 
     user = users_collection.find_one({"phone": phone}) if phone else None
 
-    if user:
+    if user and user.get("face_encoding"):
         stored = user["face_encoding"]
         distance = sessions.l2_distance(stored, mean_enc)
         face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
@@ -429,8 +454,10 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         })
 
     else:
-        users_collection.insert_one({
-            "phone": phone,
+        # First enrollment for this phone. The record already exists (it was
+        # created at verify-otp time with the user's name), so this ADDS the
+        # enrollment fields to it rather than inserting a second record.
+        enrollment = {
             "face_encoding": list(mean_enc),
             "baseline": {"reaction": 0.4},
             "liveness_sessions": [{
@@ -439,7 +466,12 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
                 "ok": True,
                 "timestamp": datetime.utcnow(),
             }],
-        })
+        }
+
+        if user is None:
+            users_collection.insert_one({"phone": phone, "name": None, **enrollment})
+        else:
+            users_collection.update_one({"phone": phone}, {"$set": enrollment})
 
         sessions.record_prompt_result(session, prompt, True, reaction_ms)
 
@@ -530,8 +562,10 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     if not sessions.gaze_step_passed(gaze_session):
         return {"ok": False, "detail": "gaze_check_failed"}
 
+    # A user who verified an OTP but never enrolled has a record with no
+    # face_encoding — that is "not enrolled" just as much as no record.
     user = users_collection.find_one({"phone": phone})
-    if user is None:
+    if user is None or not user.get("face_encoding"):
         raise HTTPException(status_code=404, detail="not_enrolled")
 
     if frames:
@@ -545,7 +579,7 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     call_token = uuid4().hex
     CALL_TOKENS[call_token] = {
         "phone": phone,
-        "name": user.get("name", phone),
+        "name": user.get("name"),
         "room_id": None,
         "created": time.time(),
     }

@@ -6,11 +6,12 @@ OTP_TTL_SECONDS = 300
 OTP_COOLDOWN_SECONDS = 30
 OTP_MAX_ATTEMPTS = 3
 
-def generate_otp(phone):
+def generate_otp(phone, name=None):
     now = time.time()
     otp = str(random.randint(100000, 999999))
     otp_store[phone] = {
         "otp": otp,
+        "name": name,
         "created_at": now,
         "expires_at": now + OTP_TTL_SECONDS,
         "attempts": 0,
@@ -27,6 +28,16 @@ def verify_otp(phone, otp):
         return True
     record["attempts"] += 1
     return False
+
+
+def get_otp_name(phone):
+    """Name supplied at send-otp time for this phone, if any.
+
+    verify_otp() deletes the record on success, so callers that need the
+    name must read it BEFORE verifying.
+    """
+    record = otp_store.get(phone)
+    return record.get("name") if record else None
 
 
 def is_otp_on_cooldown(phone):
