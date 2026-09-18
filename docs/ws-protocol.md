@@ -1,0 +1,350 @@
+# DeepShield `/call/monitor` protocol
+
+Contract for clients (browser app, browser extension). Version: matches backend commit adding `/call/me`.
+
+---
+
+## 1. Tokens
+
+| Token | Issued by | Sent as | Lifetime |
+|---|---|---|---|
+| JWT | `POST /auth/verify-otp` | `Authorization: Bearer <jwt>` | `ACCESS_TOKEN_EXPIRE_MINUTES` (default 60 min) |
+| call token | `POST /call/join-verify` | `Authorization: Bearer <call_token>`, or `?token=` on the WebSocket | `CALL_TOKEN_TTL_SECONDS` = 3600 s, or until revoked |
+
+JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
+
+A call token is bound to one user and holds the live escalation state. It is revoked permanently when the escalation state reaches `red`. Recovery is a new `POST /call/join-verify`.
+
+---
+
+## 2. Connect
+
+```
+ws://<host>/call/monitor?token=<call_token>
+wss://<host>/call/monitor?token=<call_token>      # when the page is https
+```
+
+`token` is a required query parameter. There is no `Authorization` header on the WebSocket handshake.
+
+On accept, the server sends, in order:
+
+1. `room_snapshot` — only if the call token is currently in a room.
+2. `status` — always. State is `green` on a first connect, or the resumed state on a reconnect.
+3. `challenge` — only if a challenge was outstanding when the socket dropped.
+
+A challenge whose `timeout_seconds` elapsed while the socket was disconnected is resolved as failed *before* step 2, so the first `status` may be `red` (and is then immediately followed by a 4403 close).
+
+### Close codes
+
+| Code | Meaning | Client action |
+|---|---|---|
+| 4401 | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
+| 4403 | Call token revoked by a `red` escalation | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
+| 1000 | Normal closure (client-initiated) | None |
+| other / abnormal | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
+
+4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when a live session escalates to red.
+
+---
+
+## 3. Client → server messages
+
+All messages are JSON objects with a `type` field.
+
+### `frame`
+
+```json
+{
+  "type": "frame",
+  "frame": "data:image/jpeg;base64,...",
+  "debug_score": 0.7
+}
+```
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `type` | string | yes | `"frame"` |
+| `frame` | string | yes | JPEG data URL or bare base64. An undecodable value scores as a normal frame with no face. |
+| `debug_score` | number | no | 0..1. Overrides the computed score. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`. Ignored otherwise. |
+
+Every `frame` produces exactly one `status` reply, and may be followed by a `challenge`.
+
+### `challenge_response`
+
+```json
+{
+  "type": "challenge_response",
+  "frames": ["data:image/jpeg;base64,...", "..."],
+  "passed": true
+}
+```
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `type` | string | yes | `"challenge_response"` |
+| `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. |
+| `passed` | boolean | no | Client-asserted result. **Debug only — production clients must omit it** and send `frames`. When present it is taken verbatim and `frames` is not evaluated. |
+
+If `passed` is absent and `frames` is absent or empty, the response resolves as failed.
+
+Produces exactly one `status` reply.
+
+### Unknown types
+
+Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`. Non-JSON payloads close the socket.
+
+---
+
+## 4. Server → client messages
+
+### `status`
+
+```json
+{
+  "type": "status",
+  "state": "green",
+  "score": 0.95,
+  "signals": {"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"status"` |
+| `state` | string | no | `"green"` \| `"yellow"` \| `"red"` |
+| `score` | number | yes | 0..1. `null` for statuses not produced by a frame (opening status, challenge resolutions, timeouts). |
+| `signals` | object | yes | See §6. `null` whenever `score` is `null`. |
+
+Sent: once on connect, once per `frame`, once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
+
+### `challenge`
+
+```json
+{
+  "type": "challenge",
+  "prompt": "blink_smile",
+  "timeout_seconds": 20.0,
+  "duration_seconds": 5.0
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"challenge"` |
+| `prompt` | string | no | Prompt key, one of §7. |
+| `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The server stops waiting this long after the challenge was **first issued**. On a reconnect re-issue this is still the configured window, not the remainder. |
+| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
+
+Issued when: the state transitions into `yellow`, or the state is `green` and `CHALLENGE_INTERVAL_SECONDS` (default 120) have passed since the last challenge. Re-issued verbatim on reconnect while outstanding.
+
+### `error`
+
+```json
+{"type": "error", "detail": "unknown_message_type"}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"error"` |
+| `detail` | string | no | Currently only `"unknown_message_type"`. Non-fatal; the socket stays open. |
+
+### `room_snapshot`
+
+```json
+{
+  "type": "room_snapshot",
+  "room_id": "K7M2QX",
+  "self_member_id": "9f2c1ab40e77",
+  "members": [
+    {
+      "member_id": "9f2c1ab40e77",
+      "name": "Alice",
+      "phone_masked": "******3210",
+      "state": "green",
+      "last_seen": 1789714570.59
+    }
+  ]
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"room_snapshot"` |
+| `room_id` | string | no | 6 chars from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. |
+| `self_member_id` | string | no | The connecting user's `member_id`. Always present in `members`. |
+| `members` | array of object | no | Full membership, including self. |
+| `members[].member_id` | string | no | 12 lowercase hex chars. Stable per account. **The member identity — key lists by this.** |
+| `members[].name` | string | yes | Display name, fixed at first login. |
+| `members[].phone_masked` | string | no | `"******"` + last 4 digits. Display only; **not unique** — two accounts can share it. |
+| `members[].state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` \| `"stale"` |
+| `members[].last_seen` | number | no | Unix seconds, float. |
+
+Sent once on connect, only if the call token is in a room. `stale` is computed at read time: `now - last_seen > MEMBER_STALE_SECONDS` (default 30) overrides the stored state.
+
+### `member_update`
+
+```json
+{
+  "type": "member_update",
+  "member_id": "9f2c1ab40e77",
+  "name": "Alice",
+  "phone_masked": "******3210",
+  "state": "yellow"
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"member_update"` |
+| `member_id` | string | no | 12 lowercase hex chars. Match against `room_snapshot.members[].member_id`. |
+| `name` | string | yes | Display name. |
+| `phone_masked` | string | no | Display only. |
+| `state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` |
+
+Sent to **other** members of the room, never to the member it describes. Emitted on: another member's socket connecting, their state changing, their socket disconnecting (`offline`), and their token being revoked (`red`). Never carries `"stale"` — staleness is derived by the reader from `last_seen`.
+
+A `member_update` for an unknown `member_id` means a member joined after your snapshot; append it.
+
+---
+
+## 5. Escalation state machine
+
+Per call token. Survives socket reconnects; reset only by a new call token.
+
+```
+score >= 0.85                 -> green
+0.60 <= score < 0.85          -> yellow   (challenge issued)
+score < 0.60                  -> red      (terminal)
+
+challenge_response passed,   from yellow -> green
+challenge_response failed,   from yellow -> red
+challenge timeout,           from yellow -> red
+```
+
+| Constant | Value | Source |
+|---|---|---|
+| `HIGH_THRESHOLD` | 0.85 | `escalation.py` |
+| `LOW_THRESHOLD` | 0.60 | `escalation.py` |
+| `CHALLENGE_INTERVAL_SECONDS` | 120.0 | env, default in `api/main.py` |
+| `CHALLENGE_TIMEOUT_SECONDS` | 20.0 | env, default in `api/main.py` |
+| `CALL_TOKEN_TTL_SECONDS` | 3600 | `api/main.py` |
+| `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
+| `ROOM_TTL_SECONDS` | 7200.0 | env, default in `rooms.py` |
+
+`red` is terminal: the token is revoked, the room is told, the socket closes 4403, and the record is kept only so a reconnect can be answered 4403 instead of 4401.
+
+---
+
+## 6. `signals` schema
+
+```json
+{"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+```
+
+| Key | Type | Range | Meaning |
+|---|---|---|---|
+| `face_match` | number | 0..1 | Similarity to the enrolled face encoding. Higher is more likely the enrolled person. |
+| `genconvit` | number | 0..1 | GenConViT deepfake-detection confidence. Higher is more likely genuine. |
+| `geometry` | number | 0..1 | Facial-geometry plausibility. Higher is more likely a real 3D face. |
+
+**PLACEHOLDER.** `ml_signals.score_frame()` is a stub: it ignores the frame and returns constant `score: 0.95` with constant signals `{face_match: 0.96, genconvit: 0.94, geometry: 0.93}`. Keys and ranges above are the contract and will not change; the values are not real until `ml_signals` is implemented. Until then, `debug_score` is the only way to drive the state machine.
+
+---
+
+## 7. Prompt keys
+
+`duration_seconds` per prompt: the value below.
+
+| Prompt key | `duration_seconds` |
+|---|---|
+| `smile_hold_2sec` | 2.0 |
+| `blink_hold_3sec` | 3.0 |
+| `move_closer` | 5.0 |
+| `continuous_blink_5sec` | 5.0 |
+| `slow_smile` | 4.0 |
+| `blink_smile`, `blink_turn_left`, `blink_turn_right`, `blink_nod` | 5.0 |
+| `smile_turn_left`, `smile_turn_right`, `smile_nod` | 5.0 |
+| `nod_turn_left`, `nod_turn_right` | 5.0 |
+| `raise_eyebrows_left`, `raise_eyebrows_right` | 5.0 |
+| `raise_eyebrows_smile`, `raise_eyebrows_nod`, `raise_eyebrows_blink` | 5.0 |
+| `open_mouth_blink`, `open_mouth_smile` | 5.0 |
+| `open_mouth_turn_left`, `open_mouth_turn_right`, `open_mouth_nod` | 5.0 |
+| `nod_smile_together`, `blink_smile_together` | 5.0 |
+| `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 5.0 |
+| `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 5.0 |
+| `blink_raise_eyebrows_together` | 5.0 |
+
+Clients must not hardcode this table: use `duration_seconds` from the `challenge` message.
+
+---
+
+## 8. `/call/signal` (WebRTC signaling relay)
+
+```
+ws://<host>/call/signal?token=<call_token>
+```
+
+A dumb relay. Every JSON message received is forwarded verbatim to every other socket connected with the **same call token**, and to no one else. The server parses nothing and adds nothing: offer/answer/ICE shapes are entirely between the peers.
+
+| Condition | Behaviour |
+|---|---|
+| Token unknown, expired, **or revoked** | Close 4401 before accept (note: revoked is 4401 here, not 4403 — unlike `/call/monitor`) |
+| Non-JSON message | Socket closes |
+| Last peer disconnects | The relay group for that token is discarded |
+
+Peers are grouped by call token, **not** by room. Two users in the same room hold two different call tokens and therefore land in two different relay groups, so they cannot currently reach each other through this route. Room-scoped signaling is not implemented.
+
+---
+
+## 9. REST routes
+
+Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization: Bearer <call_token>`; **none** = unauthenticated.
+
+| Method | Path | Auth | Request body | 200 response |
+|---|---|---|---|---|
+| POST | `/auth/send-otp` | none | `{"phone": str, "name": str}` | `{"ok": true, "dev_otp": str}` (`dev_otp` only when `APP_ENV=development`) |
+| POST | `/auth/verify-otp` | none | `{"phone": str, "otp": str}` | `{"ok": true, "token": str}` |
+| GET | `/enroll/challenge` | JWT | — | `{"session_id": str, "prompts": [{"id": int, "type": str, "instruction": str, "max_duration_ms": int}]}` |
+| GET | `/enroll/reveal?session_id&index` | JWT | — | `{"param": "left"\|"right"\|null, "revealed_at": float\|null, "error": str?}` — `revealed_at` is unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
+| POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {"continuity_ok": bool, "identity_consistent": bool, ...}?}` — `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved |
+| GET | `/enroll/gaze-challenge?dot_count` | JWT | — | `{"session_id": str, "dot_count": int}` |
+| GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
+| POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
+| POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
+| GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "revoked": bool}` |
+| POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
+| POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
+| POST | `/call/rooms/{room_id}/leave` | CALL | — | `{"ok": true}` |
+| GET | `/call/rooms/{room_id}` | CALL | — | `{"room_id": str, "members": [member]}` |
+
+`member` objects are shaped exactly as `room_snapshot.members[]` (§4).
+
+### Error responses
+
+| Status | `detail` | Routes |
+|---|---|---|
+| 400 | `phone and name are required` / `phone and otp are required` | `/auth/*` |
+| 401 | `missing_token` | any JWT or CALL route with no/malformed header |
+| 401 | `invalid_token` / `token_expired` | JWT routes |
+| 401 | `invalid_call_token` | CALL routes; includes revoked tokens **except** `/call/me` |
+| 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify` — session belongs to another phone |
+| 403 | `not_room_member` | `GET /call/rooms/{room_id}` |
+| 404 | `not_enrolled` | `/call/join-verify` — no record, or a record with no `face_encoding` |
+| 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}` |
+| 429 | `otp_cooldown` | `/auth/send-otp` within 30 s of the previous send |
+
+Non-error failures that return **200** with `ok: false`:
+
+| Route | `detail` | Meaning |
+|---|---|---|
+| `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, or containing a failed dot |
+| `/call/join-verify` | `No face landmarks detected` | A frame was supplied and no face was found in it |
+| `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
+
+### Route-specific notes
+
+- `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
+- `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
+- `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
+- `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.
