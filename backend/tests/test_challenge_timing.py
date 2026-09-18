@@ -1,0 +1,92 @@
+"""Every `challenge` message carries its own deadline.
+
+A client must not have to hardcode the timeout or guess how long to record:
+the message states the server's CHALLENGE_TIMEOUT_SECONDS and the capture
+duration for that specific prompt.
+"""
+import pytest
+from fastapi.testclient import TestClient
+
+import api.main as main
+import sessions
+from validators.thresholds import THRESHOLDS
+
+
+@pytest.fixture(autouse=True)
+def clear_tokens():
+    main.CALL_TOKENS.clear()
+    yield
+    main.CALL_TOKENS.clear()
+
+
+@pytest.fixture()
+def client():
+    return TestClient(main.app)
+
+
+def _call_token(token="timing-test-token"):
+    tracker = main.EscalationTracker()
+    tracker.last_challenge_at = main.time.time()
+    main.CALL_TOKENS[token] = {
+        "phone": "9876543210",
+        "member_id": "mid-timing",
+        "name": "Alice",
+        "room_id": None,
+        "created": main.time.time(),
+        "tracker": tracker,
+        "challenge_prompt": None,
+        "challenge_started_at": None,
+        "revoked": False,
+    }
+    return token
+
+
+def test_challenge_message_carries_timeout_and_duration(client, monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 17.5)
+    token = _call_token()
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["state"] == "green"
+
+        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        assert websocket.receive_json()["state"] == "yellow"
+        challenge = websocket.receive_json()
+
+    assert challenge["type"] == "challenge"
+    assert challenge["prompt"] in sessions.PROMPTS
+    assert challenge["timeout_seconds"] == 17.5
+    assert challenge["duration_seconds"] == main.challenge_duration_seconds(challenge["prompt"])
+    assert challenge["duration_seconds"] > 0
+
+
+def test_reissued_challenge_on_reconnect_carries_the_same_fields(client, monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
+    token = _call_token()
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        websocket.receive_json()
+        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.receive_json()
+        first = websocket.receive_json()
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["state"] == "yellow"
+        assert websocket.receive_json() == first
+
+
+def test_duration_comes_from_the_cv_engine_thresholds_when_it_has_one():
+    # Time-based prompts: the CV engine's own duration, in seconds.
+    assert main.challenge_duration_seconds("smile_hold_2sec") == 2.0
+    assert main.challenge_duration_seconds("blink_hold_3sec") == 3.0
+    assert main.challenge_duration_seconds("continuous_blink_5sec") == 5.0
+    assert main.challenge_duration_seconds("slow_smile") == \
+        THRESHOLDS["slow_smile"]["duration"] / 1000.0
+
+    # Everything else: the discrete-action default.
+    assert main.challenge_duration_seconds("blink_smile") == main.DEFAULT_CHALLENGE_DURATION_SECONDS
+    assert main.challenge_duration_seconds("nod_smile_together") == main.DEFAULT_CHALLENGE_DURATION_SECONDS
+
+
+def test_every_prompt_has_a_usable_duration():
+    for prompt in sessions.PROMPTS:
+        assert main.challenge_duration_seconds(prompt) > 0

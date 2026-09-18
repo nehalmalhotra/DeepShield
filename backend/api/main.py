@@ -77,6 +77,40 @@ def _evict_expired_call_tokens():
 DEFAULT_PROMPT_COUNT = 3
 DEFAULT_MAX_DURATION_MS = 6000
 
+# Seconds a client should record for a challenge prompt that the CV engine has
+# no explicit duration for. THRESHOLDS (validators/thresholds.py) carries a
+# "duration" in ms for the five time-based prompts only; every other prompt is
+# a short discrete action, and 5s is the capture window the enrollment client
+# already uses for those.
+DEFAULT_CHALLENGE_DURATION_SECONDS = 5.0
+
+
+def challenge_duration_seconds(prompt_key):
+    """Capture duration, in seconds, for one challenge prompt.
+
+    Single source of truth for clients: the CV engine's own THRESHOLDS
+    duration where there is one, else DEFAULT_CHALLENGE_DURATION_SECONDS.
+    """
+    duration_ms = THRESHOLDS.get(prompt_key, {}).get("duration")
+    if duration_ms:
+        return round(duration_ms / 1000.0, 3)
+    return DEFAULT_CHALLENGE_DURATION_SECONDS
+
+
+def challenge_message(prompt_key):
+    """The full `challenge` payload, deadline included.
+
+    timeout_seconds is the server's own CHALLENGE_TIMEOUT_SECONDS: the socket
+    stops waiting for a challenge_response that long after the challenge was
+    first issued, and an unanswered challenge resolves as failed.
+    """
+    return {
+        "type": "challenge",
+        "prompt": prompt_key,
+        "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
+        "duration_seconds": challenge_duration_seconds(prompt_key),
+    }
+
 
 # ── Auth dependency ──────────────────────────────────────────────────────────
 def require_auth(authorization: str = Header(None)):
@@ -1044,10 +1078,10 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         "signals": None,
     })
     if call_session.get("challenge_prompt"):
-        await websocket.send_json({
-            "type": "challenge",
-            "prompt": call_session["challenge_prompt"],
-        })
+        # Re-issued verbatim on reconnect. timeout_seconds is the configured
+        # window, not the remainder — the deadline is still measured from when
+        # the challenge was first issued (challenge_started_at).
+        await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
 
     try:
         while True:
@@ -1122,10 +1156,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     tracker.last_challenge_at = time.time()
                     call_session["challenge_prompt"] = random.choice(sessions.PROMPTS)
                     call_session["challenge_started_at"] = tracker.last_challenge_at
-                    await websocket.send_json({
-                        "type": "challenge",
-                        "prompt": call_session["challenge_prompt"],
-                    })
+                    await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
 
             elif mtype == "challenge_response":
                 passed = msg.get("passed")
