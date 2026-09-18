@@ -1,6 +1,7 @@
 import base64 as _base64
 import asyncio
 import inspect
+import logging
 import os
 import random
 import secrets
@@ -38,6 +39,8 @@ if os.getenv("APP_ENV", "development") != "development":
     jwt_secret = os.getenv("JWT_SECRET")
     if not jwt_secret or jwt_secret == DEFAULT_JWT_SECRET:
         raise RuntimeError("JWT_SECRET must be configured outside development")
+
+logger = logging.getLogger("deepshield")
 
 app = FastAPI()
 
@@ -1212,12 +1215,19 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
 
             elif mtype == "challenge_response":
-                passed = msg.get("passed")
                 active_challenge_prompt = call_session.get("challenge_prompt")
+                asserted = msg.get("passed")
 
-                if passed is None:
-                    # Fall back to evaluating supplied frames against the
-                    # active challenge via cv_engine (real, Section 2).
+                # A client NEVER decides whether it passed its own liveness
+                # challenge. `passed` is honoured only behind the same debug
+                # gate as debug_score; in any other configuration the field is
+                # ignored outright and the frames are what decide.
+                if asserted is not None and _debug_metrics_enabled():
+                    logger.warning("challenge_response.passed honoured (debug)")
+                    passed = bool(asserted)
+                else:
+                    # Evaluate the supplied frames against the active challenge
+                    # via cv_engine (real, Section 2). No frames, no pass.
                     response_frames = msg.get("frames") or []
                     landmarks_seq = []
                     for f in response_frames:

@@ -82,10 +82,12 @@ Every `frame` produces exactly one `status` reply, and may be followed by a `cha
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `type` | string | yes | `"challenge_response"` |
-| `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. |
-| `passed` | boolean | no | Client-asserted result. **Debug only — production clients must omit it** and send `frames`. When present it is taken verbatim and `frames` is not evaluated. |
+| `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. **This is what decides the result.** |
+| `passed` | boolean | no | Client-asserted result. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development` — the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
 
-If `passed` is absent and `frames` is absent or empty, the response resolves as failed.
+Outside the debug gate the result is server-decided: `frames` are run through the CV engine against the active prompt, and a response whose `frames` are absent, empty, or contain no detectable face resolves as **failed** regardless of `passed`.
+
+A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403.
 
 Produces exactly one `status` reply.
 
