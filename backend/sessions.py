@@ -63,6 +63,16 @@ class SessionOwnershipError(Exception):
     pass
 
 
+def evict_expired_sessions():
+    now = time.time()
+    expired_ids = [
+        session_id for session_id, session in SESSIONS.items()
+        if now - session["created"] > SESSION_TIMEOUT_SECONDS
+    ]
+    for session_id in expired_ids:
+        del SESSIONS[session_id]
+
+
 def assert_owner(session, phone):
     if session["phone"] != phone:
         raise SessionOwnershipError()
@@ -91,6 +101,7 @@ def is_expired(session):
 
 def create_session(phone=None, prompt_count=3):
     """Create a new enrollment session, returns (session_id, session)."""
+    evict_expired_sessions()
     selected = random.sample(PROMPTS, prompt_count)
     session_id = uuid4().hex
 
@@ -251,6 +262,7 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     is what verification checks against — the full sequence is still never
     returned to the client up front.
     """
+    evict_expired_sessions()
     dot_count = min(dot_count, len(GAZE_TARGET_POOL))
 
     session_id = uuid4().hex

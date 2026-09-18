@@ -59,6 +59,16 @@ app.add_middleware(
 CALL_TOKENS = {}
 CALL_TOKEN_TTL_SECONDS = 3600
 
+
+def _evict_expired_call_tokens():
+    now = time.time()
+    expired_tokens = [
+        token for token, record in CALL_TOKENS.items()
+        if now - record["created"] > CALL_TOKEN_TTL_SECONDS
+    ]
+    for token in expired_tokens:
+        del CALL_TOKENS[token]
+
 DEFAULT_PROMPT_COUNT = 3
 DEFAULT_MAX_DURATION_MS = 6000
 
@@ -523,6 +533,7 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
             if landmarks is None:
                 return {"ok": False, "detail": "No face landmarks detected"}
 
+    _evict_expired_call_tokens()
     call_token = uuid4().hex
     CALL_TOKENS[call_token] = {"phone": phone, "created": time.time()}
     return {"ok": True, "call_token": call_token}
@@ -617,6 +628,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
 
 def get_call_session(call_token):
     """Return the call-token record if valid and unexpired, else None."""
+    _evict_expired_call_tokens()
     record = CALL_TOKENS.get(call_token)
     if not record:
         return None

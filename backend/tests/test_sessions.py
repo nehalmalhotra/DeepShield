@@ -27,6 +27,22 @@ def test_expired_session_rejected():
     assert sessions.get_session(session_id) is None
 
 
+def test_create_session_evicts_expired_sessions(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(sessions.time, "time", lambda: now)
+    expired_id, _ = _fresh_session()
+
+    monkeypatch.setattr(
+        sessions.time,
+        "time",
+        lambda: now + sessions.SESSION_TIMEOUT_SECONDS + 1,
+    )
+    fresh_id, _ = _fresh_session()
+
+    assert expired_id not in sessions.SESSIONS
+    assert fresh_id in sessions.SESSIONS
+
+
 def test_reveal_invalid_session():
     result = sessions.reveal("nope", 0)
     assert result["error"] == "invalid_session"
