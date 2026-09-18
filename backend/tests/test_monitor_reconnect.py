@@ -55,7 +55,9 @@ def test_reconnect_resumes_yellow_with_the_same_pending_challenge(client, monkey
         assert websocket.receive_json() == {
             "type": "status", "state": "yellow", "score": None, "signals": None,
         }
-        assert websocket.receive_json() == challenge
+        reissued = websocket.receive_json()
+        # Same challenge, same prompt; only the countdown has moved.
+        assert {k: v for k, v in reissued.items() if k != "remaining_seconds"} ==                {k: v for k, v in challenge.items() if k != "remaining_seconds"}
 
     assert main.CALL_TOKENS[token]["tracker"].challenge_pending is True
 

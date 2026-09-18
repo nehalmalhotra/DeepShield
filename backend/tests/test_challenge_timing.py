@@ -71,7 +71,12 @@ def test_reissued_challenge_on_reconnect_carries_the_same_fields(client, monkeyp
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json() == first
+        reissued = websocket.receive_json()
+
+    # Identical but for remaining_seconds, which has ticked down (see
+    # test_remaining_seconds_counts_down_across_a_reconnect).
+    assert {k: v for k, v in reissued.items() if k != "remaining_seconds"} ==            {k: v for k, v in first.items() if k != "remaining_seconds"}
+    assert reissued["remaining_seconds"] <= first["remaining_seconds"]
 
 
 def test_duration_comes_from_the_cv_engine_thresholds_when_it_has_one():
@@ -90,3 +95,49 @@ def test_duration_comes_from_the_cv_engine_thresholds_when_it_has_one():
 def test_every_prompt_has_a_usable_duration():
     for prompt in sessions.PROMPTS:
         assert main.challenge_duration_seconds(prompt) > 0
+
+
+def test_remaining_seconds_equals_timeout_on_first_issue(client, monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
+    token = _call_token()
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        websocket.receive_json()
+        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.receive_json()
+        challenge = websocket.receive_json()
+
+    assert challenge["remaining_seconds"] == 20.0
+    assert challenge["timeout_seconds"] == 20.0
+
+
+def test_remaining_seconds_counts_down_across_a_reconnect(client, monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
+    token = _call_token()
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        websocket.receive_json()
+        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.receive_json()
+        assert websocket.receive_json()["remaining_seconds"] == 20.0
+
+    # Five seconds pass while disconnected.
+    real_time = main.time.time
+    monkeypatch.setattr(main.time, "time", lambda: real_time() + 5.0)
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["state"] == "yellow"
+        reissued = websocket.receive_json()
+
+    assert reissued["type"] == "challenge"
+    # The window is unchanged; what is LEFT of it is not.
+    assert reissued["timeout_seconds"] == 20.0
+    assert reissued["remaining_seconds"] == pytest.approx(15.0, abs=0.5)
+
+
+def test_remaining_seconds_never_goes_negative(monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
+
+    message = main.challenge_message("blink_smile", started_at=main.time.time() - 500)
+
+    assert message["remaining_seconds"] == 0.0

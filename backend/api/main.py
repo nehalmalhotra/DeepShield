@@ -100,18 +100,30 @@ def challenge_duration_seconds(prompt_key):
     return DEFAULT_CHALLENGE_DURATION_SECONDS
 
 
-def challenge_message(prompt_key):
+def challenge_message(prompt_key, started_at=None):
     """The full `challenge` payload, deadline included.
 
     timeout_seconds is the server's own CHALLENGE_TIMEOUT_SECONDS: the socket
     stops waiting for a challenge_response that long after the challenge was
-    first issued, and an unanswered challenge resolves as failed.
+    FIRST issued, and an unanswered challenge resolves as failed.
+
+    remaining_seconds is what a client should actually count down from. On a
+    first issue it equals timeout_seconds; on a reconnect re-issue, `started_at`
+    is the original challenge_started_at and the remainder is what is really
+    left, so a resumed challenge does not show a countdown the server will not
+    honour.
     """
+    if started_at is None:
+        remaining = CHALLENGE_TIMEOUT_SECONDS
+    else:
+        remaining = max(0.0, CHALLENGE_TIMEOUT_SECONDS - (time.time() - started_at))
+
     return {
         "type": "challenge",
         "prompt": prompt_key,
         "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
         "duration_seconds": challenge_duration_seconds(prompt_key),
+        "remaining_seconds": round(remaining, 3),
     }
 
 
@@ -1147,10 +1159,13 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         "signals": None,
     })
     if call_session.get("challenge_prompt"):
-        # Re-issued verbatim on reconnect. timeout_seconds is the configured
-        # window, not the remainder — the deadline is still measured from when
-        # the challenge was first issued (challenge_started_at).
-        await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
+        # Re-issued on reconnect: timeout_seconds is still the configured
+        # window, and remaining_seconds is what is actually left of it, since
+        # the deadline runs from when the challenge was first issued.
+        await websocket.send_json(challenge_message(
+            call_session["challenge_prompt"],
+            started_at=call_session.get("challenge_started_at"),
+        ))
 
     try:
         while True:

@@ -126,7 +126,8 @@ Sent: once on connect, once per `frame`, once per `challenge_response`, once per
   "type": "challenge",
   "prompt": "blink_smile",
   "timeout_seconds": 20.0,
-  "duration_seconds": 5.0
+  "duration_seconds": 5.0,
+  "remaining_seconds": 20.0
 }
 ```
 
@@ -134,10 +135,13 @@ Sent: once on connect, once per `frame`, once per `challenge_response`, once per
 |---|---|---|---|
 | `type` | string | no | `"challenge"` |
 | `prompt` | string | no | Prompt key, one of §7. |
-| `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The server stops waiting this long after the challenge was **first issued**. On a reconnect re-issue this is still the configured window, not the remainder. |
+| `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
 | `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
+| `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
-Issued when: the state transitions into `yellow`, or the state is `green` and `CHALLENGE_INTERVAL_SECONDS` (default 120) have passed since the last challenge. Re-issued verbatim on reconnect while outstanding.
+Issued when: the state transitions into `yellow`, or the state is `green` and `CHALLENGE_INTERVAL_SECONDS` (default 120) have passed since the last challenge.
+
+Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `duration_seconds` unchanged and `remaining_seconds` reduced by the time the socket was away. A client must count down from `remaining_seconds`, not `timeout_seconds`: the deadline runs from the original issue, so a resumed challenge has less time than the full window. `remaining_seconds: 0` means the deadline has already passed and the challenge is about to resolve as failed.
 
 ### `error`
 
