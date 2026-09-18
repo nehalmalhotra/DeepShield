@@ -590,6 +590,7 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         "tracker": tracker,
         "challenge_prompt": None,
         "challenge_started_at": None,
+        "revoked": False,
     }
     return {"ok": True, "call_token": call_token}
 
@@ -681,13 +682,21 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     return {"ok": passed, "detail": result_detail}
 
 
-def get_call_session(call_token):
-    """Return the call-token record if valid and unexpired, else None."""
+def get_call_session(call_token, include_revoked=False):
+    """Return the call-token record if valid and unexpired, else None.
+
+    A token revoked by a RED escalation is dead for every caller: the
+    record is kept (so /call/monitor can tell "revoked" apart from
+    "unknown" and answer 4403 rather than 4401) but only an explicit
+    include_revoked=True will hand it back.
+    """
     _evict_expired_call_tokens()
     record = CALL_TOKENS.get(call_token)
     if not record:
         return None
     if time.time() - record["created"] > CALL_TOKEN_TTL_SECONDS:
+        return None
+    if record.get("revoked") and not include_revoked:
         return None
     return record
 
@@ -901,6 +910,48 @@ def _expire_stale_challenge(call_session, tracker):
     return True
 
 
+async def _broadcast_member_state(call_session, state):
+    """Set this member's room state and tell the room, without requiring an
+    owning socket (used when the call token is revoked and its socket dies)."""
+    room_id = call_session.get("room_id")
+    room = rooms.get_room(room_id) if room_id else None
+    if room is None:
+        return
+    phone = call_session["phone"]
+    member = room["members"].get(phone)
+    if member is None:
+        return
+    member["state"] = state
+    member["ws"] = None
+    member["last_seen"] = time.time()
+    room["last_activity"] = member["last_seen"]
+    await rooms.broadcast(room_id, {
+        "type": "member_update",
+        "name": member["name"],
+        "phone_masked": f"******{phone[-4:]}",
+        "state": state,
+    }, exclude_phone=phone)
+
+
+async def _revoke_call_session(call_session, websocket, score=None, signals=None):
+    """RED is terminal for a call token: the client gets a last red status,
+    the room is told, the token is revoked (the record is kept so a
+    reconnect can be answered 4403), and the socket is closed.
+
+    Recovery is a fresh /call/join-verify -- new gaze gate, new token, new
+    tracker starting at green.
+    """
+    await websocket.send_json({
+        "type": "status",
+        "state": escalation.RED,
+        "score": score,
+        "signals": signals,
+    })
+    await _broadcast_member_state(call_session, escalation.RED)
+    call_session["revoked"] = True
+    await websocket.close(code=4403)
+
+
 @app.websocket("/call/monitor")
 async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
@@ -914,7 +965,8 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     """
     call_session = get_call_session(token)
     if call_session is None:
-        await websocket.close(code=4401)
+        revoked = get_call_session(token, include_revoked=True)
+        await websocket.close(code=4403 if revoked else 4401)
         return
 
     await websocket.accept()
@@ -941,6 +993,12 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 "phone_masked": f"******{call_session['phone'][-4:]}",
                 "state": tracker.state,
             }, exclude_phone=call_session["phone"])
+
+    # A challenge whose deadline lapsed while disconnected has just resolved
+    # to RED, which revokes the token exactly as it would mid-call.
+    if tracker.state == escalation.RED:
+        await _revoke_call_session(call_session, websocket)
+        return
 
     # Opening status: green on a fresh connection, and wherever the call
     # session already stood on a reconnect.
@@ -976,6 +1034,11 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             except asyncio.TimeoutError:
                 new_state = tracker.challenge_response(False)
                 _clear_challenge(call_session)
+
+                if new_state == escalation.RED:
+                    await _revoke_call_session(call_session, websocket)
+                    return
+
                 await _update_room_member(call_session, websocket, new_state)
                 await websocket.send_json({
                     "type": "status",
@@ -993,6 +1056,14 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                     result = {**result, "score": float(msg["debug_score"])}
                 state = tracker.feed_score(result)
+
+                if state == escalation.RED:
+                    await _revoke_call_session(
+                        call_session, websocket,
+                        result.get("score"), result.get("signals"),
+                    )
+                    return
+
                 await _update_room_member(call_session, websocket, state)
 
                 await websocket.send_json({
@@ -1042,6 +1113,11 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
                 new_state = tracker.challenge_response(bool(passed))
                 _clear_challenge(call_session)
+
+                if new_state == escalation.RED:
+                    await _revoke_call_session(call_session, websocket)
+                    return
+
                 await _update_room_member(call_session, websocket, new_state)
 
                 await websocket.send_json({

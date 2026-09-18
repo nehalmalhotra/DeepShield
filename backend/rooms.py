@@ -65,12 +65,25 @@ def join_room(room_id, phone, name):
             previous_room["last_activity"] = time.time()
 
     now = time.time()
-    room["members"][phone] = {
-        "name": name,
-        "state": "offline",
-        "last_seen": now,
-        "ws": None,
-    }
+    member = room["members"].get(phone)
+
+    if member is None:
+        room["members"][phone] = {
+            "name": name,
+            "state": "offline",
+            "last_seen": now,
+            "ws": None,
+        }
+    else:
+        # Same phone re-joining the room it is already in (a fresh call token
+        # after a RED revocation, say): update the one entry in place rather
+        # than adding a second, and drop it back to offline until its new
+        # monitor socket connects.
+        member["name"] = name
+        member["state"] = "offline"
+        member["last_seen"] = now
+        member["ws"] = None
+
     room["last_activity"] = now
     _PHONE_ROOMS[phone] = room_id
     return room

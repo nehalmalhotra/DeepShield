@@ -6,6 +6,24 @@ import api.main as main
 import rooms
 
 
+class _closing:
+    """Enter a websocket context and tolerate the server having closed it
+    first (RED revocation closes the socket from the server side)."""
+
+    def __init__(self, websocket):
+        self._websocket = websocket
+
+    def __enter__(self):
+        return self._websocket.__enter__()
+
+    def __exit__(self, *exc_info):
+        try:
+            self._websocket.__exit__(None, None, None)
+        except Exception:
+            pass
+        return False
+
+
 def _call_token():
     token = "monitor-test-token"
     main.CALL_TOKENS[token] = {"phone": "9876543210", "created": main.time.time()}
@@ -17,7 +35,8 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
     monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
     client = TestClient(main.app)
 
-    with client.websocket_connect(f"/call/monitor?token={_call_token()}") as websocket:
+    websocket = client.websocket_connect(f"/call/monitor?token={_call_token()}")
+    with _closing(websocket) as websocket:
         # Opening status for a fresh call session.
         assert websocket.receive_json() == {
             "type": "status", "state": "green", "score": None, "signals": None,
@@ -33,6 +52,8 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
         websocket.send_json({"type": "challenge_response", "passed": True})
         assert websocket.receive_json()["state"] == "green"
 
+        # RED is terminal: the status arrives, then the socket is closed
+        # (4403) and the call token is revoked -- see test_red_revokes_token.
         websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
         assert websocket.receive_json()["state"] == "red"
 
