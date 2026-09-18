@@ -778,6 +778,22 @@ def require_call_token(authorization: str = Header(None)):
     return call_session
 
 
+def require_call_token_allow_revoked(authorization: str = Header(None)):
+    """require_call_token, except that a REVOKED token still resolves.
+
+    Only /call/me uses this: a client whose token was revoked needs to be told
+    *why* it can no longer do anything, which a bare 401 cannot express.
+    Unknown and expired tokens are still 401.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="missing_token")
+    call_token = authorization.split(" ", 1)[1].strip()
+    call_session = get_call_session(call_token, include_revoked=True)
+    if call_session is None:
+        raise HTTPException(status_code=401, detail="invalid_call_token")
+    return call_session
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # New contract routes (JWT-protected per spec)
 # ════════════════════════════════════════════════════════════════════════════
@@ -853,6 +869,30 @@ def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require
         raise HTTPException(status_code=403, detail="session_not_owned")
 
 
+@app.get("/call/me")
+def call_me(call_session: dict = Depends(require_call_token_allow_revoked)):
+    """Everything a client needs to restore its own UI after a reload or a
+    dropped socket, without waiting for the first status message.
+
+    Revoked tokens answer 200 with revoked=true (not 401) so the client can
+    say why it must re-verify.
+    """
+    tracker = _call_tracker(call_session)
+    return {
+        "name": call_session.get("name"),
+        "phone_masked": rooms.mask_phone(call_session.get("phone")),
+        "member_id": _member_id(call_session),
+        "room_id": call_session.get("room_id"),
+        "state": tracker.state,
+        "score": call_session.get("last_score"),
+        # True while a challenge is outstanding: either one has been issued and
+        # is not yet resolved, or the tracker owes one (yellow was entered
+        # while no socket was connected to send it).
+        "challenge_pending": bool(call_session.get("challenge_prompt")) or tracker.challenge_pending,
+        "revoked": bool(call_session.get("revoked")),
+    }
+
+
 @app.post("/call/rooms")
 def create_call_room(call_session: dict = Depends(require_call_token)):
     room_id = rooms.create_room()
@@ -875,10 +915,12 @@ def join_call_room(room_id: str, call_session: dict = Depends(require_call_token
 
 @app.post("/call/rooms/{room_id}/leave")
 def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+    """Idempotent: leaving an unknown room, or one you were never in, is a
+    success. A client tearing down a call should never have to care which."""
     try:
         rooms.leave_room(room_id, _member_id(call_session))
     except rooms.RoomNotFoundError:
-        raise HTTPException(status_code=404, detail="room_not_found")
+        pass
     if call_session.get("room_id") == room_id:
         call_session["room_id"] = None
     return {"ok": True}
@@ -1125,6 +1167,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                     result = {**result, "score": float(msg["debug_score"])}
                 state = tracker.feed_score(result)
+                call_session["last_score"] = result.get("score")
 
                 if state == escalation.RED:
                     await _revoke_call_session(
