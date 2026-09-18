@@ -17,7 +17,7 @@ import cv_engine
 import escalation
 import ml_signals
 import sessions
-from api.auth import generate_otp, verify_otp
+from api.auth import generate_otp, is_otp_on_cooldown, verify_otp
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import users_collection
 from escalation import EscalationTracker
@@ -244,6 +244,8 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
 def _do_send_otp(phone, name):
     if not phone or not name:
         raise HTTPException(status_code=400, detail="phone and name are required")
+    if is_otp_on_cooldown(phone):
+        raise HTTPException(status_code=429, detail="otp_cooldown")
 
     otp = generate_otp(phone)
 
@@ -259,7 +261,7 @@ def _do_verify_otp(phone, otp):
         raise HTTPException(status_code=400, detail="phone and otp are required")
 
     if not verify_otp(phone, otp):
-        return {"ok": False, "error": "invalid_otp"}
+        raise HTTPException(status_code=401, detail="invalid_otp")
 
     token = issue_token(phone)
     return {"ok": True, "token": token}
