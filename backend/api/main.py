@@ -353,9 +353,15 @@ def _upsert_user(phone, name):
     """Create or update the single users_collection record for `phone`.
 
     There is exactly one record per phone for the whole lifetime of the
-    account: it is born here at verify-otp time (holding only phone + name)
-    and later gains face_encoding/baseline/liveness_sessions when the user
-    enrolls. Returns the name now stored on it.
+    account: it is born here at verify-otp time (holding phone, name and
+    member_id) and later gains face_encoding/baseline/liveness_sessions when
+    the user enrolls.
+
+    The display name is write-once. It is set from the first OTP that creates
+    the record and never overwritten, so a later send-otp submitting a
+    different name cannot rename an enrolled identity that other people in a
+    call see. Returns the name now stored on the record, which is what the
+    JWT and every call session carry -- never the newly submitted one.
     """
     user = users_collection.find_one({"phone": phone})
 
@@ -367,11 +373,15 @@ def _upsert_user(phone, name):
 
     ensure_member_id(user, phone)
 
+    stored_name = user.get("name")
+    if stored_name:
+        return stored_name
+
     if name:
         users_collection.update_one({"phone": phone}, {"$set": {"name": name}})
         return name
 
-    return user.get("name")
+    return stored_name
 
 
 def _do_verify_otp(phone, otp):
