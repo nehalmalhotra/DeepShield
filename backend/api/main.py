@@ -97,21 +97,6 @@ class VerifyPromptRequest(BaseModel):
     reveal_shown_at: Optional[float] = None
 
 
-# Legacy shape kept verbatim for the /register/verify-frames alias — old
-# clients don't send session_id/prompt_index and identify the prompt/phone
-# directly in the body.
-class LegacyVerifyFramesRequest(BaseModel):
-    phone: str
-    prompt: str
-    frames: list
-    timestamps: list = []
-    session_id: Optional[str] = None
-    prompt_index: Optional[int] = None
-    monitor_frames: list = []
-    monitor_timestamps: list = []
-    reveal_shown_at: Optional[float] = None
-
-
 class JoinVerifyRequest(BaseModel):
     frames: List[str] = []
     # Session id of a gaze test (see /enroll/gaze-*, dot_count=2 for a call
@@ -253,8 +238,7 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Internal orchestration (shared by new /auth,/enroll,/call routes AND the
-# backward-compat /register/* aliases)
+# Internal orchestration for the /auth, /enroll, and /call routes.
 # ════════════════════════════════════════════════════════════════════════════
 
 def _do_send_otp(phone, name):
@@ -665,135 +649,6 @@ def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(requi
 @app.post("/call/join-verify")
 def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
     return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Backward-compat aliases for the CURRENT frontend (unauthenticated, phone
-# carried in the request body as before — NOT wrapped in require_auth so the
-# existing UI keeps working during the transition).
-# ════════════════════════════════════════════════════════════════════════════
-
-@app.post("/register/send-otp")
-def register_send_otp(request: SendOtpRequest):
-    result = _do_send_otp(request.phone, request.name)
-    # legacy shape: {"status": "otp_sent", "otp": ...}
-    legacy = {"status": "otp_sent"}
-    if "dev_otp" in result:
-        legacy["otp"] = result["dev_otp"]
-    return legacy
-
-
-@app.post("/register/verify-otp")
-def register_verify_otp(request: VerifyOtpRequest):
-    result = _do_verify_otp(request.phone, request.otp)
-    return {"status": "verified" if result["ok"] else "failed"}
-
-
-@app.get("/register/challenge")
-def register_challenge():
-    result = _do_challenge(phone=None)
-    session = sessions.SESSIONS[result["session_id"]]
-    client_prompts = [
-        {"key": sessions.make_unresolved(p) if sessions.is_directional(p) else p,
-         "directional": sessions.is_directional(p)}
-        for p in session["prompts"]
-    ]
-    return {"session_id": result["session_id"], "prompts": session["prompts"], "client_prompts": client_prompts}
-
-
-@app.get("/register/reveal")
-def register_reveal(session_id: str = Query(...), index: int = Query(...)):
-    return _do_reveal(session_id, index)
-
-
-@app.get("/register/gaze-challenge")
-def register_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT)):
-    return _do_gaze_challenge(phone=None, dot_count=dot_count)
-
-
-@app.get("/register/gaze-reveal")
-def register_gaze_reveal(session_id: str = Query(...), index: int = Query(...)):
-    return _do_gaze_reveal(session_id, index)
-
-
-@app.post("/register/gaze-verify")
-def register_gaze_verify(request: GazeVerifyRequest):
-    return _do_gaze_verify(request.session_id, request.index, request.frames, request.timestamps)
-
-
-@app.post("/register/verify-frames")
-def register_verify_frames(request: LegacyVerifyFramesRequest):
-    session_id = request.session_id
-    prompt_index = request.prompt_index
-
-    if session_id is not None:
-        return _do_verify_prompt(
-            request.phone, session_id, prompt_index,
-            request.frames, request.timestamps,
-            request.monitor_frames, request.monitor_timestamps,
-            request.reveal_shown_at,
-        )
-
-    # Legacy non-session mode: prompt comes straight from the body, no
-    # server-tracked session. Runs the same cv_engine-based pipeline directly.
-    print("WARNING: verify-frames called without session_id (legacy client)")
-
-    if not request.frames:
-        return {"ok": False, "detail": "No frames received"}
-
-    landmarks_sequence = []
-    candidate_frames = []
-    ts_sequence = []
-    for idx, dataurl in enumerate(request.frames):
-        frame = _decode_frame(dataurl)
-        if frame is None:
-            continue
-        landmarks = cv_engine.extract_landmarks(frame)
-        ts = request.timestamps[idx] if idx < len(request.timestamps) else idx * 150
-        if landmarks is not None:
-            landmarks_sequence.append(landmarks)
-            candidate_frames.append(frame)
-            ts_sequence.append(ts)
-
-    if not landmarks_sequence:
-        return {"ok": False, "detail": "No face landmarks detected"}
-
-    if _debug_metrics_enabled():
-        _log_debug_metrics(request.prompt, landmarks_sequence, ts_sequence)
-
-    liveness_ok = cv_engine.validate_prompt(request.prompt, landmarks_sequence, ts_sequence)
-    if not liveness_ok:
-        return {"ok": False, "detail": f"Liveness failed for prompt: {request.prompt}"}
-
-    encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
-    mean_enc = _mean_encoding(encodings)
-
-    user = users_collection.find_one({"phone": request.phone})
-    if user:
-        stored = user["face_encoding"]
-        distance = sessions.l2_distance(stored, mean_enc)
-        face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
-        final_ok = bool(face_match and liveness_ok)
-        users_collection.update_one(
-            {"phone": request.phone},
-            {"$push": {"liveness_sessions": {
-                "prompt": request.prompt, "distance": float(distance),
-                "face_match": face_match, "liveness_ok": liveness_ok,
-                "ok": final_ok, "timestamp": datetime.utcnow(),
-            }}},
-        )
-        detail = "Liveness and face match passed" if final_ok else "Face match failed"
-        return {"ok": final_ok, "detail": detail, "distance": float(distance),
-                "face_match": face_match, "liveness_ok": liveness_ok}
-
-    users_collection.insert_one({
-        "phone": request.phone,
-        "face_encoding": list(mean_enc),
-        "baseline": {"reaction": 0.4},
-        "liveness_sessions": [{"prompt": request.prompt, "liveness_ok": True,
-                                "ok": True, "timestamp": datetime.utcnow()}],
-    })
-    return {"ok": True, "detail": "Baseline enrolled", "liveness_ok": True, "face_match": True}
 
 
 # ════════════════════════════════════════════════════════════════════════════

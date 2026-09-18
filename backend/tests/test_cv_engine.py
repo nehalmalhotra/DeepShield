@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import cv_engine
+from auth_jwt import issue_token
 from validators.landmarkUtils import LM
 
 
@@ -191,7 +192,7 @@ def _gaze_points(offset_x=0.0, offset_y=0.0):
 
 def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline():
     """Drives a synthetic 478-landmark gaze sequence through the actual
-    /register/gaze-verify HTTP endpoint (real extract_landmarks() + real
+    /enroll/gaze-verify HTTP endpoint (real extract_landmarks() + real
     estimate_gaze()/check_gaze_at_target()), not just unit-level calls."""
     from fastapi.testclient import TestClient
 
@@ -200,14 +201,16 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline():
 
     client = TestClient(m.app)
 
-    r = client.get("/register/gaze-challenge", params={"dot_count": 1})
+    headers = {"Authorization": f"Bearer {issue_token('9876543210')}"}
+
+    r = client.get("/enroll/gaze-challenge", params={"dot_count": 1}, headers=headers)
     session_id = r.json()["session_id"]
 
     # Deterministic target so the synthetic offset direction is known —
     # reveal_gaze() picks the target lazily (random.choice) rather than at
     # challenge-creation time, so the target is fixed here, at reveal.
     with patch("sessions.random.choice", return_value=(1.0, 0.0)):
-        r = client.get("/register/gaze-reveal", params={"session_id": session_id, "index": 0})
+        r = client.get("/enroll/gaze-reveal", params={"session_id": session_id, "index": 0}, headers=headers)
     target = r.json()
     assert (target["x"], target["y"]) == (1.0, 0.0)
 
@@ -222,7 +225,7 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline():
 
     frame_b64 = _tiny_png_b64()
     with patch.object(cv_engine._face_mesh, "process", side_effect=fake_process):
-        r = client.post("/register/gaze-verify", json={
+        r = client.post("/enroll/gaze-verify", headers=headers, json={
             "session_id": session_id,
             "index": 0,
             "frames": [frame_b64] * 8,

@@ -45,21 +45,3 @@ def decode_token(token):
         raise TokenError("invalid_token")
 
 
-def require_auth(authorization: str = None):
-    """FastAPI dependency: validate the Bearer token, return its payload.
-
-    Raises HTTPException(401) on missing/invalid/expired tokens. Kept as a
-    plain function (not decorated) so it's importable/unit-testable without
-    spinning up FastAPI; api/main.py wraps it with fastapi.Header.
-    """
-    from fastapi import HTTPException
-
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="missing_token")
-
-    token = authorization.split(" ", 1)[1].strip()
-
-    try:
-        return decode_token(token)
-    except TokenError as exc:
-        raise HTTPException(status_code=401, detail=exc.reason)

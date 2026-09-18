@@ -79,8 +79,3 @@ def test_call_join_verify_requires_token(client):
     assert r.status_code == 401
 
 
-def test_legacy_register_challenge_does_not_require_token(client):
-    # backward-compat alias must keep working unauthenticated
-    r = client.get("/register/challenge")
-    assert r.status_code == 200
-    assert "session_id" in r.json()
