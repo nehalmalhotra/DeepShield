@@ -1,4 +1,5 @@
 import base64 as _base64
+import asyncio
 import inspect
 import os
 import random
@@ -58,6 +59,8 @@ app.add_middleware(
 # ── Call tokens (in-memory, for /call/join-verify + /call/monitor) ─────────────
 CALL_TOKENS = {}
 CALL_TOKEN_TTL_SECONDS = 3600
+CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
+CHALLENGE_TIMEOUT_SECONDS = float(os.getenv("CHALLENGE_TIMEOUT_SECONDS", "20"))
 
 
 def _evict_expired_call_tokens():
@@ -732,16 +735,44 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     await websocket.accept()
     tracker = EscalationTracker()
+    tracker.last_challenge_at = time.time()
     active_challenge_prompt = None
+    challenge_started_at = None
 
     try:
         while True:
-            msg = await websocket.receive_json()
+            receive_timeout = None
+            if challenge_started_at is not None:
+                receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (time.time() - challenge_started_at)
+
+            try:
+                if receive_timeout is not None and receive_timeout <= 0:
+                    raise asyncio.TimeoutError
+                if receive_timeout is None:
+                    msg = await websocket.receive_json()
+                else:
+                    msg = await asyncio.wait_for(
+                        websocket.receive_json(), timeout=receive_timeout
+                    )
+            except asyncio.TimeoutError:
+                new_state = tracker.challenge_response(False)
+                active_challenge_prompt = None
+                challenge_started_at = None
+                await websocket.send_json({
+                    "type": "status",
+                    "state": new_state,
+                    "score": None,
+                    "signals": None,
+                })
+                continue
+
             mtype = msg.get("type")
 
             if mtype == "frame":
                 frame = _decode_frame(msg.get("frame", ""))
                 result = ml_signals.score_frame(frame, baseline=None)
+                if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
+                    result = {**result, "score": float(msg["debug_score"])}
                 state = tracker.feed_score(result)
 
                 await websocket.send_json({
@@ -751,8 +782,20 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     "signals": result.get("signals"),
                 })
 
-                if state == escalation.YELLOW and tracker.challenge_pending:
+                should_challenge = (
+                    state == escalation.YELLOW and
+                    tracker.challenge_pending and
+                    active_challenge_prompt is None
+                )
+                if state == escalation.GREEN and active_challenge_prompt is None:
+                    should_challenge = (
+                        time.time() - tracker.last_challenge_at >= CHALLENGE_INTERVAL_SECONDS
+                    )
+
+                if should_challenge:
                     active_challenge_prompt = random.choice(sessions.PROMPTS)
+                    tracker.last_challenge_at = time.time()
+                    challenge_started_at = tracker.last_challenge_at
                     await websocket.send_json({
                         "type": "challenge",
                         "prompt": active_challenge_prompt,
@@ -778,6 +821,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
                 new_state = tracker.challenge_response(bool(passed))
                 active_challenge_prompt = None
+                challenge_started_at = None
 
                 await websocket.send_json({
                     "type": "status",

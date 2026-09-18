@@ -25,6 +25,7 @@ class EscalationTracker:
     def __init__(self):
         self.state = GREEN
         self.challenge_pending = False
+        self.last_challenge_at = None
 
     def feed_score(self, result):
         """Feed one score_frame()-shaped result. Returns the new state.
