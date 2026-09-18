@@ -36,6 +36,7 @@ def _passed_gaze_session(phone, dot_count=2):
 def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
     token = issue_token("1111222233")
     headers = {"Authorization": f"Bearer {token}"}
+    m.users_collection.insert_one({"phone": "1111222233", "name": "Alice"})
 
     gaze_session_id = _passed_gaze_session("1111222233", dot_count=2)
 
@@ -48,6 +49,22 @@ def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
     body = r.json()
     assert body["ok"] is True
     assert "call_token" in body and body["call_token"]
+    assert m.CALL_TOKENS[body["call_token"]]["name"] == "Alice"
+    assert m.CALL_TOKENS[body["call_token"]]["room_id"] is None
+
+
+def test_join_verify_rejects_missing_enrollment(client):
+    token = issue_token("2222333344")
+    headers = {"Authorization": f"Bearer {token}"}
+    gaze_session_id = _passed_gaze_session("2222333344", dot_count=2)
+
+    response = client.post("/call/join-verify", headers=headers, json={
+        "frames": [],
+        "gaze_session_id": gaze_session_id,
+    })
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "not_enrolled"}
 
 
 def test_join_verify_fails_with_no_gaze_session_id(client):

@@ -529,6 +529,10 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     if not sessions.gaze_step_passed(gaze_session):
         return {"ok": False, "detail": "gaze_check_failed"}
 
+    user = users_collection.find_one({"phone": phone})
+    if user is None:
+        raise HTTPException(status_code=404, detail="not_enrolled")
+
     if frames:
         frame = _decode_frame(frames[0])
         if frame is not None:
@@ -538,7 +542,12 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
-    CALL_TOKENS[call_token] = {"phone": phone, "created": time.time()}
+    CALL_TOKENS[call_token] = {
+        "phone": phone,
+        "name": user.get("name", phone),
+        "room_id": None,
+        "created": time.time(),
+    }
     return {"ok": True, "call_token": call_token}
 
 
