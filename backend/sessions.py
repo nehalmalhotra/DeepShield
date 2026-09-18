@@ -59,6 +59,15 @@ SIMULTANEOUS_PROMPTS = {
 SESSIONS = {}
 
 
+class SessionOwnershipError(Exception):
+    pass
+
+
+def assert_owner(session, phone):
+    if session["phone"] != phone:
+        raise SessionOwnershipError()
+
+
 def is_directional(prompt_key):
     """Check if a prompt contains turn_left or turn_right."""
     return "turn_left" in prompt_key or "turn_right" in prompt_key

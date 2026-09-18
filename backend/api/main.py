@@ -271,7 +271,10 @@ def _do_challenge(phone):
     return {"session_id": session_id, "prompts": prompts_meta}
 
 
-def _do_reveal(session_id, index):
+def _do_reveal(session_id, index, phone):
+    session = sessions.SESSIONS.get(session_id)
+    if session is not None:
+        sessions.assert_owner(session, phone)
     return sessions.reveal(session_id, index)
 
 
@@ -286,6 +289,7 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         return {"ok": False, "detail": "invalid_session"}
 
     if session is not None:
+        sessions.assert_owner(session, phone)
         if prompt_index is None or not (0 <= prompt_index < len(session["prompts"])):
             return {"ok": False, "detail": "invalid_session"}
         prompt = session["prompts"][prompt_index]
@@ -484,6 +488,9 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     """
     gaze_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
 
+    if gaze_session is not None:
+        sessions.assert_owner(gaze_session, phone)
+
     if not sessions.is_gaze_session(gaze_session) or sessions.is_expired(gaze_session):
         return {"ok": False, "detail": "gaze_check_failed"}
 
@@ -507,11 +514,14 @@ def _do_gaze_challenge(phone, dot_count):
     return {"session_id": session_id, "dot_count": dot_count}
 
 
-def _do_gaze_reveal(session_id, index):
+def _do_gaze_reveal(session_id, index, phone):
+    session = sessions.SESSIONS.get(session_id)
+    if session is not None:
+        sessions.assert_owner(session, phone)
     return sessions.reveal_gaze(session_id, index)
 
 
-def _do_gaze_verify(session_id, index, frames, timestamps):
+def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     """Runs `def` (threadpool) — decodes frames and runs the real gaze CV
     (cv_engine.estimate_gaze / check_gaze_at_target), never `async def`."""
     debug = _debug_metrics_enabled()
@@ -522,6 +532,8 @@ def _do_gaze_verify(session_id, index, frames, timestamps):
             print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
                   f"target=? result=FAIL(invalid_session)")
         return {"ok": False, "detail": "invalid_session"}
+
+    sessions.assert_owner(session, phone)
 
     last_targets = session["last_revealed_target"]
     if index < 0 or index >= len(last_targets):
@@ -616,17 +628,23 @@ def enroll_challenge(payload: dict = Depends(require_auth)):
 @app.get("/enroll/reveal")
 def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
                    payload: dict = Depends(require_auth)):
-    return _do_reveal(session_id, index)
+    try:
+        return _do_reveal(session_id, index, payload["phone"])
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.post("/enroll/verify-prompt")
 def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
-    return _do_verify_prompt(
-        payload["phone"], request.session_id, request.prompt_index,
-        request.frames, request.timestamps,
-        request.monitor_frames, request.monitor_timestamps,
-        request.reveal_shown_at,
-    )
+    try:
+        return _do_verify_prompt(
+            payload["phone"], request.session_id, request.prompt_index,
+            request.frames, request.timestamps,
+            request.monitor_frames, request.monitor_timestamps,
+            request.reveal_shown_at,
+        )
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.get("/enroll/gaze-challenge")
@@ -638,17 +656,29 @@ def enroll_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT)
 @app.get("/enroll/gaze-reveal")
 def enroll_gaze_reveal(session_id: str = Query(...), index: int = Query(...),
                         payload: dict = Depends(require_auth)):
-    return _do_gaze_reveal(session_id, index)
+    try:
+        return _do_gaze_reveal(session_id, index, payload["phone"])
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.post("/enroll/gaze-verify")
 def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(require_auth)):
-    return _do_gaze_verify(request.session_id, request.index, request.frames, request.timestamps)
+    try:
+        return _do_gaze_verify(
+            request.session_id, request.index, request.frames, request.timestamps,
+            payload["phone"],
+        )
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.post("/call/join-verify")
 def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
-    return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
+    try:
+        return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 # ════════════════════════════════════════════════════════════════════════════
