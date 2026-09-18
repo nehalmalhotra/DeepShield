@@ -1,3 +1,4 @@
+import os
 import sys
 from types import SimpleNamespace
 
@@ -39,20 +40,21 @@ class _InMemoryCollection:
 
 
 if MongoClient is None:
-    print("WARNING: pymongo not installed — using in-memory store (data will NOT persist)",
+    print("WARNING: user store backend=in-memory; pymongo is not installed",
           file=sys.stderr)
     users_collection = _InMemoryCollection()
-    print("STARTUP: user store = in-memory (pymongo not installed)")
+    print("WARNING: user store backend=in-memory (data will NOT persist)")
 else:
     try:
-        client = MongoClient("mongodb://localhost:27017/",
+        mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+        client = MongoClient(mongo_uri,
                              serverSelectionTimeoutMS=2000)
         client.admin.command("ping")
         db = client["deepshield"]
         users_collection = db["users"]
-        print("STARTUP: user store = MongoDB (mongodb://localhost:27017/deepshield)")
+        print("WARNING: user store backend=mongo")
     except Exception:
-        print("WARNING: MongoDB unreachable — using in-memory store (data will NOT persist)",
+        print("WARNING: user store backend=in-memory; MongoDB is unreachable",
               file=sys.stderr)
         users_collection = _InMemoryCollection()
-        print("STARTUP: user store = in-memory (MongoDB unreachable)")
+        print("WARNING: user store backend=in-memory (data will NOT persist)")

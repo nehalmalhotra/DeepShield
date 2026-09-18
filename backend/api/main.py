@@ -9,9 +9,12 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
+
+load_dotenv()
 
 import cv_engine
 import escalation
@@ -27,12 +30,26 @@ from validators.landmarkUtils import (
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
 
+DEFAULT_JWT_SECRET = "dev-jwt-secret-change-me"
+if os.getenv("APP_ENV", "development") != "development":
+    jwt_secret = os.getenv("JWT_SECRET")
+    if not jwt_secret or jwt_secret == DEFAULT_JWT_SECRET:
+        raise RuntimeError("JWT_SECRET must be configured outside development")
+
 app = FastAPI()
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
