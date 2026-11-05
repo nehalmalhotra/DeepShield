@@ -7,16 +7,23 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // All /register/* and /verify requests → FastAPI on port 8000
-      "/register": {
+      "/auth": {
         target: "http://localhost:8000",
         changeOrigin: true,
         secure: false,
       },
-      "/verify": {
+      "/enroll": {
         target: "http://localhost:8000",
         changeOrigin: true,
         secure: false,
+      },
+      // ws: true so /call/monitor and /call/signal WebSockets are proxied
+      // too, not just the REST routes under /call.
+      "/call": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+        secure: false,
+        ws: true,
       },
     },
   },

@@ -500,15 +500,18 @@ const DOTS = [
   { top: "30%", left: "70%", size: 4, dur: 6,  delay: 2   },
 ];
 
-function formatAadhaar(val) {
-  const digits = val.replace(/\D/g, "").slice(0, 12);
-  return digits.replace(/(\d{4})(?=\d)/g, "$1-");
+function formatPhone(val) {
+  const trimmed = val.trim();
+  if (trimmed.startsWith("+91")) {
+    return `+91 ${trimmed.slice(3).replace(/\D/g, "").slice(0, 10)}`.trim();
+  }
+  return trimmed.replace(/\D/g, "").slice(0, 10);
 }
 
 export default function LoginPage() {
   const navigate = useNavigate();
   const [step, setStep] = useState("form"); // "form" | "otp" | "success"
-  const [aadhaar, setAadhaar] = useState("");
+  const [phone, setPhone] = useState("");
   const [fullName, setFullName] = useState("");
   const [otp, setOtp] = useState(["", "", "", "", "", ""]);
   const [countdown, setCountdown] = useState(0);
@@ -528,57 +531,42 @@ export default function LoginPage() {
     return () => clearTimeout(t);
   }, [countdown]);
 
-  const handleAadhaarChange = (e) => {
-    setAadhaar(formatAadhaar(e.target.value));
+  const handlePhoneChange = (e) => {
+    setPhone(formatPhone(e.target.value));
   };
 
   const handleSendOtp = async () => {
-    if (!aadhaar || !fullName) return;
+    const normalizedPhone = phone.replace(/\s/g, "");
+    if (!/^\d{10}$/.test(normalizedPhone) && !/^\+91\d{10}$/.test(normalizedPhone)) return;
+    if (!fullName.trim()) return;
     try {
-      const cleanAadhaar = aadhaar.replace(/\D/g, "");
-      const payload = { aadhaar: cleanAadhaar, name: fullName };
-      
-      console.log('Sending OTP request with payload:', payload);
-      
-      const res = await fetch('/register/send-otp', {
+      const payload = { phone: normalizedPhone, name: fullName.trim() };
+      const res = await fetch('/auth/send-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
-      console.log('OTP response status:', res.status, res.statusText);
-
       if (!res.ok) {
-        const errorText = await res.text();
-        console.error('send-otp failed:', res.status, errorText);
-        alert(`Failed to send OTP (${res.status}). Please try again.`);
+        const error = await res.json().catch(() => ({}));
+        const detail = error.detail;
+        alert(detail === "otp_cooldown"
+          ? "Please wait 30 seconds before requesting another OTP."
+          : res.status === 422
+            ? "Enter a valid 10-digit phone number or +91-prefixed number."
+            : "Unable to send OTP. Please try again.");
         return;
       }
 
       const data = await res.json();
-      console.log('OTP response data:', data);
-      
-      if (data && data.status === 'otp_sent') {
-        // If backend returns OTP (development), surface it for testing
-        if (data.otp) {
-          console.log('Dev OTP:', data.otp);
-          // show a transient alert so you can test immediately
-          alert('Dev OTP: ' + data.otp);
-        }
-
-        // persist minimal user info for the verification step
-        localStorage.setItem('ds_aadhaar', cleanAadhaar);
-        localStorage.setItem('ds_name', fullName);
-
+      if (data?.ok) {
+        localStorage.setItem('ds_phone', normalizedPhone);
+        localStorage.setItem('ds_name', fullName.trim());
         setStep('otp');
         setCountdown(30);
-      } else {
-        console.error('unexpected response', data);
-        alert('Failed to send OTP. Please try again.');
       }
-    } catch (err) {
-      console.error('Error sending OTP:', err);
-      alert('Error sending OTP. Check console for details: ' + err.message);
+    } catch {
+      alert('Unable to reach the authentication service. Please try again.');
     }
   };
 
@@ -599,49 +587,41 @@ export default function LoginPage() {
   const handleVerify = async () => {
     if (otp.join("").length < 6) return;
     try {
-      const cleanAadhaar = aadhaar.replace(/\D/g, "");
-      const payload = { aadhaar: cleanAadhaar, otp: otp.join("") };
-      
-      console.log('Sending verify OTP request');
-      
-      const res = await fetch('/register/verify-otp', {
+      const storedPhone = localStorage.getItem('ds_phone') || phone.replace(/\s/g, "");
+      const payload = { phone: storedPhone, otp: otp.join("") };
+      const res = await fetch('/auth/verify-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
-      console.log('Verify response status:', res.status);
-
       if (!res.ok) {
-        const errorText = await res.text();
-        console.error('verify-otp failed:', res.status, errorText);
-        alert(`Failed to verify OTP (${res.status}). Please try again.`);
+        const error = await res.json().catch(() => ({}));
+        alert(error.detail === "invalid_otp"
+          ? "That OTP is incorrect, expired, or has used all attempts."
+          : "Unable to verify OTP. Please try again.");
         return;
       }
 
       const data = await res.json();
-      console.log('Verify response data:', data);
-      
-      if (data && data.status === 'verified') {
-        // Persist auth state
-        localStorage.setItem('ds_user', JSON.stringify({ aadhaar: cleanAadhaar, name: fullName }));
+      if (data?.ok && data.token) {
+        localStorage.setItem('ds_token', data.token);
+        localStorage.setItem('ds_user', JSON.stringify({ phone: storedPhone, name: fullName.trim() }));
         window.dispatchEvent(new Event("ds-auth-changed"));
 
         setStep('success');
-        // short delay so user sees success card, then start verification flow
         setTimeout(() => navigate('/verify'), 900);
       } else {
-        alert('OTP verification failed.');
+        alert('OTP verification failed. Please try again.');
       }
-    } catch (err) {
-      console.error('Error verifying OTP:', err);
-      alert('Error verifying OTP. Check console for details: ' + err.message);
+    } catch {
+      alert('Unable to reach the authentication service. Please try again.');
     }
   };
 
   const handleResend = () => {
+    handleSendOtp();
     setOtp(["", "", "", "", "", ""]);
-    setCountdown(30);
   };
 
   return (
@@ -699,21 +679,21 @@ export default function LoginPage() {
                 <div className="info-box">
                   <div className="info-dot" />
                   <div className="info-text">
-                    Enter your <span>12-digit Aadhaar ID</span> and registered name
+                    Enter your <span>registered phone number</span> and name
                     to receive an OTP
                   </div>
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Aadhaar ID</label>
+                  <label className="form-label">Phone Number</label>
                   <div className="input-wrap">
                     <div className="input-icon"><CardIcon /></div>
                     <input
                       className="form-input"
                       type="text"
-                      placeholder="XXXX-XXXX-XXXX"
-                      value={aadhaar}
-                      onChange={handleAadhaarChange}
+                      placeholder="+91 XXXXX XXXXX"
+                      value={phone}
+                      onChange={handlePhoneChange}
                       maxLength={14}
                       inputMode="numeric"
                     />
@@ -727,7 +707,7 @@ export default function LoginPage() {
                     <input
                       className="form-input"
                       type="text"
-                      placeholder="As per Aadhaar card"
+                      placeholder="Enter your full name"
                       value={fullName}
                       onChange={e => setFullName(e.target.value)}
                     />
@@ -737,7 +717,7 @@ export default function LoginPage() {
                 <button
                   className="otp-btn"
                   onClick={handleSendOtp}
-                  disabled={aadhaar.replace(/\D/g,"").length < 12 || !fullName.trim()}
+                  disabled={!(phone.replace(/\s/g, "").match(/^(\d{10}|\+91\d{10})$/)) || !fullName.trim()}
                 >
                   Send OTP
                 </button>
@@ -762,7 +742,7 @@ export default function LoginPage() {
                   <h3 className="otp-title">Enter Verification Code</h3>
                   <p>
                     A 6-digit OTP has been sent to the mobile number linked<br />
-                    with Aadhaar <strong style={{color:"var(--accent-cyan)", fontWeight:400}}>{aadhaar}</strong> for <strong style={{color:"#fff", fontWeight:600}}>{fullName.split(" ")[0] || "you"}</strong>
+                    with <strong style={{color:"var(--accent-cyan)", fontWeight:400}}>{phone}</strong> for <strong style={{color:"#fff", fontWeight:600}}>{fullName.split(" ")[0] || "you"}</strong>
                   </p>
                 </div>
 

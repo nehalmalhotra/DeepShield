@@ -616,10 +616,10 @@ const layers = [
     num: "Layer 04",
     icon: <FingerprintIcon />,
     title: "Identity-Anchored Registration",
-    subtitle: "Aadhaar OTP + Liveness Verification",
+    subtitle: "Phone OTP + Liveness Verification",
     desc: (
       <>
-        To ensure that no fraudulent baseline can be established at enrollment, registration is secured through <a href="#">Aadhaar OTP authentication</a>, binding every user profile to a verified national identity. <a href="#">Liveness challenges</a> are presented randomly during the registration process, preventing the use of pre-recorded or synthetic video to create a baseline. The result is a <a href="#">chain of trust</a> from verified identity to enrolled profile to live call verification.
+        To ensure that no fraudulent baseline can be established at enrollment, registration is secured through <a href="#">phone OTP authentication</a>, binding every user profile to a verified phone number. <a href="#">Liveness challenges</a> are presented randomly during enrollment, preventing the use of pre-recorded or synthetic video to create a baseline. The result is a <a href="#">chain of trust</a> from verified identity to enrolled profile to live call verification.
       </>
     ),
     panelBars: [75, 50, 85, 60, 70, 90, 55, 80, 65, 75, 50, 85],

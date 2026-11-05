@@ -6,6 +6,8 @@ import HowItWorks from "./pages/HowItWorks";
 import LoginPage from "./pages/LoginPage";
 import VerificationPage from "./pages/VerificationPage";
 import ProfilePage from "./pages/ProfilePage";
+import CallJoinPage from "./pages/CallJoinPage";
+import CallRoomPage from "./pages/CallRoomPage";
 
 function App() {
   return (
@@ -16,6 +18,8 @@ function App() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/verify" element={<VerificationPage />} />
       <Route path="/profile" element={<ProfilePage />} />
+      <Route path="/call/join" element={<CallJoinPage />} />
+      <Route path="/call/room/:roomId" element={<CallRoomPage />} />
     </Routes>
   );
 }

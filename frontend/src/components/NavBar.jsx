@@ -12,10 +12,14 @@ const MiniAvatar = () => (
 
 function NavBar() {
   const location = useLocation();
-  const [isLoggedIn, setIsLoggedIn] = useState(() => !!localStorage.getItem("ds_user"));
+  const [isLoggedIn, setIsLoggedIn] = useState(() => (
+    !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
+  ));
 
   const syncAuth = useCallback(() => {
-    setIsLoggedIn(!!localStorage.getItem("ds_user"));
+    setIsLoggedIn(
+      !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
+    );
   }, []);
 
   useEffect(() => {

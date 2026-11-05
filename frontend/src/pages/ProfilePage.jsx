@@ -102,10 +102,10 @@ const AvatarSvg = () => (
   </svg>
 );
 
-function maskAadhaar(raw) {
-  if (!raw || raw.length < 4) return "XXXX-XXXX-XXXX";
+function maskPhone(raw) {
+  if (!raw || raw.length < 4) return "•••• ••••";
   const last4 = raw.slice(-4);
-  return `XXXX-XXXX-${last4}`;
+  return `•••• •••• ${last4}`;
 }
 
 export default function ProfilePage() {
@@ -113,31 +113,37 @@ export default function ProfilePage() {
   const navigate = useNavigate();
 
   const name = localStorage.getItem("ds_name") || "";
-  const aadhaar = localStorage.getItem("ds_aadhaar") || "";
+  const phone = localStorage.getItem("ds_phone") || "";
+  const token = localStorage.getItem("ds_token") || "";
 
-  // Get verification results from router state
+  // Get verification results from router state. `total` and `passed` are
+  // derived from promptResults itself — not taken from separate
+  // state.total/state.passed fields — so the "N / M passed" count and the
+  // rendered list can never disagree: every prompt in promptResults gets
+  // a ✓/✗ row, and the count is just how many of those rows are ok===true.
   const state = location.state || {};
-  const total = state.total || 0;
-  const passed = state.passed || 0;
   const promptResults = state.prompts || [];
+  const total = promptResults.length;
+  const passed = promptResults.filter(r => r.ok).length;
   const allPassed = total > 0 && passed === total;
   const sessionInfo = state.session || null;
 
   useEffect(() => {
-    if (!name && !aadhaar) {
+    if (!name || !phone || !token) {
       navigate("/login");
     }
-  }, [name, aadhaar, navigate]);
+  }, [name, phone, token, navigate]);
 
   const handleLogout = () => {
     localStorage.removeItem("ds_user");
-    localStorage.removeItem("ds_aadhaar");
+    localStorage.removeItem("ds_phone");
     localStorage.removeItem("ds_name");
+    localStorage.removeItem("ds_token");
     window.dispatchEvent(new Event("ds-auth-changed"));
     navigate("/");
   };
 
-  if (!name && !aadhaar) return null;
+  if (!name || !phone || !token) return null;
 
   return (
     <>
@@ -150,7 +156,7 @@ export default function ProfilePage() {
           <div className="avatar-wrap">
             <div className="avatar"><AvatarSvg /></div>
             <div className="user-name">{name || "User"}</div>
-            <div className="user-id">{maskAadhaar(aadhaar)}</div>
+            <div className="user-id">{maskPhone(phone)}</div>
           </div>
 
           {/* Verification status */}
@@ -197,8 +203,8 @@ export default function ProfilePage() {
           <button className="action-btn" onClick={() => navigate("/verify")}>
             Redo verification
           </button>
-          <button className="action-btn disabled" disabled>
-            Join a call (coming soon)
+          <button className="action-btn" onClick={() => navigate("/call/join")}>
+            Join a call
           </button>
           <button className="action-btn disabled" disabled>
             Meeting history (coming soon)
