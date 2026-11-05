@@ -191,7 +191,7 @@ def l2_distance(a, b):
 def check_identity_consistency(session):
     """Update session identity flag from max pairwise distance across
     all stored monitor_encodings (from ml_signals.compute_encoding)."""
-    encs = session["monitor_encodings"]
+    encs = [e for e in session["monitor_encodings"] if e is not None]
     if len(encs) < 2:
         return
 

@@ -22,7 +22,11 @@ numpy==1.26.4
 opencv-python==4.9.0.80
 Pillow==10.3.0
 scikit-learn==1.4.2
-face_recognition==1.3.0
+dlib-bin
+face_recognition_models
+setuptools<81
+# face_recognition must be installed separately WITHOUT deps, or pip tries
+# to compile dlib from source:  pip install face_recognition --no-deps
 
 # Database
 asyncpg==0.29.0

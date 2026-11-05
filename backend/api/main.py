@@ -476,7 +476,7 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     if monitor_frames:
         monitor_present_flags = []
         monitor_ts = []
-        encodings_this_batch = []
+        landmarked_monitor_frames = []
 
         for i, dataurl in enumerate(monitor_frames):
             ts = monitor_timestamps[i] if i < len(monitor_timestamps) else None
@@ -491,14 +491,19 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
             monitor_present_flags.append(landmarks is not None)
 
             if landmarks is not None:
-                encodings_this_batch.append(ml_signals.compute_encoding(frame))
+                landmarked_monitor_frames.append(frame)
 
         sessions.check_monitor_continuity(session, monitor_ts, monitor_present_flags)
 
-        if encodings_this_batch:
-            # one representative encoding per verify-prompt call, like before
-            session["monitor_encodings"].append(encodings_this_batch[len(encodings_this_batch) // 2])
-            sessions.check_identity_consistency(session)
+        if landmarked_monitor_frames:
+            # One representative encoding per verify-prompt call. Only the
+            # middle frame is encoded: real dlib costs ~100 ms a frame, and
+            # the old code picked the middle one anyway after encoding all.
+            mid = landmarked_monitor_frames[len(landmarked_monitor_frames) // 2]
+            enc = ml_signals.compute_encoding(mid)
+            if enc is not None:  # no face / two faces: skip, don't poison the check
+                session["monitor_encodings"].append(enc)
+                sessions.check_identity_consistency(session)
 
     # ── Liveness validation via cv_engine (real, Section 2) ─────────────────
     liveness_ok = cv_engine.validate_prompt(prompt, landmarks_sequence, ts_sequence)
@@ -509,8 +514,16 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         sessions.record_prompt_result(session, prompt, False, reaction_ms)
         return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
-    # ── Face-match via the ML stub ──────────────────────────────────────────
-    encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
+    # ── Face-match via the real dlib encoder ────────────────────────────────
+    # A frame with no face or two faces yields None and proves nothing; it is
+    # dropped. If NO frame yields a single-face encoding the prompt fails --
+    # never average nothing into a baseline.
+    encodings = [e for e in (ml_signals.compute_encoding(f) for f in candidate_frames)
+                 if e is not None]
+    if not encodings:
+        sessions.record_prompt_result(session, prompt, False, reaction_ms)
+        return _finalize_response(False, "No single face detected for face match",
+                                  session, prompt_index, phone)
     mean_enc = _mean_encoding(encodings)
 
     user = users_collection.find_one({"phone": phone}) if phone else None
@@ -574,7 +587,8 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
 
 def _mean_encoding(encodings):
     if not encodings:
-        return [0.0] * ml_signals.ENCODING_DIM
+        # A zero vector stored as a baseline would be a fail-open bug.
+        raise ValueError("_mean_encoding called with no encodings")
     dim = len(encodings[0])
     sums = [0.0] * dim
     for enc in encodings:
