@@ -430,7 +430,7 @@ def _do_reveal(session_id, index, phone):
 def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
                        monitor_frames, monitor_timestamps, reveal_shown_at):
     """Runs `def` (threadpool) — this does frame decode + real CV work
-    (cv_engine, Section 2) + stubbed ML work (ml_signals, Section 3),
+    (cv_engine, Section 2) + the real dlib face encoder (ml_signals),
     never `async def`."""
     session = sessions.get_session(session_id) if session_id else None
 
@@ -514,11 +514,12 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         sessions.record_prompt_result(session, prompt, False, reaction_ms)
         return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
-    # ── Face-match via the real dlib encoder ────────────────────────────────
+    # ── Face-match via the real dlib encoder ──────────────────────────────────
     # A frame with no face or two faces yields None and proves nothing; it is
-    # dropped. If NO frame yields a single-face encoding the prompt fails --
-    # never average nothing into a baseline.
-    encodings = [e for e in (ml_signals.compute_encoding(f) for f in candidate_frames)
+    # dropped. If NO sampled frame yields a single-face encoding the prompt
+    # fails -- never average nothing into a baseline.
+    sampled = _sample_evenly(candidate_frames, ENROLL_ENCODE_FRAMES)
+    encodings = [e for e in (ml_signals.compute_encoding(f) for f in sampled)
                  if e is not None]
     if not encodings:
         sessions.record_prompt_result(session, prompt, False, reaction_ms)
@@ -527,62 +528,51 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     mean_enc = _mean_encoding(encodings)
 
     user = users_collection.find_one({"phone": phone}) if phone else None
+    stored = user.get("face_encoding") if user else None
 
-    if user and user.get("face_encoding"):
-        stored = user["face_encoding"]
-        distance = sessions.l2_distance(stored, mean_enc)
+    if stored:
+        # Already enrolled (e.g. "Redo verification"): match against the
+        # PERSISTED baseline, which is never overwritten here -- so a different
+        # person holding the phone cannot re-enroll their own face.
+        reference = stored
+    else:
+        # First enrollment: nothing is persisted until the whole session
+        # passes (_finalize_response -> _commit_enrollment_baseline). Within
+        # the session each prompt is matched against the prompts already
+        # passed, so swapping faces between prompts fails here.
+        already_passed = session.setdefault("enroll_encodings", {})
+        reference = _mean_encoding(list(already_passed.values())) if already_passed else None
+
+    if reference is not None:
+        distance = float(sessions.l2_distance(reference, mean_enc))
         face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
-        final_ok = bool(face_match and liveness_ok)
+    else:
+        # First prompt of a first enrollment: nothing to compare against yet.
+        distance, face_match = None, True
 
-        users_collection.update_one(
-            {"phone": phone},
-            {"$push": {
-                "liveness_sessions": {
-                    "prompt": prompt,
-                    "distance": float(distance),
-                    "face_match": face_match,
-                    "liveness_ok": liveness_ok,
-                    "ok": final_ok,
-                    "timestamp": datetime.utcnow(),
-                }
-            }},
-        )
+    final_ok = bool(face_match and liveness_ok)
 
-        sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
-
-        detail = "Liveness and face match passed" if final_ok else "Face match failed"
-        return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
-            "distance": float(distance),
+    if user is not None:
+        users_collection.update_one({"phone": phone}, {"$push": {"liveness_sessions": {
+            "prompt": prompt,
+            "distance": distance,
             "face_match": face_match,
             "liveness_ok": liveness_ok,
-        })
+            "ok": final_ok,
+            "timestamp": datetime.utcnow(),
+        }}})
 
-    else:
-        # First enrollment for this phone. The record already exists (it was
-        # created at verify-otp time with the user's name), so this ADDS the
-        # enrollment fields to it rather than inserting a second record.
-        enrollment = {
-            "face_encoding": list(mean_enc),
-            "baseline": {"reaction": 0.4},
-            "liveness_sessions": [{
-                "prompt": prompt,
-                "liveness_ok": True,
-                "ok": True,
-                "timestamp": datetime.utcnow(),
-            }],
-        }
+    if not stored and final_ok:
+        session["enroll_encodings"][prompt_index] = mean_enc
 
-        if user is None:
-            users_collection.insert_one({"phone": phone, "name": None, **enrollment})
-        else:
-            users_collection.update_one({"phone": phone}, {"$set": enrollment})
+    sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
 
-        sessions.record_prompt_result(session, prompt, True, reaction_ms)
-
-        return _finalize_response(True, "Baseline enrolled", session, prompt_index, phone, extra={
-            "face_match": True,
-            "liveness_ok": True,
-        })
+    detail = "Liveness and face match passed" if final_ok else "Face match failed"
+    return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
+        "distance": distance,
+        "face_match": face_match,
+        "liveness_ok": liveness_ok,
+    })
 
 
 def _mean_encoding(encodings):
@@ -595,6 +585,47 @@ def _mean_encoding(encodings):
         for i, v in enumerate(enc):
             sums[i] += v
     return [s / len(encodings) for s in sums]
+
+# Frames encoded per enrollment prompt. dlib costs ~100-150 ms a frame, so
+# encoding every captured frame would add seconds per prompt; 3 evenly spaced
+# frames give a stable mean without that cost.
+ENROLL_ENCODE_FRAMES = 3
+
+
+def _sample_evenly(items, k):
+    """Up to k items spread evenly across `items`, first and last included."""
+    n = len(items)
+    if n <= k:
+        return list(items)
+    if k == 1:
+        return [items[n // 2]]
+    # Integer floor division: exact, no float rounding-mode surprises
+    # (round(4.5) == 4 in Python). i = k-1 still lands exactly on n-1.
+    return [items[i * (n - 1) // (k - 1)] for i in range(k)]
+
+
+def _commit_enrollment_baseline(session, phone):
+    """Persist the enrollment baseline -- only once EVERY prompt in the session
+    has passed. Called from _finalize_response at the last prompt, after the
+    continuity/identity integrity check. Never overwrites an existing baseline.
+    Returns True if a baseline was written."""
+    passed = session.get("enroll_encodings") or {}
+    if not phone or set(passed) != set(range(len(session["prompts"]))):
+        return False
+
+    enrollment = {
+        "face_encoding": _mean_encoding(list(passed.values())),
+        "baseline": {"reaction": 0.4},
+    }
+    user = users_collection.find_one({"phone": phone})
+    if user is None:
+        users_collection.insert_one({"phone": phone, "name": None, **enrollment})
+    elif user.get("face_encoding"):
+        return False
+    else:
+        users_collection.update_one({"phone": phone}, {"$set": enrollment})
+    return True
+
 
 
 def _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at):
@@ -641,6 +672,8 @@ def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
             if not flags["continuity_ok"] or not flags["identity_consistent"]:
                 resp["ok"] = False
                 resp["detail"] = "session_integrity_failed"
+            elif resp["ok"] and _commit_enrollment_baseline(session, phone):
+                resp["detail"] = "Baseline enrolled"
 
     return resp
 
