@@ -5,6 +5,14 @@ from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
 import rooms
+from _helpers import drive_to_red, drive_to_yellow
+
+
+@pytest.fixture(autouse=True)
+def debug_metrics(monkeypatch):
+    """These tests drive the state machine with debug_score, which is only
+    honoured with DEBUG_METRICS=1 set explicitly."""
+    monkeypatch.setenv("DEBUG_METRICS", "1")
 
 PHONE = "9876543210"
 
@@ -27,7 +35,6 @@ def client():
 
 def _call_token(token="me-test-token", phone=PHONE, name="Alice", member_id="mid-me"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
         "member_id": member_id,
@@ -72,9 +79,7 @@ def test_call_me_reports_room_state_score_and_pending_challenge(client):
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()  # room_snapshot
         websocket.receive_json()  # opening status
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        drive_to_yellow(websocket)
 
         body = client.get("/call/me", headers=auth(token)).json()
 
@@ -92,8 +97,7 @@ def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client):
     websocket.__enter__()
     try:
         assert websocket.receive_json()["state"] == "green"
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
-        assert websocket.receive_json()["state"] == "red"
+        drive_to_red(websocket)
         with pytest.raises(WebSocketDisconnect):
             websocket.receive_json()
     finally:

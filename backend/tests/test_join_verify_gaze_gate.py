@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import api.main as m
 import sessions
 from auth_jwt import issue_token
+from _helpers import FRAME, patch_encoder
 
 
 @pytest.fixture()
@@ -33,7 +34,7 @@ def _passed_gaze_session(phone, dot_count=2):
     return session_id
 
 
-def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
+def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client, monkeypatch):
     token = issue_token("1111222233")
     headers = {"Authorization": f"Bearer {token}"}
     m.users_collection.insert_one({
@@ -41,9 +42,12 @@ def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
     })
 
     gaze_session_id = _passed_gaze_session("1111222233", dot_count=2)
+    # Face match is covered in test_join_face_match.py; here the encoder
+    # simply reports the enrolled face.
+    patch_encoder(monkeypatch)
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [FRAME] * 3,
         "gaze_session_id": gaze_session_id,
     })
 

@@ -4,6 +4,7 @@ import NavBar from "../components/NavBar";
 import { callTheme } from "../utils/callTheme";
 import { callHeaders, clearCallToken, getCallToken, maskPhone, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
+import { canStart, challengeTiming, secondsLeft } from "../utils/challengeFlow";
 
 /*
  * In-call monitoring.
@@ -27,6 +28,16 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
 
 const MSG_EXPIRED = "Session expired, re-verify";
 const MSG_REVOKED = "Verification failed — you must re-verify to rejoin";
+
+// status.detail on a challenge-resolving status (ws-protocol.md §4).
+const CHALLENGE_DETAIL_TEXT = {
+  action_failed: "The requested action wasn't detected.",
+  face_mismatch: "The face in the check didn't match the enrolled face.",
+  no_face: "No face was visible during the check.",
+  multiple_faces: "More than one face was in view during the check.",
+  no_frames: "No video reached the server for the check.",
+  timeout: "The check wasn't completed in time.",
+};
 
 const roomStyles = `
   .cr-grid { display: grid; grid-template-columns: 1fr 330px; gap: 22px; align-items: start; }
@@ -102,12 +113,6 @@ const roomStyles = `
   .cr-dev-label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 `;
 
-/** A finite number > 0 from the wire, else the fallback. */
-function positiveNumber(value, fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
 const STATE_CLASS = { green: "green", yellow: "yellow", red: "red" };
 const STATE_WORD = { green: "Verified", yellow: "Checking", red: "Failed" };
 
@@ -142,6 +147,9 @@ export default function CallRoomPage() {
   const challengeActiveRef = useRef(false);
   const challengeFramesRef = useRef([]);
   const challengeTimersRef = useRef([]);
+  // Set by the socket effect while a challenge card is waiting for Start;
+  // the Start button calls it.
+  const beginRecordingRef = useRef(null);
   const awaitingChallengeResultRef = useRef(false);
 
   // Read inside the socket effect without making it a dependency.
@@ -245,43 +253,59 @@ export default function CallRoomPage() {
       frameTimerRef.current = setInterval(sendFrame, FRAME_INTERVAL_MS);
     };
 
-    /* ── Challenge: record ~10 fps for the prompt's duration, then answer ── */
+    /* ── Challenge: show the prompt + Start; on Start record ~10 fps for the
+       prompt's duration, then answer. The server's deadline runs from when
+       the card appeared, so not pressing Start ends in a server timeout. ── */
     const startChallenge = (msg) => {
       const prompt = msg.prompt || "";
 
-      // The server states its own timing (ws-protocol.md §4). Count down from
-      // remaining_seconds, NOT timeout_seconds: on a reconnect the deadline
-      // still runs from when the challenge was first issued, so a resumed
-      // challenge has less than the full window left.
-      const countdownSec = positiveNumber(
-        msg.remaining_seconds,
-        positiveNumber(msg.timeout_seconds, DEFAULT_CHALLENGE_TIMEOUT),
-      );
-      // Capture length is per-prompt and also server-stated; promptDuration()
-      // is only a fallback for a server that predates duration_seconds.
-      const durationSec = positiveNumber(msg.duration_seconds, promptDuration(prompt));
+      // Server-stated timing (ws-protocol.md §4): the deadline counts down
+      // from remaining_seconds; promptDuration() is only a fallback for a
+      // server that predates duration_seconds.
+      const timing = challengeTiming(msg, Date.now(), {
+        defaultTimeoutSec: DEFAULT_CHALLENGE_TIMEOUT,
+        fallbackDurationSec: promptDuration(prompt),
+      });
 
       clearChallengeTimers();
+      // Monitor frames pause while the card is up (as during recording).
       challengeActiveRef.current = true;
       challengeFramesRef.current = [];
       awaitingChallengeResultRef.current = false;
 
+      const view = (now) => ({
+        remaining: secondsLeft(timing, now),
+        startable: canStart(timing, now),
+      });
+
       setChallenge({
         prompt,
         label: promptLabel(prompt),
-        remaining: Math.ceil(countdownSec),
-        phase: "recording",
+        durationSec: Math.round(timing.durationMs / 100) / 10,
+        ...view(Date.now()),
+        phase: "ready",
         result: null,
       });
 
+      // Recomputed from the deadline, not decremented, so it can't drift.
+      const tick = setInterval(() => {
+        setChallenge(prev => (prev ? { ...prev, ...view(Date.now()) } : prev));
+      }, 250);
+      challengeTimersRef.current = [tick];
+
+      beginRecordingRef.current = () => {
+        beginRecordingRef.current = null;
+        if (!canStart(timing, Date.now())) return;
+        setChallenge(prev => (prev ? { ...prev, phase: "recording" } : prev));
+        record(timing.durationMs, tick);
+      };
+    };
+
+    const record = (durationMs, tick) => {
       const capture = setInterval(() => {
         const frame = grabFrame();
         if (frame) challengeFramesRef.current.push(frame);
       }, CHALLENGE_FPS_MS);
-
-      const tick = setInterval(() => {
-        setChallenge(prev => (prev ? { ...prev, remaining: Math.max(0, prev.remaining - 1) } : prev));
-      }, 1000);
 
       const finish = setTimeout(() => {
         clearInterval(capture);
@@ -298,7 +322,7 @@ export default function CallRoomPage() {
         } else {
           setChallenge(null);
         }
-      }, durationSec * 1000);
+      }, durationMs);
 
       challengeTimersRef.current = [capture, tick, finish];
     };
@@ -320,7 +344,8 @@ export default function CallRoomPage() {
           if (msg.state === "red") {
             // The server revokes the call token on red and closes with 4403;
             // show the outcome now rather than waiting for the close event.
-            setFatal({ title: "Verification failed", message: MSG_REVOKED });
+            const why = CHALLENGE_DETAIL_TEXT[msg.detail];
+            setFatal({ title: "Verification failed", message: why ? `${why} ${MSG_REVOKED}` : MSG_REVOKED });
           }
           break;
 
@@ -477,7 +502,17 @@ export default function CallRoomPage() {
 
   const stateKey = STATE_CLASS[status.state] || "unknown";
   const stateWord = STATE_WORD[status.state] || (connected ? "Connecting" : "Offline");
-  const scoreText = typeof status.score === "number" ? status.score.toFixed(2) : "—";
+  // A frame status with no comparable face carries signals.reason instead
+  // of a score; say which, rather than a bare dash.
+  const reasonText = {
+    no_face: "no face",
+    bad_frame: "no face",
+    multiple_faces: "2+ faces",
+    no_baseline: "not enrolled",
+  }[status.signals?.reason];
+  const scoreText = typeof status.score === "number"
+    ? status.score.toFixed(2)
+    : reasonText || "—";
 
   return (
     <div className="cp">
@@ -526,6 +561,7 @@ export default function CallRoomPage() {
                     />
                     Send debug_score
                   </label>
+                  <span className="cr-dev-val">ignored unless the backend runs with DEBUG_METRICS=1</span>
                   <input
                     type="range"
                     min="0"
@@ -571,11 +607,35 @@ export default function CallRoomPage() {
       {challenge && !fatal && (
         <div className="cr-overlay">
           <div className="cr-modal">
-            {challenge.phase === "recording" && (
+            {challenge.phase === "ready" && (
               <>
                 <h2>Liveness check</h2>
                 <div className="cr-prompt">{challenge.label}</div>
                 <div className="cr-countdown">{challenge.remaining}</div>
+                {challenge.startable ? (
+                  <>
+                    <p>
+                      Face the camera, then press Start and do it. Recording
+                      takes {challenge.durationSec} s. It must be you: the
+                      frames are matched to your enrolled face.
+                    </p>
+                    <button
+                      className="cp-btn"
+                      style={{ marginTop: 16 }}
+                      onClick={() => beginRecordingRef.current?.()}
+                    >
+                      Start
+                    </button>
+                  </>
+                ) : (
+                  <p>Not enough time left to record. This check will fail when the countdown ends.</p>
+                )}
+              </>
+            )}
+            {challenge.phase === "recording" && (
+              <>
+                <h2>Recording…</h2>
+                <div className="cr-prompt">{challenge.label}</div>
                 <p>Do it now, facing the camera.</p>
               </>
             )}

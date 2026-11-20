@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api.main as main
+from _helpers import drive_to_yellow
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +17,13 @@ def clear_tokens():
     main.CALL_TOKENS.clear()
     yield
     main.CALL_TOKENS.clear()
+
+
+@pytest.fixture(autouse=True)
+def debug_metrics(monkeypatch):
+    """These tests drive the state machine with debug_score, which is only
+    honoured with DEBUG_METRICS=1 set explicitly."""
+    monkeypatch.setenv("DEBUG_METRICS", "1")
 
 
 @pytest.fixture()
@@ -34,22 +42,17 @@ def _call_token(token="reconnect-test-token"):
         "challenge_prompt": None,
         "challenge_started_at": None,
     }
-    main.CALL_TOKENS[token]["tracker"].last_challenge_at = main.time.time()
     return token
 
 
 def test_reconnect_resumes_yellow_with_the_same_pending_challenge(client, monkeypatch):
-    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
     monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
     token = _call_token()
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        challenge = websocket.receive_json()
-        assert challenge["type"] == "challenge"
+        challenge = drive_to_yellow(websocket)
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json() == {
@@ -63,16 +66,13 @@ def test_reconnect_resumes_yellow_with_the_same_pending_challenge(client, monkey
 
 
 def test_challenge_deadline_lapsing_while_disconnected_resolves_red(client, monkeypatch):
-    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
     monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
     token = _call_token()
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        drive_to_yellow(websocket)
 
     # Disconnected past the challenge deadline.
     real_time = main.time.time

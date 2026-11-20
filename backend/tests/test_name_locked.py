@@ -11,6 +11,7 @@ import api.auth as auth
 import api.main as main
 import rooms
 import sessions
+from _helpers import FRAME, patch_encoder
 from auth_jwt import decode_token
 
 
@@ -25,6 +26,13 @@ def clear_state():
     main.CALL_TOKENS.clear()
     rooms.ROOMS.clear()
     rooms._MEMBER_ROOMS.clear()
+
+
+@pytest.fixture(autouse=True)
+def matching_face(monkeypatch):
+    """join-verify now face-matches its frames: the mocked encoder reports
+    one face whose encoding equals the seeded [0.1] * 128 baseline."""
+    patch_encoder(monkeypatch)
 
 
 @pytest.fixture()
@@ -48,7 +56,7 @@ def _call_token(client, jwt, phone):
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {jwt}"},
-        json={"frames": [], "gaze_session_id": session_id},
+        json={"frames": [FRAME] * 3, "gaze_session_id": session_id},
     )
     assert response.status_code == 200, response.json()
     return response.json()["call_token"]

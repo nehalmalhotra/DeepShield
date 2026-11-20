@@ -38,6 +38,22 @@ def test_documented_constants_match_the_code():
     assert "| `CALL_TOKEN_TTL_SECONDS` | 3600 |" in text
     assert rooms.ROOM_ID_ALPHABET in text
 
+    # Every verdict threshold in escalation.py is in the table at its value.
+    for name, fmt in [
+        ("MATCH_DISTANCE", "{:.2f}"), ("MISMATCH_DISTANCE", "{:.2f}"),
+        ("WINDOW_SIZE", "{}"), ("TRIGGER_COUNT", "{}"),
+        ("NO_FACE_YELLOW_SECONDS", "{}"),
+        ("JOIN_MAX_FRAMES", "{}"), ("JOIN_MIN_MATCHING_FRAMES", "{}"),
+    ]:
+        value = fmt.format(getattr(escalation, name))
+        assert f"| `{name}` | {value} | `escalation.py` |" in text, name
+
+
+def test_the_periodic_challenge_is_gone_from_the_doc():
+    text = _doc_text()
+    assert "CHALLENGE_INTERVAL_SECONDS" not in text
+    assert "Issued only when the state enters `yellow`." in text
+
 
 def test_documented_close_codes_are_the_ones_the_code_sends():
     """The set of app-defined close codes in the code == the set in the doc.
@@ -59,14 +75,35 @@ def test_documented_close_codes_are_the_ones_the_code_sends():
     assert in_code == in_doc, f"code={in_code} doc={in_doc}"
 
 
-def test_documented_signals_keys_match_the_stub():
+def test_documented_signals_keys_match_score_frame():
     signals = ml_signals.score_frame(None)["signals"]
 
-    assert set(signals) == {"face_match", "genconvit", "geometry"}
+    assert set(signals) == {"face_match", "face_distance", "face_count", "reason"}
     text = _doc_text()
     for key in signals:
-        assert f"| `{key}` | number | 0..1 |" in text
-    assert "PLACEHOLDER" in text
+        assert re.search(rf"^\| `{key}` \| (number|string) \|", text, re.MULTILINE), key
+    # The placeholder signals are gone, from the code and from the contract.
+    assert "PLACEHOLDER" not in text
+    assert "genconvit" not in text
+    assert "geometry" not in text
+
+
+def test_every_signals_reason_is_documented():
+    text = _doc_text()
+    reasons = {
+        escalation.REASON_BAD_FRAME, escalation.REASON_NO_BASELINE,
+        escalation.REASON_NO_FACE, escalation.REASON_MULTIPLE_FACES,
+        "match", main._debug_frame_result(0.5)["signals"]["reason"],
+    }
+    for reason in reasons:
+        assert f"| `{reason}` |" in text, reason
+
+
+def test_every_join_verify_face_failure_is_documented():
+    text = _doc_text()
+    for detail in ("no_frames", "no_face", "multiple_faces", "face_mismatch"):
+        assert f"| `/call/join-verify` | `{detail}` |" in text, detail
+    assert "No face landmarks detected" not in text
 
 
 def test_every_prompt_key_is_documented_with_its_duration():
@@ -120,13 +157,16 @@ def test_every_field_the_server_puts_in_a_challenge_is_documented():
 
 
 def test_doc_records_that_passed_is_debug_gated():
-    """The client-asserted challenge result is debug-only; §3 must say so in
-    the same terms as debug_score, or an extension author will trust it."""
+    """The client-asserted challenge result is debug-only, and the gate is off
+    unless DEBUG_METRICS=1; §3 must say so in the same terms as debug_score,
+    or an extension author will trust it."""
     text = _doc_text()
 
-    gate = "`DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`"
+    gate = "Honoured **only** when `DEBUG_METRICS=1` is set explicitly"
     # Stated for BOTH the frame debug_score and the challenge_response passed.
     assert text.count(gate) >= 2
+    # The old default-on-in-development wording must not survive anywhere.
+    assert "when `DEBUG_METRICS` is unset and `APP_ENV=development`" not in text
     assert "the same gate as `debug_score`" in text
     assert "the result is server-decided" in text
 
@@ -138,3 +178,25 @@ def test_doc_records_the_signalling_relay_fields():
     assert "| `to` | string | client |" in text
     # Grouped by room, not by token — the whole point of the rewrite.
     assert "not by call token" in text
+
+
+def test_challenge_resolution_details_are_documented():
+    """Every detail the server can put on a challenge-resolving status."""
+    text = _doc_text()
+    details = {
+        main.CHALLENGE_PASSED, "action_failed", "face_mismatch", "no_face",
+        "multiple_faces", "no_frames", "no_challenge", "timeout",
+    }
+    for detail in details:
+        assert re.search(rf"^\| `{detail}` \|", text, re.MULTILINE), detail
+    assert "`debug_passed` / `debug_failed`" in text
+    assert "| `detail` | string | absent |" in text
+
+
+def test_episode_cap_and_challenge_face_rule_are_documented():
+    text = _doc_text()
+    assert f"| `MAX_YELLOW_EPISODES` | {escalation.MAX_YELLOW_EPISODES} | `escalation.py` |" in text
+    assert (f"| `YELLOW_EPISODE_WINDOW_SECONDS` | {escalation.YELLOW_EPISODE_WINDOW_SECONDS} "
+            "| `escalation.py` |") in text
+    assert "the challenge passes only if **both** hold" in text
+    assert "The deadline runs from when the challenge is **issued**" in text

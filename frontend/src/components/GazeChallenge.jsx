@@ -13,9 +13,14 @@ import PropTypes from "prop-types";
  *
  * All three go out with the JWT in `Authorization: Bearer <ds_token>`.
  *
- * Calls onPass(sessionId) once every dot has passed, and onFail(reason) if
- * the check can't run at all (no session / reveal unusable / network) so the
- * caller can decide whether to fail open or hard.
+ * Calls onPass(sessionId, faceFrames) once every dot has passed, and
+ * onFail(reason) if the check can't run at all (no session / reveal unusable
+ * / network) so the caller can decide whether to fail open or hard.
+ *
+ * With faceFrames > 0, after the last dot passes it also captures that many
+ * JPEG frames of the user (FACE_FRAME_INTERVAL_MS apart, same live camera)
+ * and passes them as onPass's second argument -- the call join sends them
+ * to /call/join-verify for the face match. With the default 0 it is [].
  */
 
 const gazeStyles = `
@@ -104,14 +109,15 @@ const gazeStyles = `
   @keyframes gzpulse { 0%{ transform:scale(.6); opacity:1; } 100%{ transform:scale(1.8); opacity:0; } }
 `;
 
-const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
+const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result", FACE: "face" };
 const GAZE_DOT_VISIBLE_MS = 1500;
+const FACE_FRAME_INTERVAL_MS = 300;
 
 const authHeaders = () => ({
   Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
 });
 
-export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
+export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames = 0 }) {
   const [phase, setPhase] = useState(PHASE.LOADING);
   const [sessionId, setSessionId] = useState(null);
   const [totalDots, setTotalDots] = useState(dotCount);
@@ -206,11 +212,36 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
     };
   }, []);
 
+  // Up to `count` frames from the live preview canvas, FACE_FRAME_INTERVAL_MS
+  // apart. Gives up after 2x attempts so a dead canvas can't loop forever.
+  const captureFaceFrames = useCallback((count) => new Promise((resolve) => {
+    const frames = [];
+    let attempts = 0;
+    const grab = () => {
+      attempts += 1;
+      const canvas = canvasRef.current;
+      if (canvas && canvas.width) {
+        try { frames.push(canvas.toDataURL("image/jpeg", 0.8)); } catch { /* ignore */ }
+      }
+      if (frames.length >= count || attempts >= count * 2) resolve(frames);
+      else setTimeout(grab, FACE_FRAME_INTERVAL_MS);
+    };
+    grab();
+  }), []);
+
   const advanceOrFinish = useCallback(() => {
     const next = index + 1;
     if (next >= totalDots) {
       console.log(`[gaze] all ${totalDots} dots passed — gaze step complete`);
-      onPassRef.current?.(sessionId);
+      if (faceFrames > 0) {
+        setPhase(PHASE.FACE);
+        captureFaceFrames(faceFrames).then((frames) => {
+          console.log(`[gaze] captured ${frames.length} face frame(s) for the face match`);
+          onPassRef.current?.(sessionId, frames);
+        });
+      } else {
+        onPassRef.current?.(sessionId, []);
+      }
     } else {
       console.log(`[gaze] dot ${index} passed — advancing index ${index} -> ${next}`);
       setIndex(next);
@@ -218,7 +249,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
       setResult(null);
       setPhase(PHASE.READY);
     }
-  }, [index, totalDots, sessionId]);
+  }, [index, totalDots, sessionId, faceFrames, captureFaceFrames]);
 
   const submitFrames = useCallback(() => {
     const frames = [...framesRef.current];
@@ -316,7 +347,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
           image-left point is what appears on the user's SCREEN-RIGHT — so
           screen_x = -raw_x. y is unaffected (no vertical mirroring).
         */}
-        {dot && phase !== PHASE.READY && (
+        {dot && phase !== PHASE.READY && phase !== PHASE.FACE && (
           <div
             className="gz-dot"
             style={{
@@ -355,6 +386,13 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
           <div style={{ padding: "20px 0" }}><div className="gz-spinner" /><div className="gz-sub">Checking…</div></div>
         )}
 
+        {phase === PHASE.FACE && (
+          <div style={{ padding: "20px 0" }}>
+            <div className="gz-spinner" />
+            <div className="gz-sub">Hold still and look at the camera — matching your face…</div>
+          </div>
+        )}
+
         {phase === PHASE.RESULT && result && (
           <div className="gz-result">
             <div className="gz-icon" style={{ color: result.ok ? "#00e676" : "#e53935" }}>{result.ok ? "✓" : "✗"}</div>
@@ -377,4 +415,5 @@ GazeChallenge.propTypes = {
   onPass: PropTypes.func.isRequired,
   onFail: PropTypes.func,
   dotCount: PropTypes.number,
+  faceFrames: PropTypes.number,
 };

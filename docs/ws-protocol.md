@@ -1,6 +1,6 @@
 # DeepShield `/call/monitor` protocol
 
-Contract for clients (browser app, browser extension). Version: matches backend commit adding `/call/me`.
+Contract for clients (browser app, browser extension). Version: matches the backend commit that made `score_frame` a real face match (smoothed escalation, join-time face match, no periodic challenge).
 
 ---
 
@@ -64,10 +64,10 @@ All messages are JSON objects with a `type` field.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `type` | string | yes | `"frame"` |
-| `frame` | string | yes | JPEG data URL or bare base64. An undecodable value scores as a normal frame with no face. |
-| `debug_score` | number | no | 0..1. Overrides the computed score. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`. Ignored otherwise. |
+| `frame` | string | yes | JPEG data URL or bare base64. An undecodable value is treated like a frame with no face (`signals.reason: "bad_frame"`). |
+| `debug_score` | number | no | 0..1. Replaces the computed score (the frame is not scored; `signals.reason: "debug"`). It still goes through the smoothing window. Honoured **only** when `DEBUG_METRICS=1` is set explicitly; unset, `0` or any other value means off, in every `APP_ENV`. Ignored otherwise. |
 
-Every `frame` produces exactly one `status` reply, and may be followed by a `challenge`.
+Frames are scored one at a time, off the server's event loop. A `frame` that arrives while another is being scored waits in a single slot; a newer `frame` replaces it and the replaced one is **dropped without a reply**. So every *scored* frame produces exactly one `status` (possibly followed by a `challenge`), and a client sending faster than the server scores gets fewer replies than frames. Nothing is queued beyond one waiting frame.
 
 ### `challenge_response`
 
@@ -82,14 +82,19 @@ Every `frame` produces exactly one `status` reply, and may be followed by a `cha
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `type` | string | yes | `"challenge_response"` |
-| `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. **This is what decides the result.** |
-| `passed` | boolean | no | Client-asserted result. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development` — the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
+| `frames` | array of string | no | Frames of the user performing the prompt. Evaluated server-side for the action **and** the face. **This is what decides the result.** At most 150 are read. |
+| `passed` | boolean | no | Client-asserted result. Honoured **only** when `DEBUG_METRICS=1` is set explicitly; unset, `0` or any other value means off, in every `APP_ENV`. This is the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
 
-Outside the debug gate the result is server-decided: `frames` are run through the CV engine against the active prompt, and a response whose `frames` are absent, empty, or contain no detectable face resolves as **failed** regardless of `passed`.
+Outside the debug gate the result is server-decided, and the challenge passes only if **both** hold:
 
-A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403.
+1. **Action**: the CV engine finds the active prompt performed across `frames`.
+2. **Face**: up to `JOIN_MAX_FRAMES` frames, sampled evenly across `frames`, pass the same face check as `/call/join-verify`: at least `JOIN_MIN_MATCHING_FRAMES` score `>= HIGH_THRESHOLD`, none scores below `LOW_THRESHOLD`, none shows two faces.
 
-Produces exactly one `status` reply.
+So a live person performing the action is not enough: it must be the enrolled person. A response whose `frames` are absent or empty fails regardless of `passed`. The reason is reported in the resulting status's `detail` (§4).
+
+A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403. A response sent when no challenge is outstanding changes nothing.
+
+The frames are evaluated off the event loop. Produces exactly one `status` reply.
 
 ### Unknown types
 
@@ -105,8 +110,8 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 {
   "type": "status",
   "state": "green",
-  "score": 0.95,
-  "signals": {"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+  "score": 0.97,
+  "signals": {"face_match": 0.97, "face_distance": 0.388, "face_count": 1, "reason": "match"}
 }
 ```
 
@@ -114,10 +119,23 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 |---|---|---|---|
 | `type` | string | no | `"status"` |
 | `state` | string | no | `"green"` \| `"yellow"` \| `"red"` |
-| `score` | number | yes | 0..1. `null` for statuses not produced by a frame (opening status, challenge resolutions, timeouts). |
-| `signals` | object | yes | See §6. `null` whenever `score` is `null`. |
+| `score` | number | yes | 0..1. `null` for statuses not produced by a frame (opening status, challenge resolutions, timeouts), and for frame statuses with no comparable face (`signals.reason` other than `match` or `debug`). |
+| `signals` | object | yes | See §6. Present on every status produced by a frame, even when `score` is `null`; `null` on the others. |
+| `detail` | string | absent | Present **only** on a status that resolves a challenge (response or timeout). Why it resolved that way; see the table below. |
 
-Sent: once on connect, once per `frame`, once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
+| `detail` | Meaning | Resulting state |
+|---|---|---|
+| `passed` | Action performed and face matched | `green` |
+| `action_failed` | Face matched, prompt not performed | `red` |
+| `face_mismatch` | A sampled frame was a definite mismatch, or too few were confident matches | `red` |
+| `no_face` | No sampled frame held a comparable face | `red` |
+| `multiple_faces` | A sampled frame showed two or more faces | `red` |
+| `no_frames` | `frames` absent or empty | `red` |
+| `no_challenge` | No challenge was outstanding (no state change) | unchanged |
+| `timeout` | No response within the deadline | `red` |
+| `debug_passed` / `debug_failed` | `passed` honoured under the debug gate | `green` / `red` |
+
+Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
 
 ### `challenge`
 
@@ -139,7 +157,9 @@ Sent: once on connect, once per `frame`, once per `challenge_response`, once per
 | `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
-Issued when: the state transitions into `yellow`, or the state is `green` and `CHALLENGE_INTERVAL_SECONDS` (default 120) have passed since the last challenge.
+Issued only when the state enters `yellow`. There is no periodic challenge: a call that stays `green` is never challenged.
+
+The deadline runs from when the challenge is **issued**, not from when the client starts recording. A client may show the prompt and wait for the user to start (the web client has a Start button), but time spent waiting counts against `remaining_seconds`; a client that never sends a `challenge_response` gets `detail: "timeout"`.
 
 Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `duration_seconds` unchanged and `remaining_seconds` reduced by the time the socket was away. A client must count down from `remaining_seconds`, not `timeout_seconds`: the deadline runs from the original issue, so a resumed challenge has less time than the full window. `remaining_seconds: 0` means the deadline has already passed and the challenge is about to resolve as failed.
 
@@ -215,27 +235,52 @@ A `member_update` for an unknown `member_id` means a member joined after your sn
 
 ## 5. Escalation state machine
 
-Per call token. Survives socket reconnects; reset only by a new call token.
+Per call token. Survives socket reconnects; reset only by a new call token. All thresholds live in `escalation.py`.
+
+Each scored frame is classified:
+
+| Class | When |
+|---|---|
+| GOOD | `score >= HIGH_THRESHOLD` (face distance <= `MATCH_DISTANCE`) |
+| DOUBT | `LOW_THRESHOLD <= score < HIGH_THRESHOLD`, or `reason: "multiple_faces"` |
+| BAD | `score < LOW_THRESHOLD` (face distance > `MISMATCH_DISTANCE`), or `reason: "no_baseline"` |
+| ABSENT | `reason: "no_face"` or `"bad_frame"`: not added to the window; timed instead |
+
+GOOD/DOUBT/BAD frames go into a sliding window of the last `WINDOW_SIZE` frames. No single frame changes the state.
 
 ```
-score >= 0.85                 -> green
-0.60 <= score < 0.85          -> yellow   (challenge issued)
-score < 0.60                  -> red      (terminal)
-
-challenge_response passed,   from yellow -> green
-challenge_response failed,   from yellow -> red
-challenge timeout,           from yellow -> red
+green  -> red      >= TRIGGER_COUNT of the window are BAD
+green  -> yellow   >= TRIGGER_COUNT of the window are DOUBT or BAD,
+                   or no face for NO_FACE_YELLOW_SECONDS          (challenge issued)
+yellow -> red      >= TRIGGER_COUNT of the window are BAD
+yellow -> green    challenge_response passed   (window cleared)
+yellow -> red      challenge_response failed, or challenge timeout
+green  -> red      instead of yellow, on the (MAX_YELLOW_EPISODES + 1)th
+                   yellow entry within YELLOW_EPISODE_WINDOW_SECONDS
+red                terminal
 ```
+
+`yellow` does not return to `green` on good scores alone: it is resolved by its challenge, which needs the action **and** a face match (§3). Repeated doubt is capped: a third entry into `yellow` within five minutes goes to `red` instead, for any cause including no face. No face, however long, never goes straight to `red`; it goes `yellow`, and an unanswered challenge then goes `red` after `CHALLENGE_TIMEOUT_SECONDS`.
 
 | Constant | Value | Source |
 |---|---|---|
 | `HIGH_THRESHOLD` | 0.85 | `escalation.py` |
 | `LOW_THRESHOLD` | 0.60 | `escalation.py` |
-| `CHALLENGE_INTERVAL_SECONDS` | 120.0 | env, default in `api/main.py` |
+| `MATCH_DISTANCE` | 0.50 | `escalation.py` |
+| `MISMATCH_DISTANCE` | 0.60 | `escalation.py` |
+| `WINDOW_SIZE` | 5 | `escalation.py` |
+| `TRIGGER_COUNT` | 3 | `escalation.py` |
+| `NO_FACE_YELLOW_SECONDS` | 3.0 | `escalation.py` |
+| `JOIN_MAX_FRAMES` | 5 | `escalation.py` |
+| `JOIN_MIN_MATCHING_FRAMES` | 2 | `escalation.py` |
+| `MAX_YELLOW_EPISODES` | 2 | `escalation.py` |
+| `YELLOW_EPISODE_WINDOW_SECONDS` | 300.0 | `escalation.py` |
 | `CHALLENGE_TIMEOUT_SECONDS` | 20.0 | env, default in `api/main.py` |
 | `CALL_TOKEN_TTL_SECONDS` | 3600 | `api/main.py` |
 | `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
 | `ROOM_TTL_SECONDS` | 7200.0 | env, default in `rooms.py` |
+
+The distance values are not yet calibrated against real cameras.
 
 `red` is terminal: the token is revoked, the room is told, the socket closes 4403, and the record is kept only so a reconnect can be answered 4403 instead of 4401.
 
@@ -244,16 +289,28 @@ challenge timeout,           from yellow -> red
 ## 6. `signals` schema
 
 ```json
-{"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+{"face_match": 0.97, "face_distance": 0.388, "face_count": 1, "reason": "match"}
 ```
 
 | Key | Type | Range | Meaning |
 |---|---|---|---|
-| `face_match` | number | 0..1 | Similarity to the enrolled face encoding. Higher is more likely the enrolled person. |
-| `genconvit` | number | 0..1 | GenConViT deepfake-detection confidence. Higher is more likely genuine. |
-| `geometry` | number | 0..1 | Facial-geometry plausibility. Higher is more likely a real 3D face. |
+| `face_match` | number | 0..1 | Similarity to the enrolled face encoding (equals `score`). `null` when no face was compared. |
+| `face_distance` | number | 0.. | dlib 128-d Euclidean distance to the enrolled encoding. `null` when no face was compared. |
+| `face_count` | number | 0.. | Faces detected in the frame. `null` for `no_baseline` and `debug`. |
+| `reason` | string | n/a | Which case applied; see below. |
 
-**PLACEHOLDER.** `ml_signals.score_frame()` is a stub: it ignores the frame and returns constant `score: 0.95` with constant signals `{face_match: 0.96, genconvit: 0.94, geometry: 0.93}`. Keys and ranges above are the contract and will not change; the values are not real until `ml_signals` is implemented. Until then, `debug_score` is the only way to drive the state machine.
+`score` is the face distance mapped linearly through (`MATCH_DISTANCE`, `HIGH_THRESHOLD`) and (`MISMATCH_DISTANCE`, `LOW_THRESHOLD`), clipped to 0..1.
+
+| `reason` | Meaning | `score` |
+|---|---|---|
+| `match` | Exactly one face, compared to the baseline. Says a comparison happened, not that it matched. | number |
+| `no_face` | No face detected. | `null` |
+| `multiple_faces` | More than one face detected. | `null` |
+| `bad_frame` | The frame could not be decoded as an image. | `null` |
+| `no_baseline` | The call has no enrolled encoding to compare against (fails closed). | `null` |
+| `debug` | `debug_score` replaced the score (debug gate on only). | number |
+
+Face match is the only signal. There is no deepfake detector: a face swap that reproduces the enrolled face's embedding scores as a match.
 
 ---
 
@@ -356,7 +413,7 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | GET | `/enroll/gaze-challenge?dot_count` | JWT | — | `{"session_id": str, "dot_count": int}` |
 | GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
-| POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
+| POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}`; `frames` are a few webcam frames of the caller taken right after the gaze check, of which at most `JOIN_MAX_FRAMES` are examined | `{"ok": true, "call_token": str}` |
 | GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
@@ -384,13 +441,16 @@ Non-error failures that return **200** with `ok: false`:
 | Route | `detail` | Meaning |
 |---|---|---|
 | `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, or containing a failed dot |
-| `/call/join-verify` | `No face landmarks detected` | A frame was supplied and no face was found in it |
+| `/call/join-verify` | `no_frames` | `frames` missing or empty |
+| `/call/join-verify` | `no_face` | No examined frame contained exactly one comparable face |
+| `/call/join-verify` | `multiple_faces` | An examined frame showed more than one face |
+| `/call/join-verify` | `face_mismatch` | A frame scored below `LOW_THRESHOLD`, or fewer than `JOIN_MIN_MATCHING_FRAMES` scored `>= HIGH_THRESHOLD` |
 | `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
 
 ### Route-specific notes
 
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
-- `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
 - `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.

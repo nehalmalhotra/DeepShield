@@ -15,6 +15,7 @@ import api.main as main
 import rooms
 import sessions
 from auth_jwt import issue_token
+from _helpers import FRAME, drive_to_red, patch_encoder
 
 PHONE = "9876543210"
 
@@ -28,6 +29,19 @@ def clear_state():
     rooms.ROOMS.clear()
     rooms._MEMBER_ROOMS.clear()
     main.CALL_TOKENS.clear()
+
+
+@pytest.fixture(autouse=True)
+def debug_metrics(monkeypatch):
+    """_drive_to_red uses debug_score, honoured only with DEBUG_METRICS=1."""
+    monkeypatch.setenv("DEBUG_METRICS", "1")
+
+
+@pytest.fixture(autouse=True)
+def matching_face(monkeypatch):
+    """join-verify now face-matches its frames: the mocked encoder reports
+    one face whose encoding equals the seeded [0.1] * 128 baseline."""
+    patch_encoder(monkeypatch)
 
 
 @pytest.fixture()
@@ -48,7 +62,6 @@ def _seed_enrolled_user(phone=PHONE, name="Alice", member_id="mid-red"):
 
 def _call_token(token="red-test-token", phone=PHONE, name="Alice"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
         "member_id": "mid-red",
@@ -72,8 +85,7 @@ def _drive_to_red(client, token):
             opening = websocket.receive_json()
         assert opening["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
-        assert websocket.receive_json()["state"] == "red"
+        drive_to_red(websocket)
 
         with pytest.raises(WebSocketDisconnect) as exc_info:
             websocket.receive_json()
@@ -139,7 +151,7 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {issue_token(PHONE, 'Alice')}"},
-        json={"frames": [], "gaze_session_id": gaze_session_id},
+        json={"frames": [FRAME] * 3, "gaze_session_id": gaze_session_id},
     )
     new_token = response.json()["call_token"]
 

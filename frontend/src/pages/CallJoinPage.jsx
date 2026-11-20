@@ -8,8 +8,10 @@ import { callHeaders, clearCallToken, getJwt, jwtHeaders, setCallToken } from ".
 /*
  * Two screens before a call:
  *
- *   1. VERIFY — a 3-dot gaze check. Its passed session id is the gate on
- *      POST /call/join-verify, which returns the short-lived call token.
+ *   1. VERIFY — a 3-dot gaze check, then JOIN_FACE_FRAMES frames of the
+ *      user. POST /call/join-verify gates on the passed gaze session id and
+ *      matches the frames against the enrolled face; it returns the
+ *      short-lived call token.
  *   2. ROOM   — create a room (POST /call/rooms) or enter a code
  *      (POST /call/rooms/{code}/join), both with the CALL token, then on to
  *      /call/room/:roomId.
@@ -35,6 +37,18 @@ const joinStyles = `
 
 const SCREEN = { VERIFY: "verify", ROOM: "room", CREATED: "created" };
 
+// Frames sent for the join-time face match. The server examines up to
+// JOIN_MAX_FRAMES (5) and needs JOIN_MIN_MATCHING_FRAMES (2) to match.
+const JOIN_FACE_FRAMES = 3;
+
+const JOIN_FAILURE_MESSAGES = {
+  gaze_check_failed: "The gaze check didn't pass. Please try again.",
+  no_frames: "No camera frames reached the server. Please try again.",
+  no_face: "We couldn't see your face clearly. Face the camera in good light and try again.",
+  multiple_faces: "More than one face was in view. Make sure only you are on camera.",
+  face_mismatch: "Your face didn't match the one you enrolled with.",
+};
+
 export default function CallJoinPage() {
   const navigate = useNavigate();
   const [screen, setScreen] = useState(SCREEN.VERIFY);
@@ -54,17 +68,16 @@ export default function CallJoinPage() {
     if (!hasJwt) navigate("/login", { replace: true });
   }, [hasJwt, navigate]);
 
-  /* ── Screen 1: gaze passed -> exchange it for a call token ── */
-  const handleGazePass = useCallback((gazeSessionId) => {
+  /* ── Screen 1: gaze passed + face frames -> exchange for a call token ── */
+  const handleGazePass = useCallback((gazeSessionId, faceFrames = []) => {
     setBusy(true);
     setError(null);
 
     fetch("/call/join-verify", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...jwtHeaders() },
-      // The backend reads `gaze_session_id` (JoinVerifyRequest); `frames` is
-      // optional there and the gaze step has already proven a live face.
-      body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: [] }),
+      // The server rejects the join unless these frames match the enrolled face.
+      body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: faceFrames }),
     })
       .then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
       .then(({ status, data }) => {
@@ -78,9 +91,7 @@ export default function CallJoinPage() {
         }
         if (!data.ok || !data.call_token) {
           setError(
-            data.detail === "gaze_check_failed"
-              ? "The gaze check didn't pass. Please try again."
-              : data.detail || "Verification failed. Please try again."
+            JOIN_FAILURE_MESSAGES[data.detail] || data.detail || "Verification failed. Please try again."
           );
           return;
         }
@@ -188,7 +199,7 @@ export default function CallJoinPage() {
           <h1>{screen === SCREEN.VERIFY ? "Quick re-verification" : "Join a call"}</h1>
           <p>
             {screen === SCREEN.VERIFY
-              ? "Follow the dot with your eyes so we know it's really you before the call."
+              ? "Follow the dot with your eyes, then hold still while we match your face."
               : "Create a new call, or enter the code someone shared with you."}
           </p>
         </div>
@@ -228,6 +239,7 @@ export default function CallJoinPage() {
                 <GazeChallenge
                   key={gazeAttempt}
                   dotCount={3}
+                  faceFrames={JOIN_FACE_FRAMES}
                   onPass={handleGazePass}
                   onFail={handleGazeFail}
                 />

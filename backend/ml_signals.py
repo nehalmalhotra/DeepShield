@@ -1,9 +1,13 @@
 # ML signals for the backend. The backend imports ONLY the public functions
 # below; it never touches face_recognition, dlib, or any model directly.
 #
-#   compute_encoding()  -- REAL: dlib 128-d face embedding (face_recognition).
-#   score_frame()       -- face_match REAL from Task 3 onward; genconvit and
-#                          geometry remain PLACEHOLDERS owned by Section 3.
+#   compute_encoding()  -- dlib 128-d face embedding (face_recognition).
+#   score_frame()       -- face match against the enrolled baseline: dlib
+#                          distance mapped onto the escalation score scale.
+#
+# Face match is the ONLY signal. There is no deepfake detector here: a
+# face-swap that reproduces the enrolled face's embedding would score as a
+# match.
 
 import threading
 import time
@@ -12,6 +16,8 @@ import cv2
 import numpy as np
 
 import face_recognition
+
+import escalation
 
 ENCODING_DIM = 128
 
@@ -55,6 +61,7 @@ def encode_face(frame_bgr):
     "elapsed_ms": float}. encoding is None unless EXACTLY one face is found:
     no face means nothing to verify, and a second face in frame is itself
     suspicious (someone else present, or a screen showing another face).
+    face_count is 0 for an input that is not a usable image.
     """
     start = time.perf_counter()
     rgb = _to_rgb_for_dlib(frame_bgr)
@@ -86,15 +93,91 @@ def compute_encoding(frame_bgr):
     return encode_face(frame_bgr)["encoding"]
 
 
-def score_frame(frame_bgr, baseline=None):
-    """STILL A STUB until Task 3 (face_match) -- ignores the frame and
-    returns a fixed "green" result."""
+def distance_to_score(distance):
+    """dlib face distance -> 0..1 score on the escalation scale.
+
+    Linear through (MATCH_DISTANCE, HIGH_THRESHOLD) and (MISMATCH_DISTANCE,
+    LOW_THRESHOLD), clipped to 0..1 and rounded to 4 places. So:
+        distance <= MATCH_DISTANCE (0.50)     -> score >= 0.85  (green band)
+        distance  > MISMATCH_DISTANCE (0.60)  -> score  < 0.60  (red band)
+    """
+    slope = (escalation.HIGH_THRESHOLD - escalation.LOW_THRESHOLD) / (
+        escalation.MISMATCH_DISTANCE - escalation.MATCH_DISTANCE
+    )
+    score = escalation.HIGH_THRESHOLD + (escalation.MATCH_DISTANCE - distance) * slope
+    return round(min(1.0, max(0.0, score)), 4)
+
+
+def _usable_baseline(baseline):
+    if baseline is None:
+        return None
+    try:
+        vec = np.asarray(baseline, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if vec.shape != (ENCODING_DIM,) or not np.all(np.isfinite(vec)):
+        return None
+    return vec
+
+
+def _result(score, reason, distance=None, face_count=None, elapsed_ms=0.0):
     return {
-        "score": 0.95,
+        "score": score,
         "signals": {
-            "face_match": 0.96,
-            "genconvit": 0.94,
-            "geometry": 0.93,
+            "face_match": score,
+            "face_distance": None if distance is None else round(float(distance), 4),
+            "face_count": face_count,
+            "reason": reason,
         },
-        "state": "green",
+        "elapsed_ms": elapsed_ms,
     }
+
+
+def score_frame(frame_bgr, baseline=None):
+    """Score one frame against the user's enrolled face encoding.
+
+    Returns {"score": float | None, "signals": {...}, "elapsed_ms": float}.
+    signals.reason says which case applied, checked in this order:
+
+      bad_frame       frame is None / not a BGR uint8 image. score None.
+      no_baseline     baseline missing or not a 128-d vector. score None.
+                      dlib is not run.
+      no_face         no face detected. score None.
+      multiple_faces  more than one face detected. score None.
+      match           exactly one face: score = distance_to_score(distance
+                      to baseline); face_match = score.
+
+    "match" means a face was compared, not that it matched; the score says
+    how well. Interpreting the reasons (how long no face may last, whether a
+    missing baseline fails closed) is escalation.classify()'s job.
+
+    elapsed_ms is the wall time spent inside this function (frame checks,
+    detection, embedding, distance); frame decoding is not included.
+    """
+    start = time.perf_counter()
+    result = _score_frame(frame_bgr, baseline)
+    result["elapsed_ms"] = (time.perf_counter() - start) * 1000
+    return result
+
+
+def _score_frame(frame_bgr, baseline):
+    if _to_rgb_for_dlib(frame_bgr) is None:
+        return _result(None, escalation.REASON_BAD_FRAME, face_count=0)
+
+    base = _usable_baseline(baseline)
+    if base is None:
+        return _result(None, escalation.REASON_NO_BASELINE)
+
+    enc = encode_face(frame_bgr)
+    count = enc["face_count"]
+    if count > 1:
+        return _result(None, escalation.REASON_MULTIPLE_FACES, face_count=count,
+                       elapsed_ms=enc["elapsed_ms"])
+    if enc["encoding"] is None:
+        # No face, or dlib found a box but could not embed it.
+        return _result(None, escalation.REASON_NO_FACE, face_count=count,
+                       elapsed_ms=enc["elapsed_ms"])
+
+    distance = float(np.linalg.norm(np.asarray(enc["encoding"]) - base))
+    return _result(distance_to_score(distance), "match", distance=distance,
+                   face_count=1, elapsed_ms=enc["elapsed_ms"])

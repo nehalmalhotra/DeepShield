@@ -1,74 +1,191 @@
-"""Escalation state machine for live call monitoring.
+"""Escalation state machine for live call monitoring, and every threshold
+that decides a verdict -- in-call and at join -- in one place.
 
-Feeds score_frame() results (see ml_signals.py) over time and tracks a
-green / yellow / red state:
+The tracker is fed score_frame() results (see ml_signals.py) and keeps a
+green / yellow / red state. It never acts on a single frame:
 
-  - score >= HIGH_THRESHOLD                    -> green
-  - LOW_THRESHOLD <= score < HIGH_THRESHOLD     -> yellow, challenge requested
-  - score < LOW_THRESHOLD                       -> red
-  - a failed or absent challenge response from yellow -> red
-  - a passed challenge response from yellow     -> green
+  * Each frame with a face is classified as GOOD (score >= HIGH_THRESHOLD),
+    DOUBT (LOW_THRESHOLD <= score < HIGH_THRESHOLD, or more than one face in
+    frame) or BAD (score < LOW_THRESHOLD, or the user has no baseline), and
+    goes into a sliding window of the last WINDOW_SIZE such frames.
+  * A frame with no face (or an undecodable one) is ABSENT. It does not enter
+    the window; instead the tracker times how long faces have been absent.
+
+  green  -> red     when >= TRIGGER_COUNT of the window are BAD
+  green  -> yellow  when >= TRIGGER_COUNT of the window are DOUBT or BAD,
+                    or no face has been seen for NO_FACE_YELLOW_SECONDS
+                    (a challenge is requested on entry)
+  yellow -> red     when >= TRIGGER_COUNT of the window are BAD
+  yellow -> green   ONLY by a passed challenge (the window is then cleared)
+  yellow -> red     by a failed or timed-out challenge
+  green  -> red     instead of yellow, when this would be more than
+                    MAX_YELLOW_EPISODES yellow entries within
+                    YELLOW_EPISODE_WINDOW_SECONDS
+  red               terminal
+
+A challenge passes only if the action was performed AND the challenge
+frames match the baseline (same thresholds as join); see
+api/main.py:_evaluate_challenge.
+
+Yellow does not decay back to green on good scores: it is resolved by the
+challenge it raised, so a challenge is never left outstanding while the
+badge already shows green.
 
 Pure Python, no camera/network involved — fully unit-testable with fake
-score dicts.
+score dicts and an injected clock.
 """
+import time
+from collections import deque
 
 GREEN = "green"
 YELLOW = "yellow"
 RED = "red"
 
+# ── Verdict thresholds (the one place) ───────────────────────────────────────
+# Score bands, 0..1. ml_signals maps a dlib face distance onto this scale.
 HIGH_THRESHOLD = 0.85
 LOW_THRESHOLD = 0.60
 
+# The dlib face distances that land exactly on HIGH_THRESHOLD and
+# LOW_THRESHOLD. 0.60 is dlib's own same-person cutoff (also
+# sessions.IDENTITY_MAX_DISTANCE); 0.50 is a stricter "confident match".
+# UNCALIBRATED: neither has been measured against this project's cameras.
+MATCH_DISTANCE = 0.50
+MISMATCH_DISTANCE = 0.60
+
+# Smoothing: N (TRIGGER_COUNT) of the last M (WINDOW_SIZE) face frames must
+# agree before the state changes. At the room page's 2 frames/s this is
+# >= 1.5 s of consistent evidence.
+WINDOW_SIZE = 5
+TRIGGER_COUNT = 3
+
+# Continuous seconds with no face in frame before green turns yellow.
+# Never straight to red: the challenge raised on entering yellow decides.
+NO_FACE_YELLOW_SECONDS = 3.0
+
+# Join-time face match (/call/join-verify). At most JOIN_MAX_FRAMES frames
+# are examined; at least JOIN_MIN_MATCHING_FRAMES must score GOOD, none may
+# score BAD, and none may show more than one face.
+JOIN_MAX_FRAMES = 5
+JOIN_MIN_MATCHING_FRAMES = 2
+
+# Repeated doubt: a third entry into yellow within five minutes goes to red,
+# so a look-alike cannot cycle yellow -> challenge -> green indefinitely.
+MAX_YELLOW_EPISODES = 2
+YELLOW_EPISODE_WINDOW_SECONDS = 300.0
+
+# Sample classes.
+GOOD = "good"
+DOUBT = "doubt"
+BAD = "bad"
+ABSENT = "absent"
+
+# score_frame() reasons that carry no score.
+REASON_NO_FACE = "no_face"
+REASON_BAD_FRAME = "bad_frame"
+REASON_MULTIPLE_FACES = "multiple_faces"
+REASON_NO_BASELINE = "no_baseline"
+
+
+def result_reason(result):
+    signals = result.get("signals") or {}
+    return signals.get("reason")
+
+
+def classify(result):
+    """One score_frame()-shaped result -> GOOD / DOUBT / BAD / ABSENT."""
+    score = result.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        if score >= HIGH_THRESHOLD:
+            return GOOD
+        if score >= LOW_THRESHOLD:
+            return DOUBT
+        return BAD
+
+    reason = result_reason(result)
+    if reason == REASON_MULTIPLE_FACES:
+        return DOUBT
+    if reason == REASON_NO_BASELINE:
+        # Nothing to compare against means identity cannot be shown: fail
+        # closed rather than letting the call sit green forever.
+        return BAD
+    return ABSENT
+
 
 class EscalationTracker:
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
         self.state = GREEN
         self.challenge_pending = False
-        self.last_challenge_at = None
+        self._clock = clock
+        self._window = deque(maxlen=WINDOW_SIZE)
+        self._no_face_since = None
+        self._yellow_entries = []
 
-    def feed_score(self, result):
+    def yellow_episodes(self, now=None):
+        """Yellow entries within the last YELLOW_EPISODE_WINDOW_SECONDS."""
+        now = self._clock() if now is None else now
+        return [t for t in self._yellow_entries
+                if now - t < YELLOW_EPISODE_WINDOW_SECONDS]
+
+    def window(self):
+        return list(self._window)
+
+    def feed_score(self, result, now=None):
         """Feed one score_frame()-shaped result. Returns the new state.
 
         Sets self.challenge_pending = True the moment the state transitions
         INTO yellow (a challenge should be emitted); it stays pending until
-        challenge_response() resolves it, or the score drops straight to red.
+        challenge_response() resolves it, or the state goes red.
         """
-        score = result.get("score", 0.0)
+        if self.state == RED:
+            return RED
 
-        if score >= HIGH_THRESHOLD:
-            new_state = GREEN
-        elif score >= LOW_THRESHOLD:
-            new_state = YELLOW
+        now = self._clock() if now is None else now
+        kind = classify(result)
+
+        if kind == ABSENT:
+            if self._no_face_since is None:
+                self._no_face_since = now
         else:
-            new_state = RED
+            self._no_face_since = None
+            self._window.append(kind)
 
-        if new_state == YELLOW and self.state != YELLOW:
-            self.challenge_pending = True
-        elif new_state == RED:
-            self.challenge_pending = False
-        elif new_state == GREEN:
-            self.challenge_pending = False
+        bad = sum(1 for k in self._window if k == BAD)
+        doubtful = bad + sum(1 for k in self._window if k == DOUBT)
+        face_gone = (
+            self._no_face_since is not None and
+            now - self._no_face_since >= NO_FACE_YELLOW_SECONDS
+        )
 
-        self.state = new_state
+        if bad >= TRIGGER_COUNT:
+            self.state = RED
+            self.challenge_pending = False
+        elif self.state == GREEN and (doubtful >= TRIGGER_COUNT or face_gone):
+            self._yellow_entries = self.yellow_episodes(now) + [now]
+            if len(self._yellow_entries) > MAX_YELLOW_EPISODES:
+                self.state = RED
+                self.challenge_pending = False
+            else:
+                self.state = YELLOW
+                self.challenge_pending = True
+
         return self.state
 
     def challenge_response(self, passed):
-        """Resolve a pending (or not) challenge. Returns the new state.
+        """Resolve the challenge raised by entering yellow. Returns the new
+        state. Passed -> green with a fresh window; failed (or timed out,
+        which callers report as passed=False) -> red.
 
-        A passed challenge from yellow returns to green. A failed or
-        effectively-absent (passed=False) response sends state to red.
-        Only meaningful from yellow; calling it from green/red is a no-op
-        for green (nothing pending) but still allowed to force red.
+        Outside yellow there is no challenge to resolve, so this is a no-op.
         """
-        if self.state == YELLOW:
-            if passed:
-                self.state = GREEN
-            else:
-                self.state = RED
-            self.challenge_pending = False
-        elif not passed:
-            self.state = RED
-            self.challenge_pending = False
+        if self.state != YELLOW:
+            return self.state
 
+        if passed:
+            self.state = GREEN
+            self._window.clear()
+            self._no_face_since = None
+        else:
+            self.state = RED
+        self.challenge_pending = False
         return self.state

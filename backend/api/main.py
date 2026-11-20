@@ -13,12 +13,14 @@ from uuid import uuid4
 import cv2
 import numpy as np
 from dotenv import load_dotenv
+from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 
 load_dotenv()
 
+import calibration_log
 import cv_engine
 import escalation
 import ml_signals
@@ -64,8 +66,14 @@ app.add_middleware(
 # ── Call tokens (in-memory, for /call/join-verify + /call/monitor) ─────────────
 CALL_TOKENS = {}
 CALL_TOKEN_TTL_SECONDS = 3600
-CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
 CHALLENGE_TIMEOUT_SECONDS = float(os.getenv("CHALLENGE_TIMEOUT_SECONDS", "20"))
+# A challenge_response carries ~10 fps x duration_seconds frames; anything
+# past this many is ignored rather than run through the CV engine.
+CHALLENGE_MAX_FRAMES = 150
+# Longest the monitor socket waits for a message before re-checking an
+# outstanding challenge's deadline (a challenge can be raised by the scorer
+# while the reader is already waiting).
+MONITOR_POLL_SECONDS = 1.0
 
 
 def _evict_expired_call_tokens():
@@ -234,13 +242,11 @@ def _prompt_meta(prompt_key, index):
 # ── Calibration logging (Section 2) ─────────────────────────────────────────
 # Purely diagnostic: never affects validation behavior (cv_engine.validate_prompt
 # is called separately and its result is what actually decides ok/liveness_ok).
-# Default on in development so thresholds can be tuned against real cameras;
-# DEBUG_METRICS=1/0 overrides explicitly in any environment.
+# OFF unless DEBUG_METRICS=1 is set explicitly, in every environment. The same
+# gate also lets a monitor client override its score (debug_score) and assert
+# its own challenge result (passed), so it must never be on by default.
 def _debug_metrics_enabled():
-    env_val = os.getenv("DEBUG_METRICS")
-    if env_val is not None:
-        return env_val == "1"
-    return os.getenv("APP_ENV", "development") == "development"
+    return os.getenv("DEBUG_METRICS") == "1"
 
 
 def _log_debug_metrics(prompt, landmarks_sequence, ts_sequence):
@@ -678,16 +684,59 @@ def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
     return resp
 
 
+def _join_face_check(frames, baseline, source="join", user_id=None):
+    """Compare frames to the enrolled baseline. Used at join and, on a sample
+    of the response frames, for every challenge -- same thresholds for both.
+
+    `source` / `user_id` label the calibration-log rows (one per frame
+    scored; written only when CALIBRATION_LOG=1).
+
+    Returns None when the face matches, else the failure detail:
+      no_frames       no frames supplied
+      multiple_faces  any examined frame shows more than one face
+      face_mismatch   any frame scores below LOW_THRESHOLD, or fewer than
+                      JOIN_MIN_MATCHING_FRAMES score >= HIGH_THRESHOLD
+      no_face         no examined frame contained a single comparable face
+    Only the first JOIN_MAX_FRAMES frames are examined.
+    """
+    frames = list(frames or [])[:escalation.JOIN_MAX_FRAMES]
+    if not frames:
+        return "no_frames"
+
+    matched = mismatched = compared = multiple = 0
+    for data in frames:
+        result = ml_signals.score_frame(_decode_frame(data), baseline)
+        calibration_log.log_score(source, user_id, result)
+        if escalation.result_reason(result) == escalation.REASON_MULTIPLE_FACES:
+            multiple += 1
+        kind = escalation.classify(result) if result.get("score") is not None else None
+        if kind is not None:
+            compared += 1
+            if kind == escalation.GOOD:
+                matched += 1
+            elif kind == escalation.BAD:
+                mismatched += 1
+
+    if multiple:
+        return "multiple_faces"
+    if compared == 0:
+        return "no_face"
+    if mismatched or matched < escalation.JOIN_MIN_MATCHING_FRAMES:
+        return "face_mismatch"
+    return None
+
+
 def _do_join_verify(phone, frames, gaze_session_id=None):
     """Verify the caller's face against their enrolled baseline once more,
     then issue a short-lived call_token for /call/monitor and /call/signal.
 
-    Gated FIRST on a 2-dot gaze-following check: gaze_session_id must name
-    a gaze session (created via /enroll/gaze-challenge?dot_count=2, then
-    fully revealed + verified via /enroll/gaze-reveal + /enroll/gaze-verify)
-    that has already passed every dot. Join fails outright if that's
-    missing/expired/incomplete/failed — the existing frames-based face
-    check still runs afterward as before.
+    Gated FIRST on a gaze-following check: gaze_session_id must name a gaze
+    session (created via /enroll/gaze-challenge, then fully revealed +
+    verified via /enroll/gaze-reveal + /enroll/gaze-verify) that has already
+    passed every dot. Then the caller must be enrolled (404 otherwise), and
+    then `frames` must match the enrolled face (_join_face_check). Runs in
+    the threadpool (the route is a plain `def`), so dlib here does not block
+    the event loop.
     """
     gaze_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
 
@@ -706,27 +755,26 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     if user is None or not user.get("face_encoding"):
         raise HTTPException(status_code=404, detail="not_enrolled")
 
-    if frames:
-        frame = _decode_frame(frames[0])
-        if frame is not None:
-            landmarks = cv_engine.extract_landmarks(frame)
-            if landmarks is None:
-                return {"ok": False, "detail": "No face landmarks detected"}
+    member_id = ensure_member_id(user, phone)
+    face_failure = _join_face_check(frames, user["face_encoding"], "join", member_id)
+    if face_failure is not None:
+        return {"ok": False, "detail": face_failure}
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
-    tracker = EscalationTracker()
-    tracker.last_challenge_at = time.time()
     CALL_TOKENS[call_token] = {
         "phone": phone,
-        "member_id": ensure_member_id(user, phone),
+        "member_id": member_id,
         "name": user.get("name"),
         "room_id": None,
         "created": time.time(),
+        # The face every monitor frame is compared against, fixed for the
+        # life of this token.
+        "baseline": list(user["face_encoding"]),
         # Escalation state lives on the call session, not on the monitor
         # socket, so a dropped/re-opened socket resumes where it left off
         # instead of silently restarting at green.
-        "tracker": tracker,
+        "tracker": EscalationTracker(),
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
@@ -1098,7 +1146,6 @@ def _call_tracker(call_session):
     tracker = call_session.get("tracker")
     if tracker is None:
         tracker = EscalationTracker()
-        tracker.last_challenge_at = time.time()
         call_session["tracker"] = tracker
     return tracker
 
@@ -1133,7 +1180,7 @@ async def _broadcast_member_state(call_session, state):
                           exclude_member_id=member["member_id"])
 
 
-async def _revoke_call_session(call_session, websocket, score=None, signals=None):
+async def _revoke_call_session(call_session, websocket, score=None, signals=None, detail=None):
     """RED is terminal for a call token: the client gets a last red status,
     the room is told, the token is revoked (the record is kept so a
     reconnect can be answered 4403), and the socket is closed.
@@ -1141,22 +1188,109 @@ async def _revoke_call_session(call_session, websocket, score=None, signals=None
     Recovery is a fresh /call/join-verify -- new gaze gate, new token, new
     tracker starting at green.
     """
-    await websocket.send_json({
+    message = {
         "type": "status",
         "state": escalation.RED,
         "score": score,
         "signals": signals,
-    })
+    }
+    if detail is not None:
+        message["detail"] = detail
+    await websocket.send_json(message)
     await _broadcast_member_state(call_session, escalation.RED)
     call_session["revoked"] = True
     await websocket.close(code=4403)
 
 
+def _debug_frame_result(debug_score):
+    """A debug_score override in score_frame()'s shape. dlib is not run."""
+    score = round(min(1.0, max(0.0, float(debug_score))), 4)
+    return {
+        "score": score,
+        "signals": {"face_match": score, "face_distance": None,
+                    "face_count": None, "reason": "debug"},
+        "elapsed_ms": 0.0,
+    }
+
+
+def _score_monitor_frame(frame_data, baseline, debug_score=None):
+    """Blocking: decode + dlib. Always called through run_in_threadpool."""
+    if debug_score is not None:
+        return _debug_frame_result(debug_score)
+    return ml_signals.score_frame(_decode_frame(frame_data), baseline)
+
+
+CHALLENGE_PASSED = "passed"
+
+
+def _evaluate_challenge(prompt, frames, baseline, user_id=None):
+    """Blocking: decide a challenge_response. Returns CHALLENGE_PASSED or the
+    reason it failed.
+
+    Passes only if BOTH:
+      * the action: MediaPipe on the response frames shows the active prompt;
+      * the face: up to JOIN_MAX_FRAMES frames, sampled evenly across the
+        response, pass _join_face_check (the join thresholds: enough
+        confident matches, no definite mismatch, never two faces).
+
+    Failure reasons, face first (an impostor is the more serious finding):
+      no_challenge    no challenge was outstanding
+      no_frames / no_face / multiple_faces / face_mismatch   (face check)
+      action_failed   the face matched but the prompt was not performed
+    """
+    if not prompt:
+        return "no_challenge"
+    frames = list(frames or [])[:CHALLENGE_MAX_FRAMES]
+
+    face_failure = _join_face_check(
+        _sample_evenly(frames, escalation.JOIN_MAX_FRAMES), baseline, "challenge", user_id,
+    )
+
+    landmarks_seq = []
+    for data in frames:
+        frame = _decode_frame(data)
+        landmarks = cv_engine.extract_landmarks(frame) if frame is not None else None
+        if landmarks is not None:
+            landmarks_seq.append(landmarks)
+    action_ok = bool(cv_engine.validate_prompt(prompt, landmarks_seq))
+
+    if face_failure is not None:
+        return face_failure
+    if not action_ok:
+        return "action_failed"
+    return CHALLENGE_PASSED
+
+
+def _status_message(state, result=None, detail=None):
+    message = {
+        "type": "status",
+        "state": state,
+        "score": None if result is None else result.get("score"),
+        "signals": None if result is None else result.get("signals"),
+    }
+    if detail is not None:
+        message["detail"] = detail
+    return message
+
+
 @app.websocket("/call/monitor")
 async def call_monitor(websocket: WebSocket, token: str = Query(...)):
-    """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
-    results through the call session's EscalationTracker; emits status/challenge
-    messages; accepts challenge_response and re-evaluates.
+    """Live per-frame monitoring during a call.
+
+    Two tasks share the socket:
+
+      * the READER receives messages. A `frame` goes into a single pending
+        slot, replacing any frame that has not been scored yet (that older
+        frame is dropped, unanswered). A `challenge_response` is evaluated
+        in the threadpool and resolved. It also enforces challenge deadlines.
+      * the SCORER takes the pending frame, runs ml_signals.score_frame()
+        against the call's baseline in the threadpool, feeds the result to
+        the call session's EscalationTracker and reports the status.
+
+    So at most one frame is being scored and at most one is waiting, per
+    socket: dlib never runs on the event loop, and a slow scorer drops
+    frames rather than queueing them. All state changes and sends happen
+    under one lock.
 
     The tracker belongs to the call token, so reconnecting with the same token
     resumes the existing state, any pending challenge, and its deadline -- a
@@ -1173,6 +1307,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     tracker = _call_tracker(call_session)
     _expire_stale_challenge(call_session, tracker)
     room_id = call_session.get("room_id")
+    baseline = call_session.get("baseline")
 
     if room_id:
         room = rooms.get_room(room_id)
@@ -1199,12 +1334,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     # Opening status: green on a fresh connection, and wherever the call
     # session already stood on a reconnect.
-    await websocket.send_json({
-        "type": "status",
-        "state": tracker.state,
-        "score": None,
-        "signals": None,
-    })
+    await websocket.send_json(_status_message(tracker.state))
     if call_session.get("challenge_prompt"):
         # Re-issued on reconnect: timeout_seconds is still the configured
         # window, and remaining_seconds is what is actually left of it, since
@@ -1214,84 +1344,116 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             started_at=call_session.get("challenge_started_at"),
         ))
 
-    try:
+    lock = asyncio.Lock()
+    pending = {"msg": None}
+    frame_ready = asyncio.Event()
+    ended = {"value": False}
+
+    async def end_red(result=None, detail=None):
+        """Caller holds the lock. RED revokes the token and closes."""
+        ended["value"] = True
+        await _revoke_call_session(
+            call_session, websocket,
+            None if result is None else result.get("score"),
+            None if result is None else result.get("signals"),
+            detail=detail,
+        )
+
+    async def score_loop():
         while True:
-            receive_timeout = None
-            if call_session.get("challenge_started_at") is not None:
-                receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (
-                    time.time() - call_session["challenge_started_at"]
-                )
-
-            try:
-                if receive_timeout is not None and receive_timeout <= 0:
-                    raise asyncio.TimeoutError
-                if receive_timeout is None:
-                    msg = await websocket.receive_json()
-                else:
-                    msg = await asyncio.wait_for(
-                        websocket.receive_json(), timeout=receive_timeout
-                    )
-            except asyncio.TimeoutError:
-                new_state = tracker.challenge_response(False)
-                _clear_challenge(call_session)
-
-                if new_state == escalation.RED:
-                    await _revoke_call_session(call_session, websocket)
-                    return
-
-                await _update_room_member(call_session, websocket, new_state)
-                await websocket.send_json({
-                    "type": "status",
-                    "state": new_state,
-                    "score": None,
-                    "signals": None,
-                })
+            await frame_ready.wait()
+            frame_ready.clear()
+            msg, pending["msg"] = pending["msg"], None
+            if msg is None:
                 continue
 
-            mtype = msg.get("type")
+            debug_score = None
+            if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
+                debug_score = msg["debug_score"]
 
-            if mtype == "frame":
-                frame = _decode_frame(msg.get("frame", ""))
-                result = ml_signals.score_frame(frame, baseline=None)
-                if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
-                    result = {**result, "score": float(msg["debug_score"])}
+            result = await run_in_threadpool(
+                _score_monitor_frame, msg.get("frame", ""), baseline, debug_score,
+            )
+            if debug_score is None:
+                await run_in_threadpool(
+                    calibration_log.log_score, "monitor", _member_id(call_session), result,
+                )
+
+            async with lock:
+                if ended["value"]:
+                    return
                 state = tracker.feed_score(result)
                 call_session["last_score"] = result.get("score")
 
                 if state == escalation.RED:
-                    await _revoke_call_session(
-                        call_session, websocket,
-                        result.get("score"), result.get("signals"),
-                    )
+                    await end_red(result)
                     return
 
                 await _update_room_member(call_session, websocket, state)
+                await websocket.send_json(_status_message(state, result))
 
-                await websocket.send_json({
-                    "type": "status",
-                    "state": state,
-                    "score": result.get("score"),
-                    "signals": result.get("signals"),
-                })
-
-                should_challenge = (
-                    state == escalation.YELLOW and
-                    tracker.challenge_pending and
-                    call_session.get("challenge_prompt") is None
-                )
-                if state == escalation.GREEN and call_session.get("challenge_prompt") is None:
-                    should_challenge = (
-                        time.time() - tracker.last_challenge_at >= CHALLENGE_INTERVAL_SECONDS
-                    )
-
-                if should_challenge:
-                    tracker.last_challenge_at = time.time()
+                # The only way a challenge is raised: entering yellow.
+                if (state == escalation.YELLOW and tracker.challenge_pending and
+                        call_session.get("challenge_prompt") is None):
                     call_session["challenge_prompt"] = random.choice(sessions.PROMPTS)
-                    call_session["challenge_started_at"] = tracker.last_challenge_at
+                    call_session["challenge_started_at"] = time.time()
                     await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
 
+    async def resolve_challenge(passed, detail):
+        """Caller holds the lock. Returns True if the socket is finished.
+        `detail` (why it passed/failed) goes out on the resulting status."""
+        new_state = tracker.challenge_response(bool(passed))
+        _clear_challenge(call_session)
+        if new_state == escalation.RED:
+            await end_red(detail=detail)
+            return True
+        await _update_room_member(call_session, websocket, new_state)
+        await websocket.send_json(_status_message(new_state, detail=detail))
+        return False
+
+    scorer = asyncio.create_task(score_loop())
+
+    try:
+        while True:
+            if scorer.done():
+                # The scorer only stops on RED or on an error; either way
+                # this socket has nothing left to do.
+                return
+            started_at = call_session.get("challenge_started_at")
+            if started_at is None:
+                wait = MONITOR_POLL_SECONDS
+            else:
+                wait = min(MONITOR_POLL_SECONDS,
+                           CHALLENGE_TIMEOUT_SECONDS - (time.time() - started_at))
+
+            try:
+                if wait <= 0:
+                    raise asyncio.TimeoutError
+                msg = await asyncio.wait_for(websocket.receive_json(), timeout=wait)
+            except asyncio.TimeoutError:
+                async with lock:
+                    if ended["value"]:
+                        return
+                    started_at = call_session.get("challenge_started_at")
+                    if (started_at is not None and
+                            time.time() - started_at >= CHALLENGE_TIMEOUT_SECONDS):
+                        if await resolve_challenge(False, "timeout"):
+                            return
+                continue
+
+            if ended["value"]:
+                return
+
+            mtype = msg.get("type")
+
+            if mtype == "frame":
+                if pending["msg"] is not None:
+                    call_session["frames_dropped"] = call_session.get("frames_dropped", 0) + 1
+                pending["msg"] = msg
+                frame_ready.set()
+
             elif mtype == "challenge_response":
-                active_challenge_prompt = call_session.get("challenge_prompt")
+                active_prompt = call_session.get("challenge_prompt")
                 asserted = msg.get("passed")
 
                 # A client NEVER decides whether it passed its own liveness
@@ -1301,45 +1463,42 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 if asserted is not None and _debug_metrics_enabled():
                     logger.warning("challenge_response.passed honoured (debug)")
                     passed = bool(asserted)
+                    detail = "debug_passed" if passed else "debug_failed"
                 else:
-                    # Evaluate the supplied frames against the active challenge
-                    # via cv_engine (real, Section 2). No frames, no pass.
-                    response_frames = msg.get("frames") or []
-                    landmarks_seq = []
-                    for f in response_frames:
-                        frame = _decode_frame(f)
-                        landmarks = cv_engine.extract_landmarks(frame) if frame is not None else None
-                        if landmarks is not None:
-                            landmarks_seq.append(landmarks)
-
-                    passed = bool(active_challenge_prompt) and cv_engine.validate_prompt(
-                        active_challenge_prompt, landmarks_seq
+                    detail = await run_in_threadpool(
+                        _evaluate_challenge, active_prompt, msg.get("frames") or [],
+                        baseline, _member_id(call_session),
                     )
+                    passed = detail == CHALLENGE_PASSED
 
-                new_state = tracker.challenge_response(bool(passed))
-                _clear_challenge(call_session)
-
-                if new_state == escalation.RED:
-                    await _revoke_call_session(call_session, websocket)
-                    return
-
-                await _update_room_member(call_session, websocket, new_state)
-
-                await websocket.send_json({
-                    "type": "status",
-                    "state": new_state,
-                    "score": None,
-                    "signals": None,
-                })
+                async with lock:
+                    if ended["value"]:
+                        return
+                    if call_session.get("challenge_prompt") != active_prompt:
+                        # Resolved (timed out) while the frames were being
+                        # evaluated; this response answers nothing now.
+                        await websocket.send_json(_status_message(tracker.state))
+                        continue
+                    if await resolve_challenge(passed, detail):
+                        return
 
             else:
-                await websocket.send_json({"type": "error", "detail": "unknown_message_type"})
+                async with lock:
+                    await websocket.send_json({"type": "error", "detail": "unknown_message_type"})
 
     except WebSocketDisconnect:
         pass
     except Exception:
-        pass
+        if not ended["value"]:
+            logger.exception("call_monitor reader failed")
     finally:
+        scorer.cancel()
+        try:
+            await scorer
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("call_monitor scorer failed")
         await _mark_room_member_offline(call_session, websocket)
 
 

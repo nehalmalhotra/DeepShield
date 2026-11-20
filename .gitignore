@@ -63,3 +63,6 @@ coverage/
 *.DS_Store
 
 recon_face_match.md
+
+# Calibration log (CALIBRATION_LOG=1): evaluation data, never committed
+backend/calibration/

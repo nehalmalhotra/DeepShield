@@ -12,6 +12,7 @@ import api.auth as auth
 import api.main as main
 import sessions
 from auth_jwt import decode_token
+from _helpers import FRAME, patch_encoder
 
 
 @pytest.fixture(autouse=True)
@@ -93,17 +94,18 @@ def test_join_verify_404s_for_a_user_with_no_face_encoding(client):
     assert response.json() == {"detail": "not_enrolled"}
 
 
-def test_call_session_name_is_the_enrolled_name(client):
+def test_call_session_name_is_the_enrolled_name(client, monkeypatch):
     phone = "9000000004"
     token = _verify_otp(client, phone, "Alan Turing").json()["token"]
     main.users_collection.update_one(
         {"phone": phone}, {"$set": {"face_encoding": [0.1] * 128}},
     )
 
+    patch_encoder(monkeypatch)
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {token}"},
-        json={"frames": [], "gaze_session_id": _passed_gaze_session(phone)},
+        json={"frames": [FRAME] * 3, "gaze_session_id": _passed_gaze_session(phone)},
     )
 
     assert response.status_code == 200

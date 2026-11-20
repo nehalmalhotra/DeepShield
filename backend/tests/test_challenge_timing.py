@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 import api.main as main
 import sessions
+from _helpers import drive_to_yellow
 from validators.thresholds import THRESHOLDS
 
 
@@ -19,6 +20,13 @@ def clear_tokens():
     main.CALL_TOKENS.clear()
 
 
+@pytest.fixture(autouse=True)
+def debug_metrics(monkeypatch):
+    """These tests drive the state machine with debug_score, which is only
+    honoured with DEBUG_METRICS=1 set explicitly."""
+    monkeypatch.setenv("DEBUG_METRICS", "1")
+
+
 @pytest.fixture()
 def client():
     return TestClient(main.app)
@@ -26,7 +34,6 @@ def client():
 
 def _call_token(token="timing-test-token"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": "9876543210",
         "member_id": "mid-timing",
@@ -47,10 +54,7 @@ def test_challenge_message_carries_timeout_and_duration(client, monkeypatch):
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "green"
-
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        challenge = websocket.receive_json()
+        challenge = drive_to_yellow(websocket)
 
     assert challenge["type"] == "challenge"
     assert challenge["prompt"] in sessions.PROMPTS
@@ -65,9 +69,7 @@ def test_reissued_challenge_on_reconnect_carries_the_same_fields(client, monkeyp
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        websocket.receive_json()
-        first = websocket.receive_json()
+        first = drive_to_yellow(websocket)
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "yellow"
@@ -103,9 +105,7 @@ def test_remaining_seconds_equals_timeout_on_first_issue(client, monkeypatch):
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        websocket.receive_json()
-        challenge = websocket.receive_json()
+        challenge = drive_to_yellow(websocket)
 
     assert challenge["remaining_seconds"] == 20.0
     assert challenge["timeout_seconds"] == 20.0
@@ -117,9 +117,7 @@ def test_remaining_seconds_counts_down_across_a_reconnect(client, monkeypatch):
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        websocket.receive_json()
-        assert websocket.receive_json()["remaining_seconds"] == 20.0
+        assert drive_to_yellow(websocket)["remaining_seconds"] == 20.0
 
     # Five seconds pass while disconnected.
     real_time = main.time.time

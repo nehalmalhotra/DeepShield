@@ -4,6 +4,14 @@ from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
 import rooms
+from _helpers import drive_to_red, drive_to_yellow
+
+
+@pytest.fixture(autouse=True)
+def debug_metrics(monkeypatch):
+    """These tests drive the state machine with debug_score, which is only
+    honoured with DEBUG_METRICS=1 set explicitly."""
+    monkeypatch.setenv("DEBUG_METRICS", "1")
 
 
 class _closing:
@@ -33,7 +41,6 @@ def _call_token():
 
 
 def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
-    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
     monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
     client = TestClient(main.app)
 
@@ -44,20 +51,19 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
             "type": "status", "state": "green", "score": None, "signals": None,
         }
 
+        # An undecodable frame is "no face": no state change on its own.
         websocket.send_json({"type": "frame", "frame": ""})
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        # Smoothing: TRIGGER_COUNT doubtful frames before yellow.
+        drive_to_yellow(websocket)
 
         websocket.send_json({"type": "challenge_response", "passed": True})
         assert websocket.receive_json()["state"] == "green"
 
         # RED is terminal: the status arrives, then the socket is closed
         # (4403) and the call token is revoked -- see test_red_revokes_token.
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
-        assert websocket.receive_json()["state"] == "red"
+        drive_to_red(websocket)
 
 
 def test_monitor_websocket_rejects_invalid_call_token():
@@ -112,9 +118,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
             "state": "green",
         }
 
-        websocket_a.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
-        assert websocket_a.receive_json()["state"] == "yellow"
-        assert websocket_a.receive_json()["type"] == "challenge"
+        drive_to_yellow(websocket_a)
         assert websocket_b.receive_json() == {
             "type": "member_update",
             "member_id": "mid-a",
