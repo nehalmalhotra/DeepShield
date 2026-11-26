@@ -1,14 +1,17 @@
 import base64 as _base64
 import asyncio
 import inspect
+import json
 import logging
+import math
 import os
 import random
 import secrets
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, List, Optional
 from uuid import uuid4
 
 import cv2
@@ -17,7 +20,7 @@ from dotenv import load_dotenv
 from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 # backend/.env, wherever the process was started from. Loaded before config
 # so its values are what load_settings() validates.
@@ -42,6 +45,24 @@ from validators.landmarkUtils import (
 )
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
+from security_limits import (
+    MAX_ENCODED_FRAME_BYTES,
+    MAX_ENCODED_FRAME_CHARS,
+    MAX_FRAME_HEIGHT,
+    MAX_FRAME_PIXELS,
+    MAX_FRAME_WIDTH,
+    MAX_FRAMES_PER_REQUEST,
+    MAX_FRAMES_PER_TOKEN_PER_MINUTE,
+    MAX_MESSAGES_PER_TOKEN_PER_MINUTE,
+    MAX_WS_MESSAGE_BYTES,
+    FrameProcessingBusy,
+    RateLimitExceeded,
+    RequestBodyLimitMiddleware,
+    frame_processing_slot,
+    rate_limiter,
+    run_bounded_frame_work,
+)
+
 
 def _development_explicit():
     """True only when development was selected explicitly: the validated
@@ -56,6 +77,8 @@ def _development_explicit():
 logger = logging.getLogger("deepshield")
 
 app = FastAPI()
+# Bounded request bodies (MAX_HTTP_BODY_BYTES), chunked uploads included.
+app.add_middleware(RequestBodyLimitMiddleware)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 allowed_origins = [
@@ -187,18 +210,34 @@ class VerifyOtpRequest(BaseModel):
         return value
 
 
+# One base64 image in a request body. Longer strings are rejected by request
+# validation (422) before anything is decoded.
+FramePayload = Annotated[str, StringConstraints(max_length=MAX_ENCODED_FRAME_CHARS)]
+
+# Most frames /call/join-verify accepts in one request. Only the first
+# escalation.JOIN_MAX_FRAMES are examined; this bounds the request itself.
+JOIN_VERIFY_MAX_FRAMES = 8
+
+
 class VerifyPromptRequest(BaseModel):
     session_id: str
     prompt_index: int
-    frames: List[str] = []
-    timestamps: List[float] = []
-    monitor_frames: List[str] = []
-    monitor_timestamps: List[float] = []
+    frames: List[FramePayload] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
+    timestamps: List[float] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
+    monitor_frames: List[FramePayload] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
+    monitor_timestamps: List[float] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
     reveal_shown_at: Optional[float] = None
 
 
+class EnrollmentConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    consent: bool
+
+
 class JoinVerifyRequest(BaseModel):
-    frames: List[str] = []
+    frames: List[FramePayload] = Field(default_factory=list, max_length=JOIN_VERIFY_MAX_FRAMES)
     # Session id of a gaze test (see /enroll/gaze-*, dot_count=2 for a call
     # join) that has already been fully revealed + verified. join-verify
     # can't itself run a live multi-round dot reveal inside one POST, so it
@@ -209,21 +248,211 @@ class JoinVerifyRequest(BaseModel):
 class GazeVerifyRequest(BaseModel):
     session_id: str
     index: int
-    frames: List[str] = []
-    timestamps: List[float] = []
+    frames: List[FramePayload] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
+    timestamps: List[float] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
 
 
-# ── Frame decoding helper (not owned by any section — just b64 -> ndarray) ────
-def _decode_frame(dataurl):
-    try:
-        if "," in dataurl:
-            dataurl = dataurl.split(",", 1)[1]
-        img_bytes = _base64.b64decode(dataurl)
-        np_arr = np.frombuffer(img_bytes, np.uint8)
-        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    except Exception as exc:
-        print("Frame decode error:", exc)
+# ── Bounded JPEG/PNG decoding for every image-processing route ───────────────
+# (ported from deepshield-updates). The image header is checked against the
+# configured size limits BEFORE OpenCV decodes anything, so an oversized or
+# malformed payload costs a header parse, not a full decode. Anything that is
+# not a well-formed JPEG/PNG within the limits decodes to None -- which
+# score_frame() reports as bad_frame, exactly as before.
+def _encoded_image_dimensions(image_bytes):
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(image_bytes) < 24 or image_bytes[12:16] != b"IHDR":
+            return None
+        width = int.from_bytes(image_bytes[16:20], "big")
+        height = int.from_bytes(image_bytes[20:24], "big")
+        return width, height
+
+    if not image_bytes.startswith(b"\xff\xd8"):
         return None
+
+    start_of_frame_markers = {
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    }
+    offset = 2
+    while offset < len(image_bytes):
+        if image_bytes[offset] != 0xFF:
+            return None
+        while offset < len(image_bytes) and image_bytes[offset] == 0xFF:
+            offset += 1
+        if offset >= len(image_bytes):
+            return None
+        marker = image_bytes[offset]
+        offset += 1
+        if marker in {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}:
+            continue
+        if marker == 0xDA:
+            return None
+        if offset + 2 > len(image_bytes):
+            return None
+        segment_length = int.from_bytes(image_bytes[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(image_bytes):
+            return None
+        if marker in start_of_frame_markers:
+            if segment_length < 7:
+                return None
+            height = int.from_bytes(image_bytes[offset + 3:offset + 5], "big")
+            width = int.from_bytes(image_bytes[offset + 5:offset + 7], "big")
+            return width, height
+        offset += segment_length
+    return None
+
+
+def _decode_frame(dataurl):
+    if not isinstance(dataurl, str) or not dataurl:
+        return None
+    if len(dataurl) > MAX_ENCODED_FRAME_CHARS:
+        logger.warning("Rejected oversized encoded frame payload.")
+        return None
+
+    try:
+        if dataurl.startswith("data:"):
+            header, separator, payload = dataurl.partition(",")
+            if (
+                not separator
+                or ";base64" not in header.lower()
+                or header.lower().split(";", 1)[0]
+                not in {"data:image/jpeg", "data:image/png"}
+            ):
+                return None
+        else:
+            payload = dataurl
+        img_bytes = _base64.b64decode(payload, validate=True)
+        if not img_bytes or len(img_bytes) > MAX_ENCODED_FRAME_BYTES:
+            return None
+        dimensions = _encoded_image_dimensions(img_bytes)
+        if dimensions is None:
+            return None
+        width, height = dimensions
+        if (
+            width < 1
+            or height < 1
+            or width > MAX_FRAME_WIDTH
+            or height > MAX_FRAME_HEIGHT
+            or width * height > MAX_FRAME_PIXELS
+        ):
+            logger.warning("Rejected image frame dimensions outside configured limits.")
+            return None
+        np_arr = np.frombuffer(img_bytes, np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if frame is None or frame.ndim != 3:
+            return None
+        decoded_height, decoded_width = frame.shape[:2]
+        if (
+            decoded_width != width
+            or decoded_height != height
+            or decoded_width * decoded_height > MAX_FRAME_PIXELS
+        ):
+            return None
+        return frame
+    except (ValueError, TypeError, cv2.error):
+        logger.warning("Rejected malformed image frame payload.")
+        return None
+
+
+# ── Per-user frame budgets and the bounded CV worker pool ────────────────────
+def _consume_http_frame_budget(principal, frame_count):
+    if frame_count > MAX_FRAMES_PER_REQUEST:
+        raise HTTPException(status_code=413, detail="too_many_frames")
+    try:
+        rate_limiter.consume(principal, "frames", frame_count,
+                             MAX_FRAMES_PER_TOKEN_PER_MINUTE)
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429, detail="frame_rate_limit_exceeded",
+            headers={"Retry-After": "60"},
+        ) from exc
+
+
+@contextmanager
+def _http_frame_processing_slot():
+    try:
+        with frame_processing_slot():
+            yield
+    except FrameProcessingBusy as exc:
+        raise HTTPException(
+            status_code=503, detail="frame_processing_busy",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+
+# WS message types that carry image payloads, and where.
+_WS_SINGLE_FRAME_TYPES = {"frame", "occlusion_frame"}
+
+
+async def _receive_ws_json(websocket, principal):
+    """Receive one JSON object from a call WebSocket, enforcing the message
+    size cap and the per-participant message and frame budgets.
+
+    Returns the parsed dict, or None when the message was rejected with an
+    `error` reply (the socket stays open). Over-budget or oversized messages
+    close the socket (1008 / 1009) and raise WebSocketDisconnect.
+
+    An empty `frame` string is allowed through: it scores as bad_frame (no
+    face), exactly as an undecodable frame does.
+    """
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+
+    text = message.get("text")
+    if text is None:
+        await websocket.send_json({"type": "error", "detail": "text_json_required"})
+        return None
+    if len(text) > MAX_WS_MESSAGE_BYTES or len(text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+        await websocket.close(code=1009, reason="message_too_large")
+        raise WebSocketDisconnect(1009)
+
+    try:
+        rate_limiter.consume(principal, "messages", 1, MAX_MESSAGES_PER_TOKEN_PER_MINUTE)
+    except RateLimitExceeded:
+        await websocket.send_json({"type": "error", "detail": "rate_limit_exceeded"})
+        await websocket.close(code=1008, reason="rate_limit_exceeded")
+        raise WebSocketDisconnect(1008)
+
+    def reject_nonstandard_json_constant(value):
+        raise ValueError(f"non-standard JSON constant: {value}")
+
+    try:
+        payload = json.loads(text, parse_constant=reject_nonstandard_json_constant)
+    except (ValueError, RecursionError):
+        await websocket.send_json({"type": "error", "detail": "invalid_json"})
+        return None
+    if not isinstance(payload, dict):
+        await websocket.send_json({"type": "error", "detail": "json_object_required"})
+        return None
+
+    message_type = payload.get("type")
+    frame_payloads = []
+    if message_type in _WS_SINGLE_FRAME_TYPES:
+        frame_payloads = [payload.get("frame", "")]
+    elif message_type == "challenge_response":
+        frame_payloads = payload.get("frames") or []
+        if not isinstance(frame_payloads, list):
+            await websocket.send_json({"type": "error", "detail": "invalid_frames"})
+            return None
+
+    if len(frame_payloads) > MAX_FRAMES_PER_REQUEST:
+        await websocket.send_json({"type": "error", "detail": "too_many_frames"})
+        return None
+    if any(not isinstance(frame, str) or len(frame) > MAX_ENCODED_FRAME_CHARS
+           for frame in frame_payloads):
+        await websocket.send_json({"type": "error", "detail": "invalid_frame"})
+        return None
+
+    try:
+        rate_limiter.consume(principal, "frames", len(frame_payloads),
+                             MAX_FRAMES_PER_TOKEN_PER_MINUTE)
+    except RateLimitExceeded:
+        await websocket.send_json({"type": "error", "detail": "frame_rate_limit_exceeded"})
+        await websocket.close(code=1008, reason="frame_rate_limit_exceeded")
+        raise WebSocketDisconnect(1008)
+
+    return payload
 
 
 def _prompt_meta(prompt_key, index):
@@ -957,13 +1186,16 @@ def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
 
 @app.post("/enroll/verify-prompt")
 def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}",
+                               len(request.frames) + len(request.monitor_frames))
     try:
-        return _do_verify_prompt(
-            payload["phone"], request.session_id, request.prompt_index,
-            request.frames, request.timestamps,
-            request.monitor_frames, request.monitor_timestamps,
-            request.reveal_shown_at,
-        )
+        with _http_frame_processing_slot():
+            return _do_verify_prompt(
+                payload["phone"], request.session_id, request.prompt_index,
+                request.frames, request.timestamps,
+                request.monitor_frames, request.monitor_timestamps,
+                request.reveal_shown_at,
+            )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
@@ -985,19 +1217,23 @@ def enroll_gaze_reveal(session_id: str = Query(...), index: int = Query(...),
 
 @app.post("/enroll/gaze-verify")
 def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", len(request.frames))
     try:
-        return _do_gaze_verify(
-            request.session_id, request.index, request.frames, request.timestamps,
-            payload["phone"],
-        )
+        with _http_frame_processing_slot():
+            return _do_gaze_verify(
+                request.session_id, request.index, request.frames, request.timestamps,
+                payload["phone"],
+            )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.post("/call/join-verify")
 def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", len(request.frames))
     try:
-        return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
+        with _http_frame_processing_slot():
+            return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
@@ -1317,6 +1553,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         return
 
     await websocket.accept()
+    rate_principal = f"call:{_member_id(call_session)}"
     tracker = _call_tracker(call_session)
     _expire_stale_challenge(call_session, tracker)
     room_id = call_session.get("room_id")
@@ -1384,9 +1621,16 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                 debug_score = msg["debug_score"]
 
-            result = await run_in_threadpool(
-                _score_monitor_frame, msg.get("frame", ""), baseline, debug_score,
-            )
+            try:
+                # Bounded worker pool shared by every socket: when all
+                # MAX_CONCURRENT_FRAME_WORK slots are busy the frame is
+                # dropped, like any frame the scorer cannot keep up with.
+                result = await run_bounded_frame_work(
+                    _score_monitor_frame, msg.get("frame", ""), baseline, debug_score,
+                )
+            except FrameProcessingBusy:
+                call_session["frames_dropped"] = call_session.get("frames_dropped", 0) + 1
+                continue
             if debug_score is None:
                 await run_in_threadpool(
                     calibration_log.log_score, "monitor", _member_id(call_session), result,
@@ -1442,7 +1686,9 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             try:
                 if wait <= 0:
                     raise asyncio.TimeoutError
-                msg = await asyncio.wait_for(websocket.receive_json(), timeout=wait)
+                msg = await asyncio.wait_for(
+                    _receive_ws_json(websocket, rate_principal), timeout=wait,
+                )
             except asyncio.TimeoutError:
                 async with lock:
                     if ended["value"]:
@@ -1456,6 +1702,9 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
             if ended["value"]:
                 return
+            if msg is None:
+                # Rejected by _receive_ws_json, which already sent the error.
+                continue
 
             mtype = msg.get("type")
 
@@ -1539,6 +1788,7 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
 
     await websocket.accept()
     member_id = _member_id(call_session)
+    rate_principal = f"call:{member_id}"
     _prune_signal_rooms()
     peers = SIGNAL_ROOMS.setdefault(room_id, [])
     entry = {"ws": websocket, "member_id": member_id}
@@ -1546,7 +1796,9 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
 
     try:
         while True:
-            msg = await websocket.receive_json()
+            msg = await _receive_ws_json(websocket, rate_principal)
+            if msg is None:
+                continue
             # "from" is server-set and overwrites anything the client sent.
             payload = {**msg, "from": member_id}
             target = msg.get("to")

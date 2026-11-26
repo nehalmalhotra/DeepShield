@@ -122,7 +122,9 @@ def test_only_the_first_join_max_frames_are_examined(client, monkeypatch):
         return {"encoding": list(BASELINE), "face_count": 1, "elapsed_ms": 0.0}
 
     monkeypatch.setattr(ml_signals, "encode_face", counting)
-    body = _join(client, [FRAME] * (escalation.JOIN_MAX_FRAMES + 20)).json()
+    # The request may carry up to JOIN_VERIFY_MAX_FRAMES (> JOIN_MAX_FRAMES).
+    assert main.JOIN_VERIFY_MAX_FRAMES > escalation.JOIN_MAX_FRAMES
+    body = _join(client, [FRAME] * main.JOIN_VERIFY_MAX_FRAMES).json()
 
     assert body["ok"] is True
     assert len(calls) == escalation.JOIN_MAX_FRAMES
@@ -139,3 +141,8 @@ def test_gaze_gate_is_checked_before_any_face_work(client, monkeypatch):
         json={"frames": [FRAME] * 3, "gaze_session_id": "does-not-exist"},
     )
     assert response.json() == {"ok": False, "detail": "gaze_check_failed"}
+
+
+def test_join_request_over_the_frame_cap_is_rejected(client):
+    response = _join(client, [FRAME] * (main.JOIN_VERIFY_MAX_FRAMES + 1))
+    assert response.status_code == 422
