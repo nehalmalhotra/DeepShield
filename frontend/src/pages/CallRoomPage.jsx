@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import NavBar from "../components/NavBar";
+import LiveKitCallMedia from "../components/LiveKitCallMedia";
 import { callTheme } from "../utils/callTheme";
-import { callHeaders, clearCallToken, getCallToken, maskPhone, wsUrl } from "../utils/callApi";
+import { callHeaders, clearCallToken, getCallToken, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
 import { canStart, challengeTiming, secondsLeft } from "../utils/challengeFlow";
+import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
 
 /*
  * In-call monitoring.
@@ -13,11 +15,17 @@ import { canStart, challengeTiming, secondsLeft } from "../utils/challengeFlow";
  * message schema:
  *
  *   incoming: status | challenge | error | room_snapshot | member_update
+ *             | behavioral_risk
  *   outgoing: frame  | challenge_response
  *
  * Frames go out every FRAME_INTERVAL_MS while the socket is open, the tab is
  * visible and no challenge is running; during a challenge they are buffered
  * and sent as the challenge response instead.
+ *
+ * Video/audio between participants goes over LiveKit (<LiveKitCallMedia>),
+ * media only. The monitor frames come from the same camera track LiveKit
+ * publishes; if LiveKit cannot connect, the page falls back to its own camera
+ * so verification keeps running without video.
  */
 
 const FRAME_INTERVAL_MS = 500;
@@ -25,6 +33,8 @@ const FRAME_WIDTH = 320;
 const CHALLENGE_FPS_MS = 100;           // ~10 fps while answering a challenge
 const DEFAULT_CHALLENGE_TIMEOUT = 20;   // seconds, only if the server says nothing
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
+
+const RECHECK_PENDING_MS = 35000;       // clear "Re-check sent" if nothing comes back
 
 const MSG_EXPIRED = "Session expired, re-verify";
 const MSG_REVOKED = "Verification failed — you must re-verify to rejoin";
@@ -39,12 +49,65 @@ const CHALLENGE_DETAIL_TEXT = {
   timeout: "The check wasn't completed in time.",
 };
 
+// /call/rooms/{id}/members/{member_id}/recheck errors shown to the presser.
+const RECHECK_ERRORS = {
+  recheck_cooldown: "You re-checked this person recently — wait a little.",
+  recheck_not_available: "A check is already running for this person.",
+  member_not_connected: "That person isn't connected to verification right now.",
+};
+
+const BEHAVIOURAL_TEXT = {
+  insufficient: "Behaviour indicator: collecting / not enough data — no conclusion.",
+  low_risk: "Behaviour indicator: typical for you.",
+  elevated_risk: "Behaviour indicator: unusual — advisory only, not proof of anything.",
+};
+
 const roomStyles = `
   .cr-grid { display: grid; grid-template-columns: 1fr 330px; gap: 22px; align-items: start; }
   @media(max-width:820px){ .cr-grid { grid-template-columns: 1fr; } }
 
   .cr-cam { background: var(--card); border: 1px solid var(--border); border-radius: 14px;
             overflow: hidden; position: relative; aspect-ratio: 4 / 3; }
+  .cr-media { background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+              overflow: hidden; position: relative; padding-top: 40px; }
+  .cr-media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 0 8px; }
+  .cr-media-tile { position: relative; aspect-ratio: 4 / 3; min-width: 0; overflow: hidden;
+                   border-radius: 10px; background: rgba(0,0,0,.35); }
+  .cr-media-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cr-media-tile.local video { transform: scaleX(-1); }
+  .cr-media-placeholder { width: 100%; height: 100%; display: flex; flex-direction: column;
+                          align-items: center; justify-content: center; gap: 6px; color: var(--text); }
+  .cr-media-placeholder small { color: var(--muted); }
+  .cr-media-label { position: absolute; bottom: 10px; left: 10px; padding: 4px 9px;
+                    border-radius: 16px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; }
+  .cr-media-status { position: absolute; top: 10px; left: 12px; z-index: 3; padding: 4px 10px;
+                     border-radius: 16px; background: rgba(0,0,0,.6); color: var(--text); font-size: 11px; }
+  .cr-monitor-video { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
+  .cr-media-controls { display: flex; justify-content: center; gap: 10px; padding: 12px; flex-wrap: wrap; }
+  .cr-audio-start { margin: 0 auto 8px; }
+  .cr-media-error, .cr-media-loading { padding: 32px 16px; text-align: center; color: var(--muted); }
+  .cr-tile-badges { position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column;
+                    align-items: flex-end; gap: 6px; }
+  .cr-tile-badge { display: flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 16px;
+                   background: rgba(0,0,0,.65); font-size: 12px; letter-spacing: .06em;
+                   text-transform: uppercase; font-weight: 600; }
+  .cr-tile-badge.green { color: var(--green); }
+  .cr-tile-badge.yellow { color: var(--amber); }
+  .cr-tile-badge.red { color: var(--red); }
+  .cr-tile-badge.grey { color: var(--muted); }
+  .cr-tile-dot { width: 10px; height: 10px; border-radius: 50%; }
+  .cr-tile-dot.green { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .cr-tile-dot.yellow { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .cr-tile-dot.red { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .cr-tile-dot.grey { background: var(--dimmer); }
+  .cr-tile-flag { padding: 4px 10px; border-radius: 14px; background: rgba(0,0,0,.65);
+                  color: var(--amber); font-size: 11px; }
+  .cr-recheck { position: absolute; bottom: 10px; right: 10px; padding: 5px 12px; border-radius: 16px;
+                border: 1px solid rgba(255,255,255,.25); background: rgba(0,0,0,.6); color: #fff;
+                font-size: 12px; cursor: pointer; }
+  .cr-recheck:disabled { opacity: .45; cursor: not-allowed; }
+  .cr-advisory { margin-top: 12px; font-size: 13px; color: var(--muted); }
+  .cr-own { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
   .cr-cam video { width: 100%; height: 100%; object-fit: cover; display: block; transform: scaleX(-1); }
   .cr-camlabel {
     position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px;
@@ -84,6 +147,7 @@ const roomStyles = `
   .cr-person-name { flex: 1; color: var(--text); }
   .cr-person-you { color: var(--cyan); font-size: 12px; letter-spacing: .06em; }
   .cr-person-meta { font-size: 12px; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+  .cr-person-flag { font-size: 12px; color: var(--amber); }
 
   .cr-roombar { display: flex; align-items: center; justify-content: space-between;
                 gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
@@ -135,8 +199,20 @@ export default function CallRoomPage() {
   const [copied, setCopied] = useState(false);
   const [devEnabled, setDevEnabled] = useState(false);
   const [devScore, setDevScore] = useState(0.9);
+  const [selfMemberId, setSelfMemberId] = useState(null);
+  const [behavioralRisk, setBehavioralRisk] = useState(null);
+  // "livekit": frames come from LiveKit's local camera track. "local": LiveKit
+  // could not connect, so the page opens its own camera for verification.
+  const [mediaMode, setMediaMode] = useState("livekit");
+  const [recheckPending, setRecheckPending] = useState({});
 
+  // The <video> the monitor frames are grabbed from (LiveKit's or our own).
+  const monitorVideoRef = useRef(null);
   const videoRef = useRef(null);
+  const liveKitRoomRef = useRef(null);
+  const frameSeqRef = useRef(0);
+  const perfStartRef = useRef(null);
+  const recheckTimersRef = useRef({});
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
   const wsRef = useRef(null);
@@ -157,15 +233,33 @@ export default function CallRoomPage() {
   useEffect(() => { devRef.current = { enabled: devEnabled, score: devScore }; }, [devEnabled, devScore]);
 
   const callToken = getCallToken();
-  const ownMask = maskPhone(typeof window !== "undefined" ? localStorage.getItem("ds_phone") || "" : "");
 
   /* ── No call token at all: the user never passed join-verify ── */
   useEffect(() => {
     if (!callToken) navigate("/call/join", { replace: true });
   }, [callToken, navigate]);
 
-  /* ── Camera ── */
+  /* ── Media callbacks from <LiveKitCallMedia> ── */
+  const handleMonitorVideoElement = useCallback((video) => {
+    if (mediaMode === "livekit") monitorVideoRef.current = video;
+  }, [mediaMode]);
+
+  const handleRoomReady = useCallback((room) => {
+    liveKitRoomRef.current = room;
+  }, []);
+
+  const handleMediaError = useCallback((error) => {
+    console.warn("[call] media error:", error);
+    const why = error?.status === 503
+      ? "Video isn't configured on this server"
+      : (error?.message || "Video could not connect");
+    setNotice(`${why} — verification continues from your own camera.`);
+    setMediaMode("local");
+  }, []);
+
+  /* ── Camera: only when LiveKit is unavailable (mediaMode "local") ── */
   useEffect(() => {
+    if (mediaMode !== "local") return undefined;
     let mounted = true;
     (async () => {
       try {
@@ -182,6 +276,7 @@ export default function CallRoomPage() {
         video.srcObject = stream;
         video.playsInline = true;
         await video.play();
+        monitorVideoRef.current = video;
       } catch (err) {
         console.error("Camera error:", err);
         setNotice("Camera unavailable — monitoring can't run without it.");
@@ -191,11 +286,11 @@ export default function CallRoomPage() {
       mounted = false;
       if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
     };
-  }, []);
+  }, [mediaMode]);
 
   /* ── One JPEG data URL from the current video frame, 320px wide ── */
   const grabFrame = useCallback(() => {
-    const video = videoRef.current;
+    const video = monitorVideoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < 2) return null;
 
@@ -243,7 +338,16 @@ export default function CallRoomPage() {
       const frame = grabFrame();
       if (!frame) return;
 
-      const message = { type: "frame", frame };
+      if (perfStartRef.current === null) perfStartRef.current = performance.now();
+      frameSeqRef.current += 1;
+      const message = {
+        type: "frame",
+        frame,
+        // For the advisory behavioural indicator only (ws-protocol.md §3).
+        frame_id: `f-${frameSeqRef.current}`,
+        frame_sequence: frameSeqRef.current,
+        monotonic_timestamp_ms: performance.now() - perfStartRef.current,
+      };
       if (devRef.current.enabled) message.debug_score = devRef.current.score;
       ws.send(JSON.stringify(message));
     };
@@ -280,7 +384,9 @@ export default function CallRoomPage() {
 
       setChallenge({
         prompt,
-        label: promptLabel(prompt),
+        kind: msg.kind === "occlusion" ? "occlusion" : "regular",
+        reason: msg.reason === "recheck" ? "recheck" : "yellow",
+        label: msg.instruction || promptLabel(prompt),
         durationSec: Math.round(timing.durationMs / 100) / 10,
         ...view(Date.now()),
         phase: "ready",
@@ -335,6 +441,17 @@ export default function CallRoomPage() {
       challengeTimersRef.current = [close];
     };
 
+    const clearRecheck = (memberId) => {
+      clearTimeout(recheckTimersRef.current[memberId]);
+      delete recheckTimersRef.current[memberId];
+      setRecheckPending(prev => {
+        if (!prev[memberId]) return prev;
+        const next = { ...prev };
+        delete next[memberId];
+        return next;
+      });
+    };
+
     /* ── Every message type in the schema ── */
     const handleMessage = (msg) => {
       switch (msg.type) {
@@ -346,6 +463,7 @@ export default function CallRoomPage() {
             // show the outcome now rather than waiting for the close event.
             const why = CHALLENGE_DETAIL_TEXT[msg.detail];
             setFatal({ title: "Verification failed", message: why ? `${why} ${MSG_REVOKED}` : MSG_REVOKED });
+            liveKitRoomRef.current?.disconnect();
           }
           break;
 
@@ -359,22 +477,32 @@ export default function CallRoomPage() {
           break;
 
         case "room_snapshot":
-          setMembers(Array.isArray(msg.members) ? msg.members : []);
+          // Keyed by member_id (ws-protocol.md §4): it is also the LiveKit
+          // participant identity, which is how a video tile finds its badge.
+          setSelfMemberId(msg.self_member_id || null);
+          setMembers(membersWithStableIds(msg.members));
           break;
 
         case "member_update": {
-          // Patched by phone_masked — the only stable per-member key the
-          // backend sends on both room_snapshot and member_update.
-          const key = msg.phone_masked;
-          setMembers(prev => {
-            const known = prev.some(m => m.phone_masked === key);
-            if (!known) {
-              return [...prev, { name: msg.name, phone_masked: key, state: msg.state, last_seen: Date.now() / 1000 }];
-            }
-            return prev.map(m => (m.phone_masked === key ? { ...m, name: msg.name ?? m.name, state: msg.state } : m));
-          });
+          setMembers(prev => upsertMemberById(prev, {
+            member_id: msg.member_id,
+            name: msg.name,
+            phone_masked: msg.phone_masked,
+            state: msg.state,
+            flag: msg.flag ?? null,
+            last_seen: Date.now() / 1000,
+          }));
+          // A re-check this user asked for has resolved once the member
+          // leaves yellow (or gets flagged): that badge is all they see.
+          if (msg.state !== "yellow" || msg.flag) clearRecheck(msg.member_id);
           break;
         }
+
+        case "behavioral_risk":
+          setBehavioralRisk({
+            status: ["low_risk", "elevated_risk"].includes(msg.status) ? msg.status : "insufficient",
+          });
+          break;
 
         default:
           console.warn("[call] unknown message type from server:", msg.type, msg);
@@ -421,6 +549,9 @@ export default function CallRoomPage() {
         challengeActiveRef.current = false;
         setChallenge(null);
 
+        if (event.code === 4401 || event.code === 4403) {
+          liveKitRoomRef.current?.disconnect();
+        }
         if (event.code === 4401) {
           clearCallToken();
           setFatal({ title: "Session expired", message: MSG_EXPIRED });
@@ -458,8 +589,10 @@ export default function CallRoomPage() {
 
     connect();
 
+    const recheckTimers = recheckTimersRef.current;
     return () => {
       disposed = true;
+      Object.values(recheckTimers).forEach(clearTimeout);
       document.removeEventListener("visibilitychange", handleVisibility);
       stopFrameTimer();
       clearChallengeTimers();
@@ -486,10 +619,44 @@ export default function CallRoomPage() {
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           ws.close(1000, "left the call");
         }
+        liveKitRoomRef.current?.disconnect();
         if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
         navigate("/profile");
       });
   }, [roomId, navigate]);
+
+  /* ── Re-check: the server challenges that member privately; we only see
+        their badge change (member_update). ── */
+  const handleRecheck = useCallback((memberId) => {
+    setRecheckPending(prev => ({ ...prev, [memberId]: true }));
+    clearTimeout(recheckTimersRef.current[memberId]);
+    recheckTimersRef.current[memberId] = setTimeout(() => {
+      setRecheckPending(prev => {
+        const next = { ...prev };
+        delete next[memberId];
+        return next;
+      });
+    }, RECHECK_PENDING_MS);
+
+    fetch(`/call/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}/recheck`, {
+      method: "POST",
+      headers: callHeaders(),
+    })
+      .then(async (response) => {
+        if (response.ok) return;
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || "recheck_failed");
+      })
+      .catch((error) => {
+        clearTimeout(recheckTimersRef.current[memberId]);
+        setRecheckPending(prev => {
+          const next = { ...prev };
+          delete next[memberId];
+          return next;
+        });
+        setNotice(RECHECK_ERRORS[error.message] || "Re-check could not be sent.");
+      });
+  }, [roomId]);
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(roomId)
@@ -531,19 +698,39 @@ export default function CallRoomPage() {
         </div>
 
         <div className="cr-grid">
-          {/* ── Left: own preview + traffic light ── */}
+          {/* ── Left: call video (LiveKit) or own camera fallback + own light ── */}
           <div>
-            <div className="cr-cam">
-              <video ref={videoRef} playsInline muted autoPlay />
-              <div className="cr-camlabel"><div className="cr-livedot" />You</div>
-              <div className="cr-badge">
+            {mediaMode === "livekit" ? (
+              <div className="cr-media">
+                <LiveKitCallMedia
+                  roomId={roomId}
+                  members={members}
+                  ownState={status.state}
+                  onError={handleMediaError}
+                  onRoomReady={handleRoomReady}
+                  onMonitorVideoElement={handleMonitorVideoElement}
+                  onRecheck={handleRecheck}
+                  recheckPending={recheckPending}
+                />
+              </div>
+            ) : (
+              <div className="cr-cam">
+                <video ref={videoRef} playsInline muted autoPlay />
+                <div className="cr-camlabel"><div className="cr-livedot" />You (no video link)</div>
+              </div>
+            )}
+            <div className="cr-own">
+              <div className="cr-badge" style={{ position: "static" }}>
                 <div className={`cr-light ${stateKey}`} />
                 <div>
                   <div className={`cr-badge-text ${stateKey}`}>{stateWord}</div>
-                  <div className="cr-score">score {scoreText}</div>
+                  <div className="cr-score">you · score {scoreText}</div>
                 </div>
               </div>
             </div>
+            {behavioralRisk && (
+              <div className="cr-advisory" role="status">{BEHAVIOURAL_TEXT[behavioralRisk.status]}</div>
+            )}
             {/* Hidden encoder canvas — 320px wide frames for the socket. */}
             <canvas ref={canvasRef} style={{ display: "none" }} />
 
@@ -584,17 +771,21 @@ export default function CallRoomPage() {
             <div className="cr-people">
               {members.length === 0 && <div className="cp-text">Waiting for the room…</div>}
               {members.map((member) => {
-                const inactive = member.state === "offline" || member.state === "stale";
-                const isSelf = !!ownMask && member.phone_masked === ownMask;
+                const isSelf = member.member_id === selfMemberId;
+                const state = isSelf ? status.state : member.state;
+                const inactive = state === "offline" || state === "stale";
                 return (
-                  <div className={`cr-person ${inactive ? "inactive" : ""}`} key={member.phone_masked}>
-                    <div className={`cr-dot ${memberDotClass(member.state)}`} />
+                  <div className={`cr-person ${inactive ? "inactive" : ""}`} key={member.member_id}>
+                    <div className={`cr-dot ${memberDotClass(state)}`} />
                     <div className="cr-person-name">
                       {member.name || "Unknown"}{" "}
                       {isSelf && <span className="cr-person-you">(you)</span>}
                       <div className="cr-score">{member.phone_masked}</div>
+                      {!isSelf && member.flag === "recheck_failed" && (
+                        <div className="cr-person-flag">Re-check failed</div>
+                      )}
                     </div>
-                    <div className="cr-person-meta">{member.state}</div>
+                    <div className="cr-person-meta">{STATE_WORD[state] || "Unverified"}</div>
                   </div>
                 );
               })}
@@ -609,15 +800,20 @@ export default function CallRoomPage() {
           <div className="cr-modal">
             {challenge.phase === "ready" && (
               <>
-                <h2>Liveness check</h2>
+                <h2>{challenge.kind === "occlusion" ? "Hand check" : "Liveness check"}</h2>
+                {challenge.reason === "recheck" && (
+                  <p>Another participant asked for a quick re-check.</p>
+                )}
                 <div className="cr-prompt">{challenge.label}</div>
                 <div className="cr-countdown">{challenge.remaining}</div>
                 {challenge.startable ? (
                   <>
                     <p>
-                      Face the camera, then press Start and do it. Recording
-                      takes {challenge.durationSec} s. It must be you: the
-                      frames are matched to your enrolled face.
+                      {challenge.kind === "occlusion"
+                        ? "Face the camera, press Start, then do it and take your hand away again. "
+                        : "Face the camera, then press Start and do it. "}
+                      Recording takes {challenge.durationSec} s. It must be you:
+                      the frames are matched to your enrolled face.
                     </p>
                     <button
                       className="cp-btn"
@@ -647,10 +843,16 @@ export default function CallRoomPage() {
             )}
             {challenge.phase === "result" && (
               <>
-                <h2 style={{ color: challenge.result === "red" ? "var(--red)" : "var(--green)" }}>
-                  {challenge.result === "red" ? "Verification failed" : "Verified"}
+                <h2 style={{ color: { red: "var(--red)", green: "var(--green)" }[challenge.result] || "var(--amber)" }}>
+                  {{ red: "Verification failed", green: "Verified" }[challenge.result] || "Not verified"}
                 </h2>
-                <p>{challenge.result === "red" ? MSG_REVOKED : "You're good — back to the call."}</p>
+                <p>
+                  {{
+                    red: MSG_REVOKED,
+                    green: "You're good — back to the call.",
+                  }[challenge.result]
+                    || "That check didn't pass. Other participants see \u201cre-check failed\u201d on your tile and can ask for another check."}
+                </p>
               </>
             )}
           </div>
