@@ -92,7 +92,12 @@ Outside the debug gate the result is server-decided, and the challenge passes on
 
 So a live person performing the action is not enough: it must be the enrolled person. A response whose `frames` are absent or empty fails regardless of `passed`. The reason is reported in the resulting status's `detail` (§4).
 
-A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403. A response sent when no challenge is outstanding changes nothing.
+For an **occlusion** challenge (`kind: "occlusion"`, §4) the same two conditions apply, adapted to a hand over the face:
+
+1. **Action**: the frames, in order, show the requested region covered by a hand for at least 3 consecutive frames after it was first seen clear, then released for at least 2 (or, for `move_hand_*`, a hand sweeping across the face in the stated direction). MediaPipe face mesh + hands, per frame, with a lighting check.
+2. **Face**: only frames where the face is **fully visible** (face landmarks found and no hand detected) are face-checked, with the same rule as above. A face partly under a hand is never compared.
+
+A failed response to a **regular** challenge from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403. A failed (or timed-out) **occlusion** challenge follows `OCCLUSION_FAILURE_ACTION` (§5): by default the state stays `yellow` and the room sees `flag: "recheck_failed"`. A response sent when no challenge is outstanding changes nothing.
 
 The frames are evaluated off the event loop. Produces exactly one `status` reply.
 
@@ -126,13 +131,15 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 | `detail` | Meaning | Resulting state |
 |---|---|---|
 | `passed` | Action performed and face matched | `green` |
-| `action_failed` | Face matched, prompt not performed | `red` |
-| `face_mismatch` | A sampled frame was a definite mismatch, or too few were confident matches | `red` |
-| `no_face` | No sampled frame held a comparable face | `red` |
-| `multiple_faces` | A sampled frame showed two or more faces | `red` |
-| `no_frames` | `frames` absent or empty | `red` |
+| `action_failed` | Face matched, prompt not performed | `red` (occlusion: see below) |
+| `face_mismatch` | A sampled frame was a definite mismatch, or too few were confident matches | `red` (occlusion: see below) |
+| `no_face` | No sampled frame held a comparable face | `red` (occlusion: see below) |
+| `multiple_faces` | A sampled frame showed two or more faces | `red` (occlusion: see below) |
+| `no_frames` | `frames` absent or empty | `red` (occlusion: see below) |
 | `no_challenge` | No challenge was outstanding (no state change) | unchanged |
-| `timeout` | No response within the deadline | `red` |
+| `timeout` | No response within the deadline | `red` (occlusion: see below) |
+
+For an occlusion challenge every failure above resolves per `OCCLUSION_FAILURE_ACTION`: `"yellow_flag"` (default) leaves the state `yellow` and sets the member's `flag` to `"recheck_failed"`; `"red"` sends it to `red` like a regular failure.
 | `debug_passed` / `debug_failed` | `passed` honoured under the debug gate | `green` / `red` |
 
 Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
@@ -142,7 +149,10 @@ Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once
 ```json
 {
   "type": "challenge",
-  "prompt": "blink_smile",
+  "prompt": "cover_left_eye",
+  "kind": "occlusion",
+  "instruction": "Cover your LEFT eye with your hand.",
+  "reason": "yellow",
   "timeout_seconds": 20.0,
   "duration_seconds": 5.0,
   "remaining_seconds": 20.0
@@ -153,11 +163,16 @@ Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once
 |---|---|---|---|
 | `type` | string | no | `"challenge"` |
 | `prompt` | string | no | Prompt key, one of §7. |
+| `kind` | string | no | `"occlusion"` for an occlusion prompt (§7), else `"regular"`. |
+| `instruction` | string | no | Text to show the user. |
+| `reason` | string | no | `"yellow"` (the member's own state entered `yellow`) or `"recheck"` (another member pressed re-check, §9). Shown to this member only. |
 | `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
-| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
+| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. `OCCLUSION_CAPTURE_SECONDS` (8.0) for occlusion prompts; otherwise the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
-Issued only when the state enters `yellow`. There is no periodic challenge: a call that stays `green` is never challenged.
+Issued only when the state enters `yellow`. The one other trigger is a peer's re-check (§9), which first moves the member into `yellow`. There is no periodic challenge: a call that stays `green` and is never re-checked is never challenged.
+
+Which prompt: an **occlusion** prompt if one is available (occlusion challenges enabled, `OCCLUSION_CHALLENGES` not `0`, and no occlusion challenge has already failed in this `yellow` episode), never the same occlusion prompt twice in a row; otherwise a random regular prompt. The challenge is sent to the challenged member only.
 
 The deadline runs from when the challenge is **issued**, not from when the client starts recording. A client may show the prompt and wait for the user to start (the web client has a Start button), but time spent waiting counts against `remaining_seconds`; a client that never sends a `challenge_response` gets `detail: "timeout"`.
 
@@ -187,6 +202,7 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
       "name": "Alice",
       "phone_masked": "******3210",
       "state": "green",
+      "flag": null,
       "last_seen": 1789714570.59
     }
   ]
@@ -203,6 +219,7 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | `members[].name` | string | yes | Display name, fixed at first login. |
 | `members[].phone_masked` | string | no | `"******"` + last 4 digits. Display only; **not unique** — two accounts can share it. |
 | `members[].state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` \| `"stale"` |
+| `members[].flag` | string | yes | `"recheck_failed"` after an occlusion challenge failed under `OCCLUSION_FAILURE_ACTION = "yellow_flag"`; cleared by the member's next passed challenge. Otherwise `null`. |
 | `members[].last_seen` | number | no | Unix seconds, float. |
 
 Sent once on connect, only if the call token is in a room. `stale` is computed at read time: `now - last_seen > MEMBER_STALE_SECONDS` (default 30) overrides the stored state.
@@ -215,7 +232,8 @@ Sent once on connect, only if the call token is in a room. `stale` is computed a
   "member_id": "9f2c1ab40e77",
   "name": "Alice",
   "phone_masked": "******3210",
-  "state": "yellow"
+  "state": "yellow",
+  "flag": null
 }
 ```
 
@@ -226,8 +244,9 @@ Sent once on connect, only if the call token is in a room. `stale` is computed a
 | `name` | string | yes | Display name. |
 | `phone_masked` | string | no | Display only. |
 | `state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` |
+| `flag` | string | yes | As `room_snapshot.members[].flag`. |
 
-Sent to **other** members of the room, never to the member it describes. Emitted on: another member's socket connecting, their state changing, their socket disconnecting (`offline`), and their token being revoked (`red`). Never carries `"stale"` — staleness is derived by the reader from `last_seen`.
+Sent to **other** members of the room, never to the member it describes. Emitted on: another member's socket connecting, their state or `flag` changing, their socket disconnecting (`offline`), and their token being revoked (`red`). Never carries `"stale"` — staleness is derived by the reader from `last_seen`.
 
 A `member_update` for an unknown `member_id` means a member joined after your snapshot; append it.
 
@@ -254,7 +273,10 @@ green  -> yellow   >= TRIGGER_COUNT of the window are DOUBT or BAD,
                    or no face for NO_FACE_YELLOW_SECONDS          (challenge issued)
 yellow -> red      >= TRIGGER_COUNT of the window are BAD
 yellow -> green    challenge_response passed   (window cleared)
-yellow -> red      challenge_response failed, or challenge timeout
+yellow -> red      regular challenge failed, or timed out
+yellow -> yellow   occlusion challenge failed or timed out, when
+                   OCCLUSION_FAILURE_ACTION = "yellow_flag" (flag set; else red)
+green  -> yellow   a peer's re-check (section 9); not counted as a yellow episode
 green  -> red      instead of yellow, on the (MAX_YELLOW_EPISODES + 1)th
                    yellow entry within YELLOW_EPISODE_WINDOW_SECONDS
 red                terminal
@@ -275,6 +297,8 @@ red                terminal
 | `JOIN_MIN_MATCHING_FRAMES` | 2 | `escalation.py` |
 | `MAX_YELLOW_EPISODES` | 2 | `escalation.py` |
 | `YELLOW_EPISODE_WINDOW_SECONDS` | 300.0 | `escalation.py` |
+| `OCCLUSION_FAILURE_ACTION` | yellow_flag | `escalation.py` |
+| `OCCLUSION_CAPTURE_SECONDS` | 8.0 | env, default in `api/main.py` |
 | `CHALLENGE_TIMEOUT_SECONDS` | 20.0 | env, default in `api/main.py` |
 | `CALL_TOKEN_TTL_SECONDS` | 3600 | `api/main.py` |
 | `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
@@ -336,6 +360,17 @@ Face match is the only signal. There is no deepfake detector: a face swap that r
 | `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 5.0 |
 | `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 5.0 |
 | `blink_raise_eyebrows_together` | 5.0 |
+
+Occlusion prompts (`kind: "occlusion"`, `duration_seconds` 8.0; `instruction` carries the text):
+
+| Prompt key | Instruction |
+|---|---|
+| `cover_left_eye` | Cover your LEFT eye with your hand. |
+| `cover_right_eye` | Cover your RIGHT eye with your hand. |
+| `cover_mouth` | Cover your mouth with your hand. |
+| `cover_nose_mouth` | Cover your nose and mouth with your hand. |
+| `move_hand_left_to_right` | Move your hand slowly across your face from left to right. |
+| `move_hand_right_to_left` | Move your hand slowly across your face from right to left. |
 
 Clients must not hardcode this table: use `duration_seconds` from the `challenge` message.
 

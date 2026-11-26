@@ -12,6 +12,9 @@ import sessions
 from _helpers import drive_to_yellow
 from validators.thresholds import THRESHOLDS
 
+# Written against the regular (facial-action) challenge path.
+pytestmark = pytest.mark.usefixtures("regular_challenges")
+
 
 @pytest.fixture(autouse=True)
 def clear_tokens():

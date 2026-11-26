@@ -77,6 +77,7 @@ def test_snapshot_masks_phone():
         "name": "Alice",
         "phone_masked": "******3210",
         "state": "offline",
+        "flag": None,
         "last_seen": members[0]["last_seen"],
     }]
     assert "+919876543210" not in str(members)

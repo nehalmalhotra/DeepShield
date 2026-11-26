@@ -15,6 +15,9 @@ import api.main as main
 import escalation
 from _helpers import drive_to_yellow
 
+# Written against the regular (facial-action) challenge path.
+pytestmark = pytest.mark.usefixtures("regular_challenges")
+
 
 @pytest.fixture(autouse=True)
 def clear_tokens():

@@ -81,6 +81,7 @@ def join_room(room_id, member_id, phone, name):
             "name": name,
             "phone_masked": mask_phone(phone),
             "state": "offline",
+            "flag": None,
             "last_seen": now,
             "ws": None,
         }
@@ -92,6 +93,7 @@ def join_room(room_id, member_id, phone, name):
         member["name"] = name
         member["phone_masked"] = mask_phone(phone)
         member["state"] = "offline"
+        member["flag"] = None
         member["last_seen"] = now
         member["ws"] = None
 
@@ -121,6 +123,7 @@ def snapshot(room_id):
             "name": member["name"],
             "phone_masked": member["phone_masked"],
             "state": state,
+            "flag": member.get("flag"),
             "last_seen": member["last_seen"],
         })
     room["last_activity"] = now

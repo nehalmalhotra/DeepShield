@@ -15,6 +15,9 @@ import escalation
 import ml_signals
 from _helpers import BASELINE, FRAME, encoding_at_distance, patch_encoder
 
+# Written against the regular (facial-action) challenge path.
+pytestmark = pytest.mark.usefixtures("regular_challenges")
+
 TOKEN = "challenge-face-token"
 PROMPT = "blink_smile"
 

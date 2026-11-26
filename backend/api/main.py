@@ -45,6 +45,7 @@ from validators.landmarkUtils import (
 )
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
+from validators.occlusionChallenge import OCCLUSION_PROMPTS, OcclusionChallengeEvaluator
 from security_limits import (
     MAX_ENCODED_FRAME_BYTES,
     MAX_ENCODED_FRAME_CHARS,
@@ -129,6 +130,26 @@ DEFAULT_MAX_DURATION_MS = 6000
 # already uses for those.
 DEFAULT_CHALLENGE_DURATION_SECONDS = 5.0
 
+# ── Occlusion challenges (validators/occlusionChallenge.py, from
+# deepshield-updates). Issued on entering yellow when available; never on a
+# timer. The client records OCCLUSION_CAPTURE_SECONDS of ~10 fps frames after
+# pressing Start, exactly like a regular challenge.
+OCCLUSION_CHALLENGES_ENABLED = os.getenv("OCCLUSION_CHALLENGES", "1") != "0"
+OCCLUSION_CAPTURE_SECONDS = float(os.getenv("OCCLUSION_CAPTURE_SECONDS", "8"))
+OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES = int(os.getenv("OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES", "3"))
+OCCLUSION_RELEASE_CONSECUTIVE_FRAMES = int(os.getenv("OCCLUSION_RELEASE_CONSECUTIVE_FRAMES", "2"))
+if (
+    not math.isfinite(OCCLUSION_CAPTURE_SECONDS)
+    or OCCLUSION_CAPTURE_SECONDS <= 0
+    or OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES < 1
+    or OCCLUSION_RELEASE_CONSECUTIVE_FRAMES < 1
+):
+    raise RuntimeError("Occlusion challenge settings must be positive")
+if escalation.OCCLUSION_FAILURE_ACTION not in (
+    escalation.OCCLUSION_FAILURE_YELLOW_FLAG, escalation.OCCLUSION_FAILURE_RED,
+):
+    raise RuntimeError("escalation.OCCLUSION_FAILURE_ACTION must be 'yellow_flag' or 'red'")
+
 
 def challenge_duration_seconds(prompt_key):
     """Capture duration, in seconds, for one challenge prompt.
@@ -136,13 +157,29 @@ def challenge_duration_seconds(prompt_key):
     Single source of truth for clients: the CV engine's own THRESHOLDS
     duration where there is one, else DEFAULT_CHALLENGE_DURATION_SECONDS.
     """
+    if prompt_key in OCCLUSION_PROMPTS:
+        return OCCLUSION_CAPTURE_SECONDS
     duration_ms = THRESHOLDS.get(prompt_key, {}).get("duration")
     if duration_ms:
         return round(duration_ms / 1000.0, 3)
     return DEFAULT_CHALLENGE_DURATION_SECONDS
 
 
-def challenge_message(prompt_key, started_at=None):
+def challenge_kind(prompt_key):
+    """escalation.CHALLENGE_OCCLUSION for an occlusion prompt, else regular."""
+    if prompt_key in OCCLUSION_PROMPTS:
+        return escalation.CHALLENGE_OCCLUSION
+    return escalation.CHALLENGE_REGULAR
+
+
+def challenge_instruction(prompt_key):
+    """Human-readable instruction for a challenge prompt."""
+    if prompt_key in OCCLUSION_PROMPTS:
+        return OCCLUSION_PROMPTS[prompt_key]
+    return prompt_key.replace("_together", "").replace("_", " ").strip().capitalize()
+
+
+def challenge_message(prompt_key, started_at=None, reason="yellow"):
     """The full `challenge` payload, deadline included.
 
     timeout_seconds is the server's own CHALLENGE_TIMEOUT_SECONDS: the socket
@@ -163,6 +200,9 @@ def challenge_message(prompt_key, started_at=None):
     return {
         "type": "challenge",
         "prompt": prompt_key,
+        "kind": challenge_kind(prompt_key),
+        "instruction": challenge_instruction(prompt_key),
+        "reason": reason,
         "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
         "duration_seconds": challenge_duration_seconds(prompt_key),
         "remaining_seconds": round(remaining, 3),
@@ -1403,6 +1443,8 @@ def _member_update_message(member):
         "name": member["name"],
         "phone_masked": member["phone_masked"],
         "state": member["state"],
+        # "recheck_failed" after a yellow_flag occlusion failure, else null.
+        "flag": member.get("flag"),
     }
 
 
@@ -1419,11 +1461,13 @@ async def _update_room_member(call_session, websocket, state):
     room_id, room, member = _own_member(call_session)
     if member is None or member["ws"] is not websocket:
         return
-    state_changed = member["state"] != state
+    flag = _call_tracker(call_session).flag()
+    changed = member["state"] != state or member.get("flag") != flag
     member["state"] = state
+    member["flag"] = flag
     member["last_seen"] = time.time()
     room["last_activity"] = member["last_seen"]
-    if state_changed:
+    if changed:
         await rooms.broadcast(room_id, _member_update_message(member),
                               exclude_member_id=member["member_id"])
 
@@ -1456,6 +1500,33 @@ def _call_tracker(call_session):
 def _clear_challenge(call_session):
     call_session["challenge_prompt"] = None
     call_session["challenge_started_at"] = None
+    call_session["challenge_reason"] = None
+
+
+def _select_challenge_prompt(call_session, tracker):
+    """The prompt for a challenge about to be issued.
+
+    An occlusion prompt when one is available -- occlusion challenges are
+    enabled and none has already failed in this yellow episode -- avoiding
+    the member's previous occlusion prompt; otherwise a random regular one.
+    """
+    if OCCLUSION_CHALLENGES_ENABLED and not tracker.occlusion_failed_this_episode:
+        choices = [p for p in OCCLUSION_PROMPTS
+                   if p != call_session.get("last_occlusion_prompt")] or list(OCCLUSION_PROMPTS)
+        prompt = random.choice(choices)
+        call_session["last_occlusion_prompt"] = prompt
+        return prompt
+    return random.choice(sessions.PROMPTS)
+
+
+def _issue_challenge(call_session, tracker, reason="yellow"):
+    """Record a new outstanding challenge on the call session and return the
+    `challenge` message to send to (only) this member."""
+    prompt = _select_challenge_prompt(call_session, tracker)
+    call_session["challenge_prompt"] = prompt
+    call_session["challenge_started_at"] = time.time()
+    call_session["challenge_reason"] = reason
+    return challenge_message(prompt, reason=reason)
 
 
 def _expire_stale_challenge(call_session, tracker):
@@ -1464,7 +1535,7 @@ def _expire_stale_challenge(call_session, tracker):
     started_at = call_session.get("challenge_started_at")
     if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
         return False
-    tracker.challenge_response(False)
+    tracker.challenge_response(False, challenge_kind(call_session.get("challenge_prompt")))
     _clear_challenge(call_session)
     return True
 
@@ -1545,6 +1616,9 @@ def _evaluate_challenge(prompt, frames, baseline, user_id=None):
         return "no_challenge"
     frames = list(frames or [])[:CHALLENGE_MAX_FRAMES]
 
+    if prompt in OCCLUSION_PROMPTS:
+        return _evaluate_occlusion_challenge(prompt, frames, baseline, user_id)
+
     face_failure = _join_face_check(
         _sample_evenly(frames, escalation.JOIN_MAX_FRAMES), baseline, "challenge", user_id,
     )
@@ -1557,6 +1631,54 @@ def _evaluate_challenge(prompt, frames, baseline, user_id=None):
             landmarks_seq.append(landmarks)
     action_ok = bool(cv_engine.validate_prompt(prompt, landmarks_seq))
 
+    if face_failure is not None:
+        return face_failure
+    if not action_ok:
+        return "action_failed"
+    return CHALLENGE_PASSED
+
+
+def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None):
+    """Blocking: an occlusion challenge passes only if BOTH:
+
+      * the action: OcclusionChallengeEvaluator, fed the response frames in
+        order (MediaPipe face mesh + hands + a lighting check per frame),
+        sees the requested region covered and then released (or the hand
+        sweep across the face);
+      * the face: the frames where the face is fully visible -- face
+        landmarks found and NO hand detected -- pass _join_face_check, the
+        same rule as every other challenge. A face partly under a hand is
+        never compared, so the occlusion itself cannot cause a mismatch.
+
+    Same failure reasons, in the same order, as _evaluate_challenge.
+    """
+    if not frames:
+        return "no_frames"
+
+    evaluator = OcclusionChallengeEvaluator(
+        prompt,
+        required_frames=OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES,
+        release_frames=OCCLUSION_RELEASE_CONSECUTIVE_FRAMES,
+    )
+    clear_frames = []
+    for data in frames:
+        frame = _decode_frame(data)
+        if frame is None:
+            evaluator.process_frame(None, None, quality_ok=False)
+            continue
+        face = cv_engine.extract_landmarks(frame)
+        hands = cv_engine.extract_hand_landmarks(frame)
+        evaluator.process_frame(face, hands, quality_ok=cv_engine.occlusion_frame_quality(frame))
+        if face is not None and not hands:
+            clear_frames.append(data)
+
+    action_ok = evaluator.finish()["status"] == "passed"
+
+    if not clear_frames:
+        return "no_face"
+    face_failure = _join_face_check(
+        _sample_evenly(clear_frames, escalation.JOIN_MAX_FRAMES), baseline, "challenge", user_id,
+    )
     if face_failure is not None:
         return face_failure
     if not action_ok:
@@ -1646,6 +1768,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         await websocket.send_json(challenge_message(
             call_session["challenge_prompt"],
             started_at=call_session.get("challenge_started_at"),
+            reason=call_session.get("challenge_reason") or "yellow",
         ))
 
     lock = asyncio.Lock()
@@ -1703,17 +1826,17 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 await _update_room_member(call_session, websocket, state)
                 await websocket.send_json(_status_message(state, result))
 
-                # The only way a challenge is raised: entering yellow.
+                # A challenge is raised only on entering yellow (here) or by a
+                # peer's re-check (start_recheck) -- never on a timer.
                 if (state == escalation.YELLOW and tracker.challenge_pending and
                         call_session.get("challenge_prompt") is None):
-                    call_session["challenge_prompt"] = random.choice(sessions.PROMPTS)
-                    call_session["challenge_started_at"] = time.time()
-                    await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
+                    await websocket.send_json(_issue_challenge(call_session, tracker))
 
     async def resolve_challenge(passed, detail):
         """Caller holds the lock. Returns True if the socket is finished.
         `detail` (why it passed/failed) goes out on the resulting status."""
-        new_state = tracker.challenge_response(bool(passed))
+        kind = challenge_kind(call_session.get("challenge_prompt"))
+        new_state = tracker.challenge_response(bool(passed), kind)
         _clear_challenge(call_session)
         if new_state == escalation.RED:
             await end_red(detail=detail)
@@ -1721,6 +1844,20 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         await _update_room_member(call_session, websocket, new_state)
         await websocket.send_json(_status_message(new_state, detail=detail))
         return False
+
+    async def start_recheck():
+        """Act on a peer's re-check request (POST .../recheck), if any.
+        Caller holds the lock. The challenge goes to this member only; the
+        room sees nothing but the resulting state changes."""
+        if not call_session.pop("recheck_requested", None):
+            return
+        if call_session.get("challenge_prompt") is not None:
+            return
+        if not tracker.request_recheck():
+            return
+        await _update_room_member(call_session, websocket, tracker.state)
+        await websocket.send_json(_status_message(tracker.state))
+        await websocket.send_json(_issue_challenge(call_session, tracker, reason="recheck"))
 
     scorer = asyncio.create_task(score_loop())
 
@@ -1730,6 +1867,11 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 # The scorer only stops on RED or on an error; either way
                 # this socket has nothing left to do.
                 return
+            if call_session.get("recheck_requested"):
+                async with lock:
+                    if ended["value"]:
+                        return
+                    await start_recheck()
             started_at = call_session.get("challenge_started_at")
             if started_at is None:
                 wait = MONITOR_POLL_SECONDS

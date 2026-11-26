@@ -17,7 +17,11 @@ green / yellow / red state. It never acts on a single frame:
                     (a challenge is requested on entry)
   yellow -> red     when >= TRIGGER_COUNT of the window are BAD
   yellow -> green   ONLY by a passed challenge (the window is then cleared)
-  yellow -> red     by a failed or timed-out challenge
+  yellow -> red     by a failed or timed-out regular challenge
+  yellow -> yellow  by a failed or timed-out OCCLUSION challenge, when
+                    OCCLUSION_FAILURE_ACTION is "yellow_flag" (else red)
+  green  -> yellow  by a peer's re-check (request_recheck); not counted
+                    toward the yellow-episode cap
   green  -> red     instead of yellow, when this would be more than
                     MAX_YELLOW_EPISODES yellow entries within
                     YELLOW_EPISODE_WINDOW_SECONDS
@@ -74,6 +78,31 @@ JOIN_MIN_MATCHING_FRAMES = 2
 MAX_YELLOW_EPISODES = 2
 YELLOW_EPISODE_WINDOW_SECONDS = 300.0
 
+# Challenge kinds. A challenge raised on entering yellow is an occlusion
+# prompt (hand over part of the face, validators/occlusionChallenge.py) when
+# one is available, otherwise a regular facial-action prompt.
+CHALLENGE_REGULAR = "regular"
+CHALLENGE_OCCLUSION = "occlusion"
+
+# What a FAILED (or timed-out) OCCLUSION challenge does. Regular challenges
+# always go to red on failure; this only governs occlusion ones.
+#
+#   "yellow_flag"  stay yellow, no challenge outstanding, and flag the member
+#                  to the room as "re-check failed". The next challenge in this
+#                  yellow episode is a regular one (raised by a peer's re-check);
+#                  passing it clears the flag and returns to green, failing it
+#                  goes red. Bad frames still go red as usual.
+#   "red"          treat it like a failed regular challenge: red, token revoked.
+#
+# OPEN DECISION (see docs): occlusion detection has never been measured on
+# real hands/faces, so a miss may be the detector rather than an impostor.
+OCCLUSION_FAILURE_YELLOW_FLAG = "yellow_flag"
+OCCLUSION_FAILURE_RED = "red"
+OCCLUSION_FAILURE_ACTION = OCCLUSION_FAILURE_YELLOW_FLAG
+
+# Room-visible flag set by a yellow_flag occlusion failure.
+FLAG_RECHECK_FAILED = "recheck_failed"
+
 # Sample classes.
 GOOD = "good"
 DOUBT = "doubt"
@@ -120,6 +149,15 @@ class EscalationTracker:
         self._window = deque(maxlen=WINDOW_SIZE)
         self._no_face_since = None
         self._yellow_entries = []
+        # Set by a yellow_flag occlusion failure; cleared by a passed challenge.
+        self.recheck_failed = False
+        # An occlusion challenge already failed in the current yellow episode,
+        # so the next challenge must be a regular one.
+        self.occlusion_failed_this_episode = False
+
+    def flag(self):
+        """The room-visible flag for this member, or None."""
+        return FLAG_RECHECK_FAILED if self.recheck_failed else None
 
     def yellow_episodes(self, now=None):
         """Yellow entries within the last YELLOW_EPISODE_WINDOW_SECONDS."""
@@ -168,13 +206,17 @@ class EscalationTracker:
             else:
                 self.state = YELLOW
                 self.challenge_pending = True
+                self.occlusion_failed_this_episode = False
 
         return self.state
 
-    def challenge_response(self, passed):
-        """Resolve the challenge raised by entering yellow. Returns the new
-        state. Passed -> green with a fresh window; failed (or timed out,
-        which callers report as passed=False) -> red.
+    def challenge_response(self, passed, kind=CHALLENGE_REGULAR):
+        """Resolve the challenge raised by entering yellow (or by a re-check).
+        Returns the new state.
+
+        Passed -> green with a fresh window, flag cleared. A failed (or timed
+        out, which callers report as passed=False) REGULAR challenge -> red.
+        A failed OCCLUSION challenge follows OCCLUSION_FAILURE_ACTION.
 
         Outside yellow there is no challenge to resolve, so this is a no-op.
         """
@@ -185,7 +227,32 @@ class EscalationTracker:
             self.state = GREEN
             self._window.clear()
             self._no_face_since = None
+            self.recheck_failed = False
+            self.occlusion_failed_this_episode = False
+        elif (kind == CHALLENGE_OCCLUSION and
+              OCCLUSION_FAILURE_ACTION == OCCLUSION_FAILURE_YELLOW_FLAG):
+            self.recheck_failed = True
+            self.occlusion_failed_this_episode = True
         else:
             self.state = RED
         self.challenge_pending = False
         return self.state
+
+    def request_recheck(self):
+        """A peer asked for this member to be re-checked. Returns True if a
+        challenge is now owed (the caller issues it), False if not possible.
+
+          green  -> yellow with a challenge pending. NOT counted as a yellow
+                    episode: a peer pressing re-check must not be able to push
+                    someone toward the episode cap.
+          yellow -> a challenge pending again, if none is outstanding (e.g.
+                    after a yellow_flag occlusion failure).
+          red, or a challenge already pending -> False.
+        """
+        if self.state == RED or self.challenge_pending:
+            return False
+        if self.state == GREEN:
+            self.state = YELLOW
+            self.occlusion_failed_this_episode = False
+        self.challenge_pending = True
+        return True

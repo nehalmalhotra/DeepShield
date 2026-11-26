@@ -116,6 +116,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
             "name": "Bob",
             "phone_masked": "******6780",
             "state": "green",
+            "flag": None,
         }
 
         drive_to_yellow(websocket_a)
@@ -125,6 +126,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
             "name": "Alice",
             "phone_masked": "******3210",
             "state": "yellow",
+            "flag": None,
         }
 
         websocket_a.__exit__(None, None, None)
@@ -134,6 +136,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
             "name": "Alice",
             "phone_masked": "******3210",
             "state": "offline",
+            "flag": None,
         }
     finally:
         try:
