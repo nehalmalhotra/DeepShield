@@ -66,3 +66,8 @@ recon_face_match.md
 
 # Calibration log (CALIBRATION_LOG=1): evaluation data, never committed
 backend/calibration/
+
+# Local TLS certificates (mkcert) and the filled-in LiveKit config
+certs/
+*.pem
+livekit/livekit.yaml

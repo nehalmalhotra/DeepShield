@@ -1,0 +1,191 @@
+# Running DeepShield on two laptops (Windows)
+
+One laptop (**A**, the host) runs everything: LiveKit, the backend and the frontend. The second laptop (**B**) only needs a browser. Both open the same address, `https://<A's LAN IP>:5173`.
+
+Both laptops must be on the same network (same Wi-Fi or router). Use Chrome or Edge on both.
+
+All commands are PowerShell, run from the repository root (`deepshield\`) unless a step says otherwise. Lines in `<angle brackets>` are values you fill in.
+
+```
+ Laptop B (browser only)                 Laptop A (host)
+ ───────────────────────                 ─────────────────────────────────────────────
+ https://<LAN-IP>:5173  ──────────────▶  Vite dev server  :5173  (HTTPS, mkcert cert)
+                                           ├─ /auth /enroll /call ─▶ backend :8000 (HTTPS)
+                                           └─ /livekit (wss) ───────▶ LiveKit  :7880 (signal)
+ WebRTC media (audio/video) ──────────▶  LiveKit RTC ports  TCP 7881, UDP 50000-50100
+```
+
+---
+
+## 0. Find laptop A's LAN IP
+
+On **A**:
+
+```powershell
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.PrefixOrigin -in 'Dhcp','Manual' -and $_.IPAddress -notlike '169.*' } | Select-Object InterfaceAlias, IPAddress
+```
+
+Pick the address of the Wi-Fi or Ethernet adapter (for example `192.168.1.20`), not a `vEthernet` / WSL / VPN one. It is `<LAN-IP>` below. If the router hands out a different address later, redo steps 1, 3 and 4 with the new one.
+
+---
+
+## 1. Certificates (once, on A)
+
+Browsers only allow camera access on `https://` (or `localhost`), so laptop B needs a certificate it trusts.
+
+```powershell
+winget install FiloSottile.mkcert
+# open a NEW PowerShell window so mkcert is on PATH, then from the repo root:
+mkcert -install
+New-Item -ItemType Directory -Force certs
+mkcert -cert-file certs\deepshield.pem -key-file certs\deepshield-key.pem localhost 127.0.0.1 <LAN-IP>
+```
+
+`certs\` is gitignored. The frontend picks these two files up automatically, and the backend is started with them in step 4.
+
+---
+
+## 2. Trust the certificate on laptop B (once)
+
+On **A**, find the mkcert root certificate:
+
+```powershell
+mkcert -CAROOT
+```
+
+Copy the `rootCA.pem` file from that folder to **B** (USB stick or a shared folder). **Copy only `rootCA.pem`, never `rootCA-key.pem`.**
+
+On **B**, in PowerShell, from the folder where you put it:
+
+```powershell
+Import-Certificate -FilePath .\rootCA.pem -CertStoreLocation Cert:\CurrentUser\Root
+```
+
+Accept the Windows security prompt, then fully close and reopen Chrome or Edge. Firefox has its own certificate store, so use Chrome or Edge.
+
+When you no longer need it, remove it from B: run `certmgr.msc`, open *Trusted Root Certification Authorities → Certificates*, and delete the `mkcert …` entry.
+
+---
+
+## 3. LiveKit server (on A)
+
+LiveKit carries the audio and video. Verification runs without it: if LiveKit is down, the call page falls back to verifying from the camera alone, with no video between the laptops.
+
+The deepshield-updates branch had no LiveKit setup in the repository (only `ws://127.0.0.1:7880` in a test), so these steps follow LiveKit's own documentation.
+
+1. Download `livekit_1.13.11_windows_amd64.zip` from <https://github.com/livekit/livekit/releases/tag/v1.13.11> and extract it to `C:\livekit\`. It contains `livekit-server.exe`.
+2. Create a secret:
+   ```powershell
+   backend\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+3. Create the config from the template:
+   ```powershell
+   Copy-Item livekit\livekit.yaml.example livekit\livekit.yaml
+   notepad livekit\livekit.yaml
+   ```
+   Set `node_ip:` to `<LAN-IP>`, and replace `<random secret>` (after `deepshield:`) with the secret from step 2. `livekit\livekit.yaml` is gitignored.
+4. Start it (leave this window open):
+   ```powershell
+   C:\livekit\livekit-server.exe --config livekit\livekit.yaml
+   ```
+
+The signal port (7880) does not need TLS. Browsers reach it as `wss://<LAN-IP>:5173/livekit` through the frontend's HTTPS server.
+
+---
+
+## 4. Backend (on A)
+
+First time only:
+
+```powershell
+cd backend
+py -3.10 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+notepad .env
+```
+
+In `backend\.env`, set:
+
+```
+LIVEKIT_URL=wss://<LAN-IP>:5173/livekit
+LIVEKIT_API_KEY=deepshield
+LIVEKIT_API_SECRET=<the same secret as in livekit\livekit.yaml>
+ALLOWED_ORIGINS=https://<LAN-IP>:5173,https://localhost:5173
+```
+
+Leave `DEBUG_METRICS=0` and `LIVENESS_TEST_MODE=false`.
+
+Start it (leave this window open; it is HTTPS, using the same certificate):
+
+```powershell
+cd backend
+.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --ssl-keyfile ..\certs\deepshield-key.pem --ssl-certfile ..\certs\deepshield.pem
+```
+
+The backend listens on 127.0.0.1 only: B never talks to it directly, everything goes through the frontend server. If MongoDB is not running, the backend logs `user store backend=in-memory` and **all enrollments are lost when it restarts**. Either install MongoDB Community Server, or enroll both people again after each restart.
+
+---
+
+## 5. Frontend (on A)
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+It prints `Local: https://localhost:5173/` and `Network: https://<LAN-IP>:5173/`. If it prints `http://` instead, the files from step 1 are missing.
+
+---
+
+## 6. Windows Firewall (once, on A, in an **Administrator** PowerShell)
+
+```powershell
+New-NetFirewallRule -DisplayName "DeepShield frontend 5173"  -Direction Inbound -Protocol TCP -LocalPort 5173        -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "DeepShield LiveKit TCP 7881" -Direction Inbound -Protocol TCP -LocalPort 7881      -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "DeepShield LiveKit UDP"    -Direction Inbound -Protocol UDP -LocalPort 50000-50100 -Action Allow -Profile Private
+```
+
+These rules apply only when the Wi-Fi is set to **Private**. Check under *Settings → Network & internet → Wi-Fi → (your network) → Network profile type*. Ports 8000 and 7880 do **not** need to be opened: only A's own frontend server uses them.
+
+To remove the rules later:
+
+```powershell
+Get-NetFirewallRule -DisplayName "DeepShield*" | Remove-NetFirewallRule
+```
+
+---
+
+## 7. Use it
+
+| | Laptop A | Laptop B |
+|---|---|---|
+| Open | `https://<LAN-IP>:5173` (or `https://localhost:5173`) | `https://<LAN-IP>:5173` |
+| Log in | Phone number + name; the OTP is printed in A's backend window as `[DEV ONLY] OTP: ...` | Same; the OTP still appears in **A's** backend window |
+| Enroll (once per person) | Tick the consent box, follow the dot, do the 3 prompts | Same |
+| Call | *Join call* → gaze check → create a room → read out the 6-character code | *Join call* → gaze check → enter the code |
+
+Each video tile shows a badge for that person: green **Verified**, yellow **Being checked**, red **Failed**, grey **Unverified**. **Re-check** on the other person's tile asks the server to challenge them now. You only see their badge change.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| B shows "Your connection isn't private" | Step 2 not done, or the browser was not restarted afterwards, or the certificate was made without `<LAN-IP>` (redo step 1) |
+| Camera blocked on B | The page is not on `https://`, or the certificate is not trusted |
+| "Video isn't configured on this server" | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` missing in `backend\.env`, or still placeholders; restart the backend after editing |
+| "Video could not connect" | LiveKit not running (step 3), or the key/secret in `.env` and `livekit.yaml` differ |
+| Both connect but no remote video/audio | Media ports blocked: firewall rules (step 6), network not *Private*, or `node_ip` is not A's current LAN IP |
+| Page loads but login fails | Backend not running, or started without the `--ssl-*` options while the certificates exist |
+
+## Tests
+
+```powershell
+cd backend;  .venv\Scripts\python.exe -m pytest -q
+cd frontend; npm test; npm run lint; npm run build
+```
+
+Run `npm test` from PowerShell or cmd. From Git Bash (`/d/...` paths) vitest can load the same test module twice and fail with "failed to find the current suite".

@@ -78,3 +78,14 @@ def test_liveness_test_mode_is_off_when_unset():
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [False, 0.018]
+
+
+def test_env_example_ships_with_debug_and_test_mode_off():
+    """backend/.env.example is what people copy: both overrides off."""
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    values = dict(
+        line.split("=", 1) for line in example.splitlines()
+        if line and not line.startswith("#") and "=" in line
+    )
+    assert values["DEBUG_METRICS"] == "0"
+    assert values["LIVENESS_TEST_MODE"].lower() == "false"
