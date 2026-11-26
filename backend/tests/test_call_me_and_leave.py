@@ -68,6 +68,7 @@ def test_call_me_reports_a_fresh_session(client):
         "state": "green",
         "score": None,
         "challenge_pending": False,
+        "flag": None,
         "revoked": False,
     }
 

@@ -450,11 +450,12 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
 | POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}`; `frames` are a few webcam frames of the caller taken right after the gaze check, of which at most `JOIN_MAX_FRAMES` are examined | `{"ok": true, "call_token": str}` |
-| GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "revoked": bool}` |
+| GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "flag": str\|null, "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
 | POST | `/call/rooms/{room_id}/leave` | CALL | — | `{"ok": true}` |
 | GET | `/call/rooms/{room_id}` | CALL | — | `{"room_id": str, "members": [member]}` |
+| POST | `/call/rooms/{room_id}/members/{member_id}/recheck` | CALL | — | `{"ok": true}` — asks the server to challenge `member_id` now (see below) |
 
 `member` objects are shaped exactly as `room_snapshot.members[]` (§4).
 
@@ -467,7 +468,12 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 401 | `invalid_token` / `token_expired` | JWT routes |
 | 401 | `invalid_call_token` | CALL routes; includes revoked tokens **except** `/call/me` |
 | 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify` — session belongs to another phone |
-| 403 | `not_room_member` | `GET /call/rooms/{room_id}` |
+| 403 | `not_room_member` | `GET /call/rooms/{room_id}`, `.../recheck` (presser not in the room) |
+| 400 | `cannot_recheck_self` | `.../recheck` on your own `member_id` |
+| 404 | `member_not_found` | `.../recheck` — `member_id` is not in the room |
+| 409 | `member_not_connected` | `.../recheck` — the target has no live call token or monitor socket |
+| 409 | `recheck_not_available` | `.../recheck` — the target is `red`, or a challenge is already outstanding or requested |
+| 429 | `recheck_cooldown` | `.../recheck` — the same presser re-checked the same member within `RECHECK_COOLDOWN_SECONDS` (30) |
 | 400 | `enrollment_consent_required` | `/enroll/consent` with `consent` not `true` |
 | 404 | `invalid_session` | `/enroll/consent` — unknown or expired session |
 | 409 | `enrollment_already_completed` | `/enroll/consent` after the session's baseline was committed |
@@ -475,7 +481,7 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 429 | `frame_rate_limit_exceeded` | image routes — more than `MAX_FRAMES_PER_TOKEN_PER_MINUTE` frames per user per minute |
 | 503 | `frame_processing_busy` | image routes — every CV worker slot (`MAX_CONCURRENT_FRAME_WORK`) is busy; retry after 1 s |
 | 404 | `not_enrolled` | `/call/join-verify` — no record, or a record with no `face_encoding` |
-| 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}` |
+| 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}`, `.../recheck` |
 | 429 | `otp_cooldown` | `/auth/send-otp` within 30 s of the previous send |
 
 Non-error failures that return **200** with `ok: false`:
@@ -495,5 +501,6 @@ Non-error failures that return **200** with `ok: false`:
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
 - `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- `POST /call/rooms/{room_id}/members/{member_id}/recheck` (the tile's Re-check button): the target's monitor socket picks the request up within `MONITOR_POLL_SECONDS` (1 s). A `green` target goes `yellow` (not counted as a yellow episode); a `yellow` target with nothing outstanding (after a `yellow_flag` occlusion failure) keeps `yellow`. Either way the server then issues a `challenge` with `reason: "recheck"` **to the target only**, chosen as in §4 (so after a failed occlusion it is a regular prompt). The presser gets only `{"ok": true}` and then the target's `member_update`s: never the prompt, the frames or the `detail`.
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
 - `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.

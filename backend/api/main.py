@@ -1352,6 +1352,7 @@ def call_me(call_session: dict = Depends(require_call_token_allow_revoked)):
         # is not yet resolved, or the tracker owes one (yellow was entered
         # while no socket was connected to send it).
         "challenge_pending": bool(call_session.get("challenge_prompt")) or tracker.challenge_pending,
+        "flag": tracker.flag(),
         "revoked": bool(call_session.get("revoked")),
     }
 
@@ -1386,6 +1387,62 @@ def leave_call_room(room_id: str, call_session: dict = Depends(require_call_toke
         pass
     if call_session.get("room_id") == room_id:
         call_session["room_id"] = None
+    return {"ok": True}
+
+
+# ── Re-check: one member asks the server to challenge another ────────────────
+# The challenge goes privately to the target over their own monitor socket;
+# the presser learns nothing but the target's resulting state (member_update).
+RECHECK_COOLDOWN_SECONDS = float(os.getenv("RECHECK_COOLDOWN_SECONDS", "30"))
+# (presser member_id, target member_id) -> time of the last accepted re-check.
+_RECHECK_LAST = {}
+
+
+def _live_call_session_for(member_id, room_id):
+    """The newest live (unrevoked, unexpired) call session of `member_id`
+    in `room_id`, or None."""
+    _evict_expired_call_tokens()
+    candidates = [
+        record for record in CALL_TOKENS.values()
+        if record.get("member_id") == member_id
+        and record.get("room_id") == room_id
+        and not record.get("revoked")
+    ]
+    return max(candidates, key=lambda r: r["created"], default=None)
+
+
+@app.post("/call/rooms/{room_id}/members/{member_id}/recheck")
+def recheck_member(room_id: str, member_id: str,
+                   call_session: dict = Depends(require_call_token)):
+    room = rooms.get_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail="room_not_found")
+    presser_id = _member_id(call_session)
+    if call_session.get("room_id") != room_id or presser_id not in room["members"]:
+        raise HTTPException(status_code=403, detail="not_room_member")
+    if member_id == presser_id:
+        raise HTTPException(status_code=400, detail="cannot_recheck_self")
+    member = room["members"].get(member_id)
+    if member is None:
+        raise HTTPException(status_code=404, detail="member_not_found")
+
+    target = _live_call_session_for(member_id, room_id)
+    if target is None or member.get("ws") is None:
+        raise HTTPException(status_code=409, detail="member_not_connected")
+    tracker = _call_tracker(target)
+    if (tracker.state == escalation.RED or tracker.challenge_pending
+            or target.get("challenge_prompt") or target.get("recheck_requested")):
+        raise HTTPException(status_code=409, detail="recheck_not_available")
+
+    now = time.time()
+    last = _RECHECK_LAST.get((presser_id, member_id))
+    if last is not None and now - last < RECHECK_COOLDOWN_SECONDS:
+        raise HTTPException(status_code=429, detail="recheck_cooldown",
+                            headers={"Retry-After": str(int(RECHECK_COOLDOWN_SECONDS - (now - last)) + 1)})
+    _RECHECK_LAST[(presser_id, member_id)] = now
+
+    # Picked up by the target's /call/monitor loop within MONITOR_POLL_SECONDS.
+    target["recheck_requested"] = True
     return {"ok": True}
 
 
