@@ -22,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from livekit import api as livekit_api
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 # backend/.env, wherever the process was started from. Loaded before config
 # so its values are what load_settings() validates.
