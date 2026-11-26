@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import NavBar from "../components/NavBar";
 
 const styles = `

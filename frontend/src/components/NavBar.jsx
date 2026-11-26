@@ -12,20 +12,12 @@ const MiniAvatar = () => (
 
 function NavBar() {
   const location = useLocation();
-  const [isLoggedIn, setIsLoggedIn] = useState(() => (
-    !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
-  ));
-
-  const syncAuth = useCallback(() => {
-    setIsLoggedIn(
-      !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
-    );
-  }, []);
-
-  useEffect(() => {
-    // Re-check on route change
-    syncAuth();
-  }, [location, syncAuth]);
+  // Read on every render: a route change re-renders (useLocation), and the
+  // auth events below force one, so this is always current without an
+  // effect that sets state.
+  const [, setAuthTick] = useState(0);
+  const syncAuth = useCallback(() => setAuthTick(tick => tick + 1), []);
+  const isLoggedIn = !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token");
 
   useEffect(() => {
     // Listen for custom auth event and cross-tab storage event
