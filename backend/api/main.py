@@ -9,7 +9,7 @@ import random
 import secrets
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, List, Optional
 from uuid import uuid4
@@ -668,6 +668,40 @@ def _do_challenge(phone):
     return {"session_id": session_id, "prompts": prompts_meta}
 
 
+# ── Enrollment consent (ported from deepshield-updates) ───────────────────────
+# The user must consent, per enrollment session, before any action-prompt
+# frame is processed; the consent record is stored with the baseline.
+ENROLLMENT_CONSENT_VERSION = "deepshield-enrollment-v1"
+
+
+def _consent_valid(consent):
+    return (
+        isinstance(consent, dict)
+        and consent.get("version") == ENROLLMENT_CONSENT_VERSION
+        and isinstance(consent.get("consented_at"), datetime)
+    )
+
+
+def _do_enrollment_consent(session_id, phone, consent):
+    session = sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="invalid_session")
+    sessions.assert_owner(session, phone)
+    if consent is not True:
+        raise HTTPException(status_code=400, detail="enrollment_consent_required")
+    if session.get("baseline_committed"):
+        raise HTTPException(status_code=409, detail="enrollment_already_completed")
+
+    existing = session.get("enrollment_consent")
+    if existing is None:
+        existing = {
+            "version": ENROLLMENT_CONSENT_VERSION,
+            "consented_at": datetime.now(timezone.utc),
+        }
+        session["enrollment_consent"] = existing
+    return {"ok": True, "consented_at": existing["consented_at"]}
+
+
 def _do_reveal(session_id, index, phone):
     session = sessions.SESSIONS.get(session_id)
     if session is not None:
@@ -692,6 +726,10 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         prompt = session["prompts"][prompt_index]
     else:
         return {"ok": False, "detail": "invalid_session"}
+
+    # No frame is processed for an enrollment the user has not consented to.
+    if not _consent_valid(session.get("enrollment_consent")):
+        return {"ok": False, "detail": "enrollment_consent_required"}
 
     if not frames:
         return {"ok": False, "detail": "No frames received"}
@@ -860,10 +898,17 @@ def _commit_enrollment_baseline(session, phone):
     passed = session.get("enroll_encodings") or {}
     if not phone or set(passed) != set(range(len(session["prompts"]))):
         return False
+    consent = session.get("enrollment_consent")
+    if not _consent_valid(consent):
+        return False
 
     enrollment = {
         "face_encoding": _mean_encoding(list(passed.values())),
         "baseline": {"reaction": 0.4},
+        "enrollment_consent": {
+            "version": consent["version"],
+            "consented_at": consent["consented_at"],
+        },
     }
     user = users_collection.find_one({"phone": phone})
     if user is None:
@@ -872,6 +917,7 @@ def _commit_enrollment_baseline(session, phone):
         return False
     else:
         users_collection.update_one({"phone": phone}, {"$set": enrollment})
+    session["baseline_committed"] = True
     return True
 
 
@@ -1173,6 +1219,14 @@ def auth_verify_otp(request: VerifyOtpRequest):
 @app.get("/enroll/challenge")
 def enroll_challenge(payload: dict = Depends(require_auth)):
     return _do_challenge(payload["phone"])
+
+
+@app.post("/enroll/consent")
+def enroll_consent(request: EnrollmentConsentRequest, payload: dict = Depends(require_auth)):
+    try:
+        return _do_enrollment_consent(request.session_id, payload["phone"], request.consent)
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.get("/enroll/reveal")

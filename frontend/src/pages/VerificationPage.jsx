@@ -128,6 +128,10 @@ const styles = `
   .overlay-card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 40px 36px; max-width: 420px; text-align: center; }
   .overlay-card h2 { font-family: 'Cinzel', serif; font-size: 22px; color: #fff; margin-bottom: 16px; }
   .overlay-card p { font-size: 15px; color: var(--muted); line-height: 1.7; margin-bottom: 28px; font-weight: 300; }
+  .consent { display: flex; gap: 10px; align-items: flex-start; text-align: left; font-size: 14px; color: var(--muted); line-height: 1.6; margin: -12px 0 24px; cursor: pointer; }
+  .consent input { margin-top: 4px; accent-color: var(--cyan); }
+  .consent-error { color: #e53935; font-size: 13px; margin: -12px 0 18px; }
+  .consent-wait { padding: 40px; text-align: center; color: var(--muted); }
 
   .direction-reveal { font-family: 'Cinzel', serif; font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
 
@@ -194,6 +198,12 @@ export default function VerificationPage() {
   // existing random action prompts. Falls open to "actions" if the gaze
   // challenge never loads, so a backend hiccup here doesn't block enrollment.
   const [stage, setStage] = useState("gaze");
+
+  // Consent comes first: nothing camera-related (gaze step included) starts
+  // until the server has recorded consent for this enrollment session.
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [consented, setConsented] = useState(false);
+  const [consentError, setConsentError] = useState("");
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -450,8 +460,21 @@ export default function VerificationPage() {
   // (camera + gaze session open at page load, as before), so this only has to
   // leave the INTRO phase; <GazeChallenge> hands over to the action prompts.
   const handleStartVerification = () => {
-    monitorActive.current = true;
-    setPhase(PHASE.INSTRUCTIONS);
+    if (!sessionId || !consentChecked) return;
+    setConsentError("");
+    fetch("/enroll/consent", {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, consent: true }),
+    })
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || !d.ok) throw new Error(d.detail || "consent_failed");
+        setConsented(true);
+        monitorActive.current = true;
+        setPhase(PHASE.INSTRUCTIONS);
+      })
+      .catch(() => setConsentError("Could not record your consent. Please try again."));
   };
 
   const startActionPrompts = useCallback(() => {
@@ -490,7 +513,26 @@ export default function VerificationPage() {
           <div className="overlay-card">
             <h2>How verification works</h2>
             <p>First, follow a dot around the screen with your eyes. Then you'll get 3 quick challenges — read each instruction and perform the actions clearly while facing the camera. Good lighting helps.</p>
-            <button className="start-btn" onClick={handleStartVerification}>Start</button>
+            <label className="consent">
+              <input
+                type="checkbox"
+                checked={consentChecked}
+                onChange={(e) => setConsentChecked(e.target.checked)}
+              />
+              <span>
+                I consent to DeepShield using my camera to check liveness and
+                storing a face template (a list of numbers, not a photo) of my
+                face to verify me on later calls.
+              </span>
+            </label>
+            {consentError && <div className="consent-error">{consentError}</div>}
+            <button
+              className="start-btn"
+              onClick={handleStartVerification}
+              disabled={!consentChecked || !sessionId}
+            >
+              Start
+            </button>
           </div>
         </div>
       )}
@@ -502,7 +544,9 @@ export default function VerificationPage() {
         </div>
 
         <div className={`vp-grid ${stage === "gaze" ? "vp-grid--gaze" : ""}`}>
-          {stage === "gaze" ? (
+          {stage === "gaze" && !consented ? (
+            <div className="consent-wait">Waiting for consent…</div>
+          ) : stage === "gaze" ? (
             <GazeChallenge
               dotCount={GAZE_DOT_COUNT}
               onPass={handleGazePass}

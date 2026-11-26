@@ -408,6 +408,7 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | POST | `/auth/send-otp` | none | `{"phone": str, "name": str}` | `{"ok": true, "dev_otp": str}` (`dev_otp` only when `APP_ENV=development`) |
 | POST | `/auth/verify-otp` | none | `{"phone": str, "otp": str}` | `{"ok": true, "token": str}` |
 | GET | `/enroll/challenge` | JWT | — | `{"session_id": str, "prompts": [{"id": int, "type": str, "instruction": str, "max_duration_ms": int}]}` |
+| POST | `/enroll/consent` | JWT | `{"session_id": str, "consent": true}` | `{"ok": true, "consented_at": str}` — required once per enrollment session before `/enroll/verify-prompt` processes any frame; stored with the baseline |
 | GET | `/enroll/reveal?session_id&index` | JWT | — | `{"param": "left"\|"right"\|null, "revealed_at": float\|null, "error": str?}` — `revealed_at` is unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {"continuity_ok": bool, "identity_consistent": bool, ...}?}` — `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved |
 | GET | `/enroll/gaze-challenge?dot_count` | JWT | — | `{"session_id": str, "dot_count": int}` |
@@ -432,6 +433,12 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 401 | `invalid_call_token` | CALL routes; includes revoked tokens **except** `/call/me` |
 | 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify` — session belongs to another phone |
 | 403 | `not_room_member` | `GET /call/rooms/{room_id}` |
+| 400 | `enrollment_consent_required` | `/enroll/consent` with `consent` not `true` |
+| 404 | `invalid_session` | `/enroll/consent` — unknown or expired session |
+| 409 | `enrollment_already_completed` | `/enroll/consent` after the session's baseline was committed |
+| 413 / 422 | `too_many_frames` / validation error | image routes — more frames than `MAX_FRAMES_PER_REQUEST` (120; 8 for `/call/join-verify`), or a frame string over the encoded-size cap |
+| 429 | `frame_rate_limit_exceeded` | image routes — more than `MAX_FRAMES_PER_TOKEN_PER_MINUTE` frames per user per minute |
+| 503 | `frame_processing_busy` | image routes — every CV worker slot (`MAX_CONCURRENT_FRAME_WORK`) is busy; retry after 1 s |
 | 404 | `not_enrolled` | `/call/join-verify` — no record, or a record with no `face_encoding` |
 | 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}` |
 | 429 | `otp_cooldown` | `/auth/send-otp` within 30 s of the previous send |
@@ -446,6 +453,7 @@ Non-error failures that return **200** with `ok: false`:
 | `/call/join-verify` | `multiple_faces` | An examined frame showed more than one face |
 | `/call/join-verify` | `face_mismatch` | A frame scored below `LOW_THRESHOLD`, or fewer than `JOIN_MIN_MATCHING_FRAMES` scored `>= HIGH_THRESHOLD` |
 | `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
+| `/enroll/verify-prompt` | `enrollment_consent_required` | The session has no consent yet (`POST /enroll/consent`) |
 
 ### Route-specific notes
 
