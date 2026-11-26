@@ -1,5 +1,6 @@
 import base64 as _base64
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -46,6 +47,9 @@ from validators.landmarkUtils import (
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
 from validators.occlusionChallenge import OCCLUSION_PROMPTS, OcclusionChallengeEvaluator
+from validators.behavioralProfile import build_behavioral_profile
+from validators.behavioralBaselineLoader import load_established_behavioral_baseline_from_collection
+from validators.behavioralRisk import assess_live_behaviour
 from security_limits import (
     MAX_ENCODED_FRAME_BYTES,
     MAX_ENCODED_FRAME_CHARS,
@@ -742,6 +746,80 @@ def _do_enrollment_consent(session_id, phone, consent):
     return {"ok": True, "consented_at": existing["consented_at"]}
 
 
+# ── Behavioural measurements (advisory only; from deepshield-updates) ─────────
+# Blink / mouth / head-movement features are measured on enrollment frames,
+# summarised into a per-user profile once a whole enrollment passes, and
+# compared during calls. The result is DISPLAY ONLY: nothing here feeds the
+# escalation tracker, a badge, a challenge or a join decision, and any error
+# in it is logged and swallowed.
+BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS = float(
+    os.getenv("BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS", "5")
+)
+
+
+def _record_behavioral_attempt(session, session_id, prompt_index, decoded):
+    """Record one verify-prompt call's frames as a behavioural attempt.
+    `decoded` is [(index, frame, landmarks_or_None, timestamp_ms)]. Returns
+    the attempt number, or None if nothing could be recorded."""
+    try:
+        with session["behavioral_lock"]:
+            number = sessions.next_behavioral_attempt_number(session, prompt_index)
+            attempt = sessions.begin_behavioral_attempt(session, session_id, prompt_index, number)
+            try:
+                for idx, frame, landmarks, ts in decoded:
+                    sessions.record_behavioral_frame(
+                        session, attempt,
+                        f"{session_id}:{prompt_index}:{number}:{idx}", idx,
+                        hashlib.sha256(frame.tobytes()).hexdigest(),
+                        landmarks, ts,
+                    )
+            finally:
+                sessions.close_behavioral_attempt(session, attempt)
+        return number
+    except Exception as exc:  # advisory: never let it affect enrollment
+        logger.warning("Behavioural attempt not recorded (%s).", type(exc).__name__)
+        return None
+
+
+def _behavioral_profile_for(session, previous_profile):
+    """build_behavioral_profile() for a fully passed session, or None."""
+    try:
+        return build_behavioral_profile(
+            session, session["session_id"],
+            previous_profile=previous_profile,
+            created_at=datetime.now(timezone.utc),
+        )
+    except Exception as exc:
+        logger.warning("Behavioural profile not built (%s: %s).", type(exc).__name__, exc)
+        return None
+
+
+def _append_behavioral_session(session, phone):
+    """A fully passed re-verification of an already-enrolled user adds this
+    session's behavioural measurements to their profile (a profile needs
+    several sessions to become "established"). The face baseline is never
+    touched. Returns True if the profile was updated."""
+    results = session.get("prompt_results_by_index") or []
+    if not phone or not results or not all(r and r.get("ok") for r in results):
+        return False
+    user = users_collection.find_one({"phone": phone})
+    if not user or not user.get("face_encoding"):
+        return False
+    profile = _behavioral_profile_for(session, user.get("behavioral_profile"))
+    if profile is None:
+        return False
+    users_collection.update_one({"phone": phone}, {"$set": {"behavioral_profile": profile}})
+    return True
+
+
+def _load_behavioral_baseline(phone):
+    try:
+        return load_established_behavioral_baseline_from_collection(users_collection, phone)
+    except Exception as exc:
+        logger.warning("Behavioural baseline not loaded (%s).", type(exc).__name__)
+        return None
+
+
 def _do_reveal(session_id, index, phone):
     session = sessions.SESSIONS.get(session_id)
     if session is not None:
@@ -778,6 +856,7 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     landmarks_sequence = []
     candidate_frames = []
     ts_sequence = []
+    decoded = []
 
     for idx, dataurl in enumerate(frames):
         frame = _decode_frame(dataurl)
@@ -786,11 +865,15 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
 
         landmarks = cv_engine.extract_landmarks(frame)
         ts = timestamps[idx] if idx < len(timestamps) else idx * 150
+        decoded.append((idx, frame, landmarks, ts))
 
         if landmarks is not None:
             landmarks_sequence.append(landmarks)
             candidate_frames.append(frame)
             ts_sequence.append(ts)
+
+    # Behavioural measurements for this attempt (advisory; never decides ok).
+    attempt_number = _record_behavioral_attempt(session, session_id, prompt_index, decoded)
 
     if len(landmarks_sequence) == 0:
         return {"ok": False, "detail": "No face landmarks detected"}
@@ -837,7 +920,8 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     reaction_ms = _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at)
 
     if not liveness_ok:
-        sessions.record_prompt_result(session, prompt, False, reaction_ms)
+        sessions.record_prompt_result(session, prompt, False, reaction_ms,
+                                      prompt_index, attempt_number)
         return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
     # ── Face-match via the real dlib encoder ──────────────────────────────────
@@ -848,7 +932,8 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     encodings = [e for e in (ml_signals.compute_encoding(f) for f in sampled)
                  if e is not None]
     if not encodings:
-        sessions.record_prompt_result(session, prompt, False, reaction_ms)
+        sessions.record_prompt_result(session, prompt, False, reaction_ms,
+                                      prompt_index, attempt_number)
         return _finalize_response(False, "No single face detected for face match",
                                   session, prompt_index, phone)
     mean_enc = _mean_encoding(encodings)
@@ -891,7 +976,8 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
     if not stored and final_ok:
         session["enroll_encodings"][prompt_index] = mean_enc
 
-    sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
+    sessions.record_prompt_result(session, prompt, final_ok, reaction_ms,
+                                  prompt_index, attempt_number)
 
     detail = "Liveness and face match passed" if final_ok else "Face match failed"
     return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
@@ -942,9 +1028,13 @@ def _commit_enrollment_baseline(session, phone):
     if not _consent_valid(consent):
         return False
 
+    # Advisory behavioural profile from this (fully passed) session; None if
+    # it cannot be built -- the face baseline is committed regardless.
+    profile = _behavioral_profile_for(session, None)
     enrollment = {
         "face_encoding": _mean_encoding(list(passed.values())),
         "baseline": {"reaction": 0.4},
+        **({"behavioral_profile": profile} if profile is not None else {}),
         "enrollment_consent": {
             "version": consent["version"],
             "consented_at": consent["consented_at"],
@@ -1008,6 +1098,9 @@ def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
                 resp["detail"] = "session_integrity_failed"
             elif resp["ok"] and _commit_enrollment_baseline(session, phone):
                 resp["detail"] = "Baseline enrolled"
+            elif resp["ok"]:
+                # Already enrolled and re-verified: behavioural data only.
+                _append_behavioral_session(session, phone)
 
     return resp
 
@@ -1106,6 +1199,8 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
+        # Advisory only (behavioural risk indicator); never a verdict input.
+        "behavioral_baseline": _load_behavioral_baseline(phone),
     }
     return {"ok": True, "call_token": call_token}
 
@@ -1651,6 +1746,134 @@ def _score_monitor_frame(frame_data, baseline, debug_score=None):
     return ml_signals.score_frame(_decode_frame(frame_data), baseline)
 
 
+def _monitor_frame_work(frame_data, baseline, debug_score=None, want_landmarks=False):
+    """Blocking: score one monitor frame (_score_monitor_frame) and, only for
+    frames carrying behavioural metadata, also extract its face landmarks and
+    a content hash for the advisory behavioural accumulator. Returns
+    (result, landmarks_or_None, frame_hash_or_None)."""
+    result = _score_monitor_frame(frame_data, baseline, debug_score)
+    if not want_landmarks or debug_score is not None:
+        return result, None, None
+    frame = _decode_frame(frame_data)
+    if frame is None:
+        return result, None, None
+    return (result, cv_engine.extract_landmarks(frame),
+            hashlib.sha256(frame.tobytes()).hexdigest())
+
+
+def _behavioral_metadata(msg):
+    """Validate optional live-frame metadata; legacy frames return None."""
+    frame_id = msg.get("frame_id")
+    sequence = msg.get("frame_sequence")
+    monotonic_timestamp = msg.get("monotonic_timestamp_ms")
+    wall_clock_timestamp = msg.get("wall_clock_timestamp_ms")
+
+    if frame_id is None and sequence is None and monotonic_timestamp is None:
+        return None
+
+    if not isinstance(frame_id, str) or not frame_id or len(frame_id) > 128:
+        return {"ok": False, "reason": "invalid_frame_id"}
+    if type(sequence) is not int or sequence < 0:
+        return {"ok": False, "reason": "invalid_frame_sequence"}
+    try:
+        monotonic = float(monotonic_timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
+    if not math.isfinite(monotonic):
+        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
+    if wall_clock_timestamp is not None:
+        try:
+            wall_clock = float(wall_clock_timestamp)
+            if not math.isfinite(wall_clock):
+                wall_clock = None
+        except (TypeError, ValueError, OverflowError):
+            wall_clock = None
+    else:
+        wall_clock = None
+    return {
+        "ok": True,
+        "frame_id": frame_id,
+        "frame_sequence": sequence,
+        "monotonic_timestamp_ms": monotonic,
+        "wall_clock_timestamp_ms": wall_clock,
+    }
+
+
+def _behavioral_risk_message(call_session):
+    """Assess accumulated observations without touching escalation state."""
+    baseline_load = call_session.get("behavioral_baseline")
+    if not isinstance(baseline_load, dict):
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["baseline_unavailable"],
+        }
+    if baseline_load.get("status") != "available":
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": list(baseline_load.get("reason_codes") or [
+                "baseline_unavailable"
+            ]),
+        }
+
+    baseline_snapshot = baseline_load.get("snapshot")
+    if not isinstance(baseline_snapshot, dict):
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["baseline_unavailable"],
+        }
+
+    try:
+        snapshot = sessions.snapshot_live_behavioral(call_session)
+        result = assess_live_behaviour(
+            {
+                "version": baseline_snapshot["profile_version"],
+                "status": "established",
+                "baseline": {
+                    "version": baseline_snapshot["baseline_version"],
+                    "status": "established",
+                    "features": baseline_snapshot["features"],
+                    "consistency": baseline_snapshot["consistency"],
+                },
+            },
+            snapshot["live_features"],
+            snapshot["quality"],
+        )
+    except Exception as exc:
+        logger.error(
+            "Behavioural risk assessment failed (%s).",
+            type(exc).__name__,
+        )
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["behavioral_assessment_error"],
+        }
+
+    return {
+        "type": "behavioral_risk",
+        "status": result["status"],
+        "risk": result["risk"],
+        "coverage": result["coverage"],
+        "missing_features": result["missing_features"],
+        "reason_codes": result["reason_codes"],
+    }
+
+
 CHALLENGE_PASSED = "passed"
 
 
@@ -1843,6 +2066,34 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             detail=detail,
         )
 
+    def advisory_behavioral(behavioral, landmarks, frame_hash):
+        """Accumulate one frame's behavioural features and, at most every
+        BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS, return a
+        behavioral_risk message. Never raises; never changes state."""
+        if behavioral is None:
+            return None
+        try:
+            if behavioral["ok"]:
+                sessions.process_live_behavioral_frame(
+                    call_session, landmarks, behavioral["monotonic_timestamp_ms"],
+                    frame_id=behavioral["frame_id"],
+                    frame_sequence_index=behavioral["frame_sequence"],
+                    frame_hash=frame_hash,
+                )
+            now = time.monotonic()
+            last = call_session.get("behavioral_last_assessment_monotonic")
+            if last is not None and now - last < BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS:
+                return None
+            call_session["behavioral_last_assessment_monotonic"] = now
+            if not behavioral["ok"]:
+                return {"type": "behavioral_risk", "status": "insufficient", "risk": None,
+                        "coverage": 0.0, "missing_features": [],
+                        "reason_codes": [behavioral["reason"]]}
+            return _behavioral_risk_message(call_session)
+        except Exception as exc:
+            logger.warning("Behavioural indicator failed (%s).", type(exc).__name__)
+            return None
+
     async def score_loop():
         while True:
             await frame_ready.wait()
@@ -1855,12 +2106,14 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                 debug_score = msg["debug_score"]
 
+            behavioral = _behavioral_metadata(msg)
             try:
                 # Bounded worker pool shared by every socket: when all
                 # MAX_CONCURRENT_FRAME_WORK slots are busy the frame is
                 # dropped, like any frame the scorer cannot keep up with.
-                result = await run_bounded_frame_work(
-                    _score_monitor_frame, msg.get("frame", ""), baseline, debug_score,
+                result, landmarks, frame_hash = await run_bounded_frame_work(
+                    _monitor_frame_work, msg.get("frame", ""), baseline, debug_score,
+                    bool(behavioral and behavioral["ok"]),
                 )
             except FrameProcessingBusy:
                 call_session["frames_dropped"] = call_session.get("frames_dropped", 0) + 1
@@ -1882,6 +2135,12 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
                 await _update_room_member(call_session, websocket, state)
                 await websocket.send_json(_status_message(state, result))
+
+                # Advisory behavioural indicator: fed and reported AFTER the
+                # verdict, and nothing it returns touches tracker or room.
+                behavioral_message = advisory_behavioral(behavioral, landmarks, frame_hash)
+                if behavioral_message is not None:
+                    await websocket.send_json(behavioral_message)
 
                 # A challenge is raised only on entering yellow (here) or by a
                 # peer's re-check (start_recheck) -- never on a timer.

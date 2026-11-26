@@ -65,6 +65,9 @@ All messages are JSON objects with a `type` field.
 |---|---|---|---|
 | `type` | string | yes | `"frame"` |
 | `frame` | string | yes | JPEG data URL or bare base64. An undecodable value is treated like a frame with no face (`signals.reason: "bad_frame"`). |
+| `frame_id` | string | no | Behavioural indicator only (with `frame_sequence` and `monotonic_timestamp_ms`; all three or none). Unique per frame, at most 128 chars. |
+| `frame_sequence` | integer | no | Behavioural indicator only. Non-negative, increasing. |
+| `monotonic_timestamp_ms` | number | no | Behavioural indicator only. Client monotonic clock (`performance.now()`), ms. |
 | `debug_score` | number | no | 0..1. Replaces the computed score (the frame is not scored; `signals.reason: "debug"`). It still goes through the smoothing window. Honoured **only** when `DEBUG_METRICS=1` is set explicitly; unset, `0` or any other value means off, in every `APP_ENV`. Ignored otherwise. |
 
 Frames are scored one at a time, off the server's event loop. A `frame` that arrives while another is being scored waits in a single slot; a newer `frame` replaces it and the replaced one is **dropped without a reply**. So every *scored* frame produces exactly one `status` (possibly followed by a `challenge`), and a client sending faster than the server scores gets fewer replies than frames. Nothing is queued beyond one waiting frame.
@@ -178,6 +181,23 @@ The deadline runs from when the challenge is **issued**, not from when the clien
 
 Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `duration_seconds` unchanged and `remaining_seconds` reduced by the time the socket was away. A client must count down from `remaining_seconds`, not `timeout_seconds`: the deadline runs from the original issue, so a resumed challenge has less time than the full window. `remaining_seconds: 0` means the deadline has already passed and the challenge is about to resolve as failed.
 
+### `behavioral_risk`
+
+```json
+{"type": "behavioral_risk", "status": "insufficient", "risk": null, "coverage": 0.0,
+ "missing_features": [], "reason_codes": ["baseline_unavailable"]}
+```
+
+**Advisory only.** Compares blink, mouth and head-movement measurements from this call with the member's enrollment profile. It never changes `state`, never raises a challenge and is never sent to other members. Sent only on sockets whose `frame`s carry the behavioural fields (§3), at most once every `BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS` (5).
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `status` | string | no | `"low_risk"` \| `"elevated_risk"` \| `"insufficient"`. `insufficient` until the member has an *established* profile (built from several fully passed enrollments / re-verifications) and enough good live frames. |
+| `risk` | number | yes | 0..1; `null` when `insufficient`. Not a deepfake probability. |
+| `coverage` | number | no | Fraction of profile features that could be compared. |
+| `missing_features` | array of string | no | Features without enough live data. |
+| `reason_codes` | array of string | no | Why, in short codes (e.g. `baseline_unavailable`). |
+
 ### `error`
 
 ```json
@@ -187,7 +207,7 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"error"` |
-| `detail` | string | no | Currently only `"unknown_message_type"`. Non-fatal; the socket stays open. |
+| `detail` | string | no | `"unknown_message_type"`, `"invalid_json"`, `"json_object_required"`, `"text_json_required"`, `"invalid_frame"` / `"invalid_frames"` (not a string / not a list), `"too_many_frames"`. Non-fatal; the socket stays open. Over the per-participant message or frame budget the server sends `"rate_limit_exceeded"` / `"frame_rate_limit_exceeded"` and closes 1008; a message over `MAX_WS_MESSAGE_BYTES` closes 1009. |
 
 ### `room_snapshot`
 

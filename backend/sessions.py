@@ -15,9 +15,14 @@ It does not know about MediaPipe/face_recognition/HTTP — callers (api/main.py)
 decode frames and call cv_engine/ml_signals, then hand this module plain
 landmarks-present flags, timestamps, and encodings.
 """
+import math
 import random
+import threading
 import time
 from uuid import uuid4
+
+from validators.behavioralFeatures import BehavioralFeatureExtractor
+from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 
 SESSION_TIMEOUT_SECONDS = 600
 CONTINUITY_GAP_MS = 4000
@@ -106,11 +111,19 @@ def create_session(phone=None, prompt_count=3):
     session_id = uuid4().hex
 
     session = {
+        "session_id": session_id,
         "phone": phone,
         "prompts": selected,
         "created": time.time(),
         "monitor_encodings": [],
+        # Behavioural measurements (advisory only; never a verdict input).
+        "behavioral_observations": [],
+        "behavioral_attempts": {},
+        "behavioral_seen_frame_ids": set(),
+        "behavioral_seen_frame_hashes": set(),
+        "behavioral_lock": threading.RLock(),
         "prompt_results": [],
+        "prompt_results_by_index": [None] * prompt_count,
         "reveal_params": [None] * prompt_count,
         "last_monitor_ts": None,
         "continuity_broken": False,
@@ -118,6 +131,192 @@ def create_session(phone=None, prompt_count=3):
     }
     SESSIONS[session_id] = session
     return session_id, session
+
+
+def begin_behavioral_attempt(session, session_id, prompt_index, attempt_number=None):
+    """Return a feature tracker and metrics scoped to one prompt attempt."""
+    with session["behavioral_lock"]:
+        attempts = session.setdefault("behavioral_attempts", {})
+        if any(
+            index == prompt_index and not attempt.get("closed")
+            for (index, _number), attempt in attempts.items()
+        ):
+            raise ValueError("attempt_in_progress")
+        existing_numbers = [
+            number for index, number in attempts if index == prompt_index
+        ]
+        latest_number = max(existing_numbers, default=0)
+
+        if attempt_number is None:
+            attempt_number = latest_number + 1
+        if type(attempt_number) is not int or attempt_number < 1:
+            raise ValueError("invalid_attempt_number")
+
+        key = (prompt_index, attempt_number)
+        if key in attempts:
+            raise ValueError("duplicate_attempt")
+        if attempt_number != latest_number + 1:
+            raise ValueError("invalid_attempt_number")
+
+        attempt = {
+            "session_id": session_id,
+            "prompt_index": prompt_index,
+            "prompt_id": session["prompts"][prompt_index],
+            "attempt_number": attempt_number,
+            "extractor": BehavioralFeatureExtractor(),
+            "observations": [],
+            "total_received_frames": 0,
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "duplicate_frames": 0,
+            "observation_duration_ms": 0.0,
+            "completed_blink_cycles": 0,
+            "frame_quality_rejection_reasons": {},
+            "last_valid_timestamp_ms": None,
+            "closed": False,
+        }
+        attempts[key] = attempt
+        return attempt
+
+
+def next_behavioral_attempt_number(session, prompt_index):
+    with session["behavioral_lock"]:
+        attempts = session.get("behavioral_attempts", {})
+        existing_numbers = [
+            number for index, number in attempts if index == prompt_index
+        ]
+        return max(existing_numbers, default=0) + 1
+
+
+def record_behavioral_frame(
+    session,
+    attempt,
+    frame_id,
+    frame_sequence_index,
+    frame_hash,
+    landmarks,
+    monotonic_timestamp_ms,
+):
+    """Record one frame under the session-local behavioral lock."""
+    with session["behavioral_lock"]:
+        attempt["total_received_frames"] += 1
+        seen_frame_ids = session["behavioral_seen_frame_ids"]
+        seen_frame_hashes = session["behavioral_seen_frame_hashes"]
+
+        duplicate_reason = None
+        if frame_id in seen_frame_ids:
+            duplicate_reason = "duplicate_frame_id"
+        elif frame_hash is not None and frame_hash in seen_frame_hashes:
+            duplicate_reason = "duplicate_frame_content"
+
+        if duplicate_reason is not None:
+            seen_frame_ids.add(frame_id)
+            attempt["duplicate_frames"] += 1
+            features = BehavioralFeatureExtractor._empty_observation(
+                monotonic_timestamp_ms,
+                {"valid": False, "reasons": (duplicate_reason,)},
+            )
+            frame_quality_status = "duplicate"
+        elif attempt["closed"]:
+            attempt["invalid_frames"] += 1
+            attempt["last_valid_timestamp_ms"] = None
+            features = BehavioralFeatureExtractor._empty_observation(
+                monotonic_timestamp_ms,
+                {"valid": False, "reasons": ("attempt_closed",)},
+            )
+            frame_quality_status = "invalid"
+        else:
+            seen_frame_ids.add(frame_id)
+            if frame_hash is not None:
+                seen_frame_hashes.add(frame_hash)
+
+            features = attempt["extractor"].process(
+                landmarks, monotonic_timestamp_ms
+            )
+            quality = features["quality"]
+            if quality["valid"]:
+                attempt["valid_frames"] += 1
+                timestamp = features["timestamp_ms"]
+                previous_timestamp = attempt["last_valid_timestamp_ms"]
+                if previous_timestamp is not None:
+                    delta = timestamp - previous_timestamp
+                    if 0 < delta <= attempt["extractor"].max_frame_gap_ms:
+                        attempt["observation_duration_ms"] += delta
+                attempt["last_valid_timestamp_ms"] = timestamp
+                if features["blink_event"] is not None:
+                    attempt["completed_blink_cycles"] += 1
+                frame_quality_status = "valid"
+            else:
+                attempt["invalid_frames"] += 1
+                attempt["last_valid_timestamp_ms"] = None
+                frame_quality_status = "invalid"
+
+        quality = features["quality"]
+        rejection_reasons = attempt["frame_quality_rejection_reasons"]
+        if not quality["valid"]:
+            for reason in quality["reasons"]:
+                rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
+
+        try:
+            timestamp = float(monotonic_timestamp_ms)
+            if not math.isfinite(timestamp):
+                timestamp = None
+        except (TypeError, ValueError, OverflowError):
+            timestamp = None
+
+        observation = {
+            **features,
+            "session_id": attempt["session_id"],
+            "prompt_index": attempt["prompt_index"],
+            "prompt_id": attempt["prompt_id"],
+            "attempt_number": attempt["attempt_number"],
+            "frame_sequence_index": frame_sequence_index,
+            "monotonic_timestamp_ms": timestamp,
+            "frame_quality_status": frame_quality_status,
+        }
+        attempt["observations"].append(observation)
+        session.setdefault("behavioral_observations", []).append(observation)
+        return observation
+
+
+def close_behavioral_attempt(session, attempt):
+    with session["behavioral_lock"]:
+        attempt["closed"] = True
+
+
+def ensure_live_behavioral_accumulator(call_session):
+    """Return the one in-memory accumulator owned by this call session."""
+    with call_session.setdefault("_live_behavioral_lock", threading.RLock()):
+        accumulator = call_session.get("live_behavioral_accumulator")
+        if accumulator is None:
+            accumulator = LiveBehavioralAccumulator()
+            call_session["live_behavioral_accumulator"] = accumulator
+        return accumulator
+
+
+def process_live_behavioral_frame(
+    call_session,
+    landmarks,
+    monotonic_timestamp_ms,
+    frame_id=None,
+    frame_sequence_index=None,
+    frame_hash=None,
+):
+    """Process a live frame without storing it or changing call state."""
+    accumulator = ensure_live_behavioral_accumulator(call_session)
+    return accumulator.process(
+        landmarks,
+        monotonic_timestamp_ms,
+        frame_id=frame_id,
+        frame_sequence_index=frame_sequence_index,
+        frame_hash=frame_hash,
+    )
+
+
+def snapshot_live_behavioral(call_session):
+    """Return Phase 2F.1 live_features and quality snapshot data."""
+    accumulator = ensure_live_behavioral_accumulator(call_session)
+    return accumulator.snapshot()
 
 
 def get_session(session_id):
@@ -206,14 +405,20 @@ def check_identity_consistency(session):
         session["identity_inconsistent"] = True
 
 
-def record_prompt_result(session, prompt, ok, reaction_ms=None):
+def record_prompt_result(session, prompt, ok, reaction_ms=None,
+                         prompt_index=None, attempt_number=None):
     if session is None:
         return
-    session["prompt_results"].append({
+    result = {
         "prompt": prompt,
         "ok": ok,
         "reaction_ms": reaction_ms,
-    })
+        "attempt_number": attempt_number,
+    }
+    session["prompt_results"].append(result)
+    by_index = session.get("prompt_results_by_index")
+    if prompt_index is not None and by_index is not None and 0 <= prompt_index < len(by_index):
+        by_index[prompt_index] = result
 
 
 def is_last_prompt(session, prompt_index):
