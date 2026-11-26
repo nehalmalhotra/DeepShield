@@ -9,6 +9,7 @@ from collections import namedtuple
 
 import cv2
 import mediapipe as mp
+import numpy as np
 
 from validators.livenessEngine import LivenessEngine
 
@@ -39,10 +40,19 @@ _face_mesh = mp.solutions.face_mesh.FaceMesh(
 )
 _face_mesh_lock = threading.Lock()
 
-# Single shared engine instance — validate_prompt() resets all of its
-# per-call state (self.reset()) at the top of every call, so reuse across
-# calls/threads is safe.
+# Hand inference is stateless across frames so one locked processor can be
+# safely shared without carrying tracking state between call sessions.
+_hands = mp.solutions.hands.Hands(
+    static_image_mode=True,
+    max_num_hands=2,
+    min_detection_confidence=0.5,
+)
+_hands_lock = threading.Lock()
+
+# The engine mutates per-call state; serialize calls to prevent concurrent
+# prompt attempts from corrupting one another.
 _liveness_engine = LivenessEngine()
+_liveness_engine_lock = threading.Lock()
 
 
 def extract_landmarks(frame_bgr):
@@ -67,6 +77,37 @@ def extract_landmarks(frame_bgr):
     return [Point(lm.x, lm.y, lm.z) for lm in raw_landmarks]
 
 
+def extract_hand_landmarks(frame_bgr):
+    """Return up to two hands as lists of normalized Point landmarks."""
+    if frame_bgr is None:
+        return []
+
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    with _hands_lock:
+        results = _hands.process(rgb)
+    if not results.multi_hand_landmarks:
+        return []
+    return [
+        [Point(lm.x, lm.y, lm.z) for lm in hand.landmark]
+        for hand in results.multi_hand_landmarks
+    ]
+
+
+def occlusion_frame_quality(frame_bgr):
+    """Reject clearly unusable lighting before evaluating hand/face overlap."""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    mean_luminance = float(np.mean(gray))
+    luminance_spread = float(np.std(gray))
+    return (
+        np.isfinite(mean_luminance)
+        and np.isfinite(luminance_spread)
+        and 20.0 <= mean_luminance <= 238.0
+        and luminance_spread >= 5.0
+    )
+
+
 def validate_prompt(prompt_key, landmarks_sequence, timestamps=None):
     """Check whether the facial action(s) named by prompt_key were actually
     performed across landmarks_sequence (one frame's Point list per entry,
@@ -80,7 +121,10 @@ def validate_prompt(prompt_key, landmarks_sequence, timestamps=None):
     checks (smile/eyebrows/mouth) are only judged on roughly frontal frames.
     See validators/ for the implementation.
     """
-    return _liveness_engine.validate_prompt(prompt_key, landmarks_sequence, timestamps)
+    with _liveness_engine_lock:
+        return _liveness_engine.validate_prompt(
+            prompt_key, landmarks_sequence, timestamps
+        )
 
 
 # ════════════════════════════════════════════════════════════════════════════

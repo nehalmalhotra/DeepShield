@@ -2,6 +2,9 @@ import math
 
 from validators.thresholds import BLINK_EAR_THRESHOLD, FRONTAL_YAW_MAX
 
+LEFT_EYE_EAR_POINTS = (33, 160, 158, 133, 153, 144)
+RIGHT_EYE_EAR_POINTS = (362, 385, 387, 263, 373, 380)
+
 LM = {
     "LEFT_EYE_TOP": 159,
     "LEFT_EYE_BOT": 145,
@@ -29,7 +32,7 @@ LM = {
 
 
 def getEAR(lm):
-
+    """Return the legacy vertical eye-gap signal used by liveness decisions."""
     leftV = abs(
         lm[LM["LEFT_EYE_TOP"]].y -
         lm[LM["LEFT_EYE_BOT"]].y
@@ -41,6 +44,33 @@ def getEAR(lm):
     )
 
     return (leftV + rightV) / 2
+
+
+def _point_distance(lm, first_idx, second_idx):
+    first, second = lm[first_idx], lm[second_idx]
+    return math.hypot(first.x - second.x, first.y - second.y)
+
+
+def _eye_aspect_ratio(lm, eye_points):
+    outer, upper_outer, upper_inner, inner, lower_inner, lower_outer = eye_points
+    horizontal = _point_distance(lm, outer, inner)
+    if horizontal <= 0:
+        raise ValueError("eye_width_must_be_positive")
+
+    vertical_outer = _point_distance(lm, upper_outer, lower_outer)
+    vertical_inner = _point_distance(lm, upper_inner, lower_inner)
+    return (vertical_outer + vertical_inner) / (2.0 * horizontal)
+
+
+def getNormalizedEAR(lm):
+    """Compute standard six-point EAR, normalized by each eye's width.
+
+    This feature-extraction helper is deliberately separate from getEAR(),
+    whose vertical-gap units are still used by existing liveness thresholds.
+    """
+    left_ear = _eye_aspect_ratio(lm, LEFT_EYE_EAR_POINTS)
+    right_ear = _eye_aspect_ratio(lm, RIGHT_EYE_EAR_POINTS)
+    return (left_ear + right_ear) / 2.0
 
 
 def getMAR(lm):
@@ -105,6 +135,27 @@ def getPitch(lm):
     return (
         lm[LM["NOSE_TIP"]].y - mid
     ) / height
+
+
+def getRoll(lm):
+    """Return eye-line roll in degrees; positive slopes down to image-right."""
+    image_left_eye_x = (
+        lm[LEFT_EYE_EAR_POINTS[0]].x + lm[LEFT_EYE_EAR_POINTS[3]].x
+    ) / 2.0
+    image_left_eye_y = (
+        lm[LEFT_EYE_EAR_POINTS[0]].y + lm[LEFT_EYE_EAR_POINTS[3]].y
+    ) / 2.0
+    image_right_eye_x = (
+        lm[RIGHT_EYE_EAR_POINTS[0]].x + lm[RIGHT_EYE_EAR_POINTS[3]].x
+    ) / 2.0
+    image_right_eye_y = (
+        lm[RIGHT_EYE_EAR_POINTS[0]].y + lm[RIGHT_EYE_EAR_POINTS[3]].y
+    ) / 2.0
+
+    return math.degrees(math.atan2(
+        image_right_eye_y - image_left_eye_y,
+        image_right_eye_x - image_left_eye_x,
+    ))
 
 
 def getEyebrowRaise(lm):
@@ -193,22 +244,81 @@ class BlinkCycleDetector:
     STATE_OPEN = "open"
     STATE_CLOSED = "closed"
 
-    def __init__(self, threshold=BLINK_EAR_THRESHOLD):
+    STATE_UNKNOWN = "unknown"
+
+    def __init__(
+        self,
+        threshold=BLINK_EAR_THRESHOLD,
+        *,
+        closed_threshold=None,
+        open_threshold=None,
+        require_initial_open=False,
+    ):
         self.threshold = threshold
-        self.state = self.STATE_OPEN
+        self.closed_threshold = (
+            threshold if closed_threshold is None else float(closed_threshold)
+        )
+        self.open_threshold = (
+            threshold if open_threshold is None else float(open_threshold)
+        )
+        if (
+            not math.isfinite(self.closed_threshold)
+            or not math.isfinite(self.open_threshold)
+            or self.closed_threshold < 0
+            or self.open_threshold < self.closed_threshold
+        ):
+            raise ValueError("invalid_blink_thresholds")
+        self.require_initial_open = require_initial_open
+        self.reset()
 
     def reset(self):
-        self.state = self.STATE_OPEN
+        self.state = (
+            self.STATE_UNKNOWN if self.require_initial_open else self.STATE_OPEN
+        )
+        self.closed_at_ms = None
+        self.last_blink_end_ms = None
+        self.last_event = None
 
-    def feed(self, ear):
+    def feed(self, ear, timestamp_ms=None):
         """Feed the next frame's EAR. Returns True exactly on the frame
         that completes a full blink cycle (the reopening)."""
-        if self.state == self.STATE_OPEN and ear < self.threshold:
-            self.state = self.STATE_CLOSED
+        self.last_event = None
+        try:
+            ear = float(ear)
+        except (TypeError, ValueError, OverflowError):
+            self.reset()
+            return False
+        if not math.isfinite(ear):
+            self.reset()
             return False
 
-        if self.state == self.STATE_CLOSED and ear >= self.threshold:
+        if self.state == self.STATE_UNKNOWN:
+            if ear >= self.open_threshold:
+                self.state = self.STATE_OPEN
+            return False
+
+        if self.state == self.STATE_OPEN and ear < self.closed_threshold:
+            self.state = self.STATE_CLOSED
+            self.closed_at_ms = timestamp_ms
+            return False
+
+        if self.state == self.STATE_CLOSED and ear >= self.open_threshold:
             self.state = self.STATE_OPEN
+            interval_ms = None
+            duration_ms = None
+            if timestamp_ms is not None:
+                if self.closed_at_ms is not None:
+                    duration_ms = timestamp_ms - self.closed_at_ms
+                if self.last_blink_end_ms is not None:
+                    interval_ms = timestamp_ms - self.last_blink_end_ms
+                self.last_blink_end_ms = timestamp_ms
+            self.last_event = {
+                "start_ms": self.closed_at_ms,
+                "end_ms": timestamp_ms,
+                "duration_ms": duration_ms,
+                "inter_blink_interval_ms": interval_ms,
+            }
+            self.closed_at_ms = None
             return True
 
         return False

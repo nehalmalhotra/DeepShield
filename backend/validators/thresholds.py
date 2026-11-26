@@ -1,3 +1,20 @@
+import logging
+import os
+
+
+LIVENESS_TEST_MODE = os.getenv("LIVENESS_TEST_MODE", "false").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+if LIVENESS_TEST_MODE:
+    if os.getenv("APP_ENV", "").strip().lower() != "development":
+        raise RuntimeError(
+            "LIVENESS_TEST_MODE is only allowed when APP_ENV=development"
+        )
+    logging.getLogger("deepshield.liveness").warning(
+        "LIVENESS_TEST_MODE is enabled: action-prompt checks are relaxed; "
+        "do not use this mode with real users"
+    )
+
 # ── Shared tunable constants (calibrate these against real cameras via
 # DEBUG_METRICS, not the per-action THRESHOLDS entries below) ──────────────
 
@@ -205,3 +222,26 @@ THRESHOLDS = {
         "duration": 4000,
     },
 }
+
+if LIVENESS_TEST_MODE:
+    SMILE_RATIO_DELTA = 0.025
+    FRONTAL_YAW_MAX = 0.22
+    BLINK_EAR_THRESHOLD = 0.025
+
+    for prompt_thresholds in THRESHOLDS.values():
+        if "ear" in prompt_thresholds:
+            prompt_thresholds["ear"] = 0.025
+        if "opening" in prompt_thresholds:
+            prompt_thresholds["opening"] = 0.018
+        if "yaw" in prompt_thresholds:
+            prompt_thresholds["yaw"] *= 0.6
+        if "pitch" in prompt_thresholds:
+            prompt_thresholds["pitch"] = 0.04
+        if "raise" in prompt_thresholds:
+            prompt_thresholds["raise"] = 0.025
+        if "frames" in prompt_thresholds:
+            prompt_thresholds["frames"] = 1
+        if "sizeIncrease" in prompt_thresholds:
+            prompt_thresholds["sizeIncrease"] = 0.10
+        if "minBlinks" in prompt_thresholds:
+            prompt_thresholds["minBlinks"] = 3
