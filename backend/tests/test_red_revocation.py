@@ -7,7 +7,10 @@ Recovery is a fresh /call/join-verify: a new gaze gate, a new token, a new
 tracker at green -- and re-joining the room the old token was in replaces
 that member's entry instead of adding a second one.
 """
+from datetime import datetime, timezone
+
 import pytest
+import numpy as np
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -15,6 +18,7 @@ import api.main as main
 import rooms
 import sessions
 from auth_jwt import issue_token
+from test_support import VALID_JPEG_DATA_URL
 
 PHONE = "9876543210"
 
@@ -38,7 +42,22 @@ def client():
 def _seed_enrolled_user(phone=PHONE, name="Alice", member_id="mid-red"):
     """One users_collection record with a known member_id, so a hand-built
     call token and a real /call/join-verify resolve to the SAME member."""
-    fields = {"name": name, "face_encoding": [0.1] * 128, "member_id": member_id}
+    now = datetime.now(timezone.utc)
+    fields = {
+        "name": name,
+        "face_encoding": [0.1] * 128,
+        "member_id": member_id,
+        "identity_verification": {
+            "status": "verified",
+            "checks_passed": 3,
+            "checks_required": 3,
+            "verified_at": now,
+        },
+        "enrollment_consent": {
+            "version": main.ENROLLMENT_CONSENT_VERSION,
+            "consented_at": now,
+        },
+    }
     if main.users_collection.find_one({"phone": phone}) is None:
         main.users_collection.insert_one({"phone": phone, **fields})
     else:
@@ -72,7 +91,7 @@ def _drive_to_red(client, token):
             opening = websocket.receive_json()
         assert opening["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.3})
         assert websocket.receive_json()["state"] == "red"
 
         with pytest.raises(WebSocketDisconnect) as exc_info:
@@ -122,7 +141,7 @@ def test_room_routes_treat_a_revoked_token_as_unauthorized(client):
     assert joined.json() == {"detail": "invalid_call_token"}
 
 
-def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
+def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, monkeypatch):
     _seed_enrolled_user()
     token = _call_token()
     room_id = client.post(
@@ -134,12 +153,18 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client):
     # Recovery: a brand-new gaze gate + join-verify mints a fresh token.
     gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=2)
     for i in range(2):
+        sessions.reveal_gaze(gaze_session_id, i)
         sessions.record_gaze_result(gaze_session, i, True)
+    monkeypatch.setattr(
+        main, "_decode_frame",
+        lambda _data: np.zeros((8, 8, 3), dtype=np.uint8),
+    )
+    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
 
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {issue_token(PHONE, 'Alice')}"},
-        json={"frames": [], "gaze_session_id": gaze_session_id},
+        json={"frames": ["fresh-join-frame"], "gaze_session_id": gaze_session_id},
     )
     new_token = response.json()["call_token"]
 

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
+from test_support import VALID_JPEG_DATA_URL
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +47,7 @@ def _call_token(token="trust-test-token"):
 def _drive_to_challenge(websocket):
     """Green -> yellow, so a challenge is outstanding."""
     assert websocket.receive_json()["state"] == "green"
-    websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+    websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
     assert websocket.receive_json()["state"] == "yellow"
     assert websocket.receive_json()["type"] == "challenge"
 
@@ -65,7 +66,7 @@ def test_passed_is_ignored_when_the_debug_gate_is_off(client, monkeypatch):
             main.ml_signals, "score_frame",
             lambda frame, baseline=None: {"score": 0.7, "signals": None},
         )
-        websocket.send_json({"type": "frame", "frame": ""})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
         assert websocket.receive_json()["state"] == "yellow"
         assert websocket.receive_json()["type"] == "challenge"
 
@@ -97,7 +98,7 @@ def test_empty_frames_fail_when_the_debug_gate_is_off(client, monkeypatch):
             main.ml_signals, "score_frame",
             lambda frame, baseline=None: {"score": 0.7, "signals": None},
         )
-        websocket.send_json({"type": "frame", "frame": ""})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
         assert websocket.receive_json()["state"] == "yellow"
         assert websocket.receive_json()["type"] == "challenge"
 

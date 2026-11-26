@@ -1,4 +1,4 @@
-import random
+import secrets
 import time
 
 otp_store = {}
@@ -8,7 +8,7 @@ OTP_MAX_ATTEMPTS = 3
 
 def generate_otp(phone, name=None):
     now = time.time()
-    otp = str(random.randint(100000, 999999))
+    otp = str(secrets.randbelow(900000) + 100000)
     otp_store[phone] = {
         "otp": otp,
         "name": name,
@@ -16,7 +16,6 @@ def generate_otp(phone, name=None):
         "expires_at": now + OTP_TTL_SECONDS,
         "attempts": 0,
     }
-    print("OTP (for testing):", otp)  # console me dikhega
     return otp
 
 def verify_otp(phone, otp):

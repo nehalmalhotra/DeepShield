@@ -5,6 +5,9 @@ check_gaze_at_target() are already covered in test_gaze.py and untouched
 by Section 2 — not re-tested here.
 """
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -156,6 +159,34 @@ def test_validate_prompt_eyes_dip_without_reopening_does_not_count_as_blink():
         seq.append(_frame({**EYE_CLOSED, **NEUTRAL_POSE})); ts.append(t); t += 150
 
     assert cv_engine.validate_prompt("blink_nod", seq, ts) is False
+
+
+def test_validate_prompt_serializes_shared_engine_state(monkeypatch):
+    active_calls = 0
+    max_active_calls = 0
+    state_lock = threading.Lock()
+
+    def concurrent_validation(*_args):
+        nonlocal active_calls, max_active_calls
+        with state_lock:
+            active_calls += 1
+            max_active_calls = max(max_active_calls, active_calls)
+        time.sleep(0.03)
+        with state_lock:
+            active_calls -= 1
+        return False
+
+    monkeypatch.setattr(
+        cv_engine._liveness_engine, "validate_prompt", concurrent_validation
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda _index: cv_engine.validate_prompt("blink_nod", [], []),
+            range(2),
+        ))
+
+    assert results == [False, False]
+    assert max_active_calls == 1
 
 
 # ── Optional: gaze end to end through the REAL extract_landmarks() seam ─────

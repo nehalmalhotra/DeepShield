@@ -144,6 +144,15 @@ def test_reveal_gaze_returns_valid_pool_positions_and_records_them():
         assert result["revealed_at"] is not None
         # verification checks against exactly this stored value
         assert session["last_revealed_target"][i] == (result["x"], result["y"])
+        sessions.record_gaze_result(session, i, True)
+
+
+def test_reveal_gaze_requires_previous_dots_to_pass():
+    session_id, _ = sessions.create_gaze_session(phone="9876543210", dot_count=2)
+
+    result = sessions.reveal_gaze(session_id, 1)
+
+    assert result["error"] == "challenge_order_required"
 
 
 def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():

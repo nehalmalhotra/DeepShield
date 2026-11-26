@@ -81,12 +81,41 @@ def test_continuity_flags_large_gap():
     assert session["continuity_broken"] is True
 
 
+def test_continuity_flags_large_gap_between_monitor_heartbeats():
+    _, session = _fresh_session()
+    sessions.check_monitor_continuity(session, [0], [True])
+    sessions.check_monitor_continuity(session, [4001], [True])
+
+    assert session["continuity_broken"] is True
+
+
 def test_continuity_flags_consecutive_no_face():
     _, session = _fresh_session()
     timestamps = [0, 100, 200, 300]
     present = [True, False, False, False]
     sessions.check_monitor_continuity(session, timestamps, present)
     assert session["continuity_broken"] is True
+
+
+def test_continuity_tracks_no_face_streak_across_batches():
+    _, session = _fresh_session()
+    sessions.check_monitor_continuity(session, [0], [False])
+    sessions.check_monitor_continuity(session, [1000], [False])
+    assert session["continuity_broken"] is False
+
+    sessions.check_monitor_continuity(session, [2000], [False])
+    assert session["continuity_broken"] is True
+
+
+def test_continuity_resets_no_face_streak_after_face_returns():
+    _, session = _fresh_session()
+    sessions.check_monitor_continuity(session, [0], [False])
+    sessions.check_monitor_continuity(session, [1000], [False])
+    sessions.check_monitor_continuity(session, [2000], [True])
+    sessions.check_monitor_continuity(session, [3000], [False])
+
+    assert session["continuity_broken"] is False
+    assert session["monitor_consecutive_no_face"] == 1
 
 
 def test_continuity_ok_for_clean_stream():

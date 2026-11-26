@@ -1,6 +1,7 @@
 import { useLocation, useNavigate } from "react-router-dom";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import NavBar from "../components/NavBar";
+import { jwtHeaders } from "../utils/callApi";
 
 const styles = `
   @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
@@ -116,23 +117,54 @@ export default function ProfilePage() {
   const phone = localStorage.getItem("ds_phone") || "";
   const token = localStorage.getItem("ds_token") || "";
 
-  // Get verification results from router state. `total` and `passed` are
-  // derived from promptResults itself — not taken from separate
-  // state.total/state.passed fields — so the "N / M passed" count and the
-  // rendered list can never disagree: every prompt in promptResults gets
-  // a ✓/✗ row, and the count is just how many of those rows are ok===true.
   const state = location.state || {};
   const promptResults = state.prompts || [];
-  const total = promptResults.length;
-  const passed = promptResults.filter(r => r.ok).length;
-  const allPassed = total > 0 && passed === total;
   const sessionInfo = state.session || null;
+  const [profile, setProfile] = useState(null);
+  const [profileLoading, setProfileLoading] = useState(true);
+  const [profileError, setProfileError] = useState("");
 
   useEffect(() => {
     if (!name || !phone || !token) {
-      navigate("/login");
+      navigate("/login", { replace: true });
+      return undefined;
     }
+
+    let active = true;
+    const loadProfile = async () => {
+      try {
+        const response = await fetch("/profile", { headers: jwtHeaders() });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(result.detail || `Profile request failed (${response.status})`);
+        }
+        if (active) setProfile(result);
+      } catch (error) {
+        if (active) {
+          setProfileError(error instanceof Error ? error.message : "Could not load profile status");
+        }
+      } finally {
+        if (active) setProfileLoading(false);
+      }
+    };
+
+    loadProfile();
+    return () => {
+      active = false;
+    };
   }, [name, phone, token, navigate]);
+
+  const identity = profile?.identity_verification;
+  const identityVerified = identity?.status === "verified";
+  const identityCallEligible = identity?.call_eligible === true;
+  const baseline = profile?.behavioral_baseline;
+  const gaze = profile?.gaze_verification;
+  const baselineLabel = {
+    established: "Established",
+    provisional: "Provisional",
+    not_started: "Not started",
+    unavailable: "Unavailable",
+  }[baseline?.status] || "Unavailable";
 
   const handleLogout = () => {
     localStorage.removeItem("ds_user");
@@ -159,17 +191,37 @@ export default function ProfilePage() {
             <div className="user-id">{maskPhone(phone)}</div>
           </div>
 
-          {/* Verification status */}
+          {/* Identity verification status */}
           <div className="status-card">
             <div className="status-header">
-              <div className={`status-dot ${allPassed ? "green" : "amber"}`} />
-              <div className={`status-label ${allPassed ? "green" : "amber"}`}>
-                {allPassed ? "Verified" : "Verification incomplete"}
+              <div className={`status-dot ${identityVerified ? "green" : "amber"}`} />
+              <div className={`status-label ${identityVerified ? "green" : "amber"}`}>
+                {profileLoading
+                  ? "Loading identity status"
+                  : identityVerified
+                    ? "Identity verified"
+                    : "Identity verification incomplete"}
               </div>
             </div>
-            {total > 0 && (
+            {profileError && (
+              <div className="status-score" role="alert">
+                Could not load verification status: {profileError}
+              </div>
+            )}
+            {identity && (
+              <div className="status-score">
+                {identity.checks_passed} / {identity.checks_required} identity checks passed
+              </div>
+            )}
+            {identity?.development_partial_access && (
+              <div className="status-score" role="status">
+                Development-only call access is enabled after {identity.call_checks_required} of {identity.checks_required} checks;
+                identity remains incomplete until all checks pass.
+              </div>
+            )}
+            {promptResults.length > 0 && (
               <>
-                <div className="status-score">{passed} / {total} checks passed</div>
+                <div className="status-score">Latest enrollment attempt</div>
                 <ul className="prompt-list">
                   {promptResults.map((r, i) => (
                     <li key={i}>
@@ -182,8 +234,8 @@ export default function ProfilePage() {
                 </ul>
               </>
             )}
-            {total === 0 && (
-              <div className="status-score">No verification data available</div>
+            {!profileLoading && !profileError && !identity && (
+              <div className="status-score">Identity status is unavailable.</div>
             )}
             {sessionInfo && (
               <div style={{
@@ -191,19 +243,53 @@ export default function ProfilePage() {
                 fontSize: 13, letterSpacing: ".03em"
               }}>
                 {sessionInfo.continuity_ok && sessionInfo.identity_consistent ? (
-                  <span style={{ color: "var(--green)" }}>Session integrity: OK</span>
+                  <span style={{ color: "var(--green)" }}>Latest attempt integrity: OK</span>
                 ) : (
-                  <span style={{ color: "var(--red)" }}>Session integrity: FAILED (possible replay)</span>
+                  <span style={{ color: "var(--red)" }}>Latest attempt integrity: FAILED (possible replay)</span>
                 )}
               </div>
             )}
+          </div>
+
+          {/* Gaze verification is performed for each call. */}
+          <div className="status-card">
+            <div className="status-header">
+              <div className="status-dot amber" />
+              <div className="status-label amber">Gaze verification</div>
+            </div>
+            <div className="status-score">
+              {gaze?.required_dots ?? 2} gaze checks are required for every call.
+              Completion is evaluated when joining.
+            </div>
+          </div>
+
+          {/* Behavioral baseline status is independent of identity eligibility. */}
+          <div className="status-card">
+            <div className="status-header">
+              <div className={`status-dot ${baseline?.status === "established" ? "green" : "amber"}`} />
+              <div className={`status-label ${baseline?.status === "established" ? "green" : "amber"}`}>
+                Behavioral baseline: {profileLoading ? "Loading" : baselineLabel}
+              </div>
+            </div>
+            {baseline && (
+              <div className="status-score">
+                {baseline.eligible_sessions} / {baseline.required_sessions} eligible sessions
+              </div>
+            )}
+            <div className="status-score">
+              This status is separate from identity verification and does not by itself block joining a call.
+            </div>
           </div>
 
           {/* Actions */}
           <button className="action-btn" onClick={() => navigate("/verify")}>
             Redo verification
           </button>
-          <button className="action-btn" onClick={() => navigate("/call/join")}>
+          <button
+            className={`action-btn${identityCallEligible && !profileLoading ? "" : " disabled"}`}
+            onClick={() => navigate("/call/join")}
+            disabled={!identityCallEligible || profileLoading || Boolean(profileError)}
+          >
             Join a call
           </button>
           <button className="action-btn disabled" disabled>

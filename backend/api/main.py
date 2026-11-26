@@ -1,48 +1,151 @@
 import base64 as _base64
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+import faulthandler
+import hashlib
 import inspect
+import json
 import logging
+import math
 import os
+import re
+from pathlib import Path
 import random
 import secrets
 import time
-from datetime import datetime
-from typing import List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, List, Optional
 from uuid import uuid4
+
+# Emit Python stacks if a native CV extension terminates the process.
+if not faulthandler.is_enabled():
+    faulthandler.enable(all_threads=True)
 
 import cv2
 import numpy as np
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from livekit import api as livekit_api
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
+from config import APP_ENV, settings
 import cv_engine
 import escalation
 import ml_signals
 import sessions
 import rooms
 from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
+from api.face_utils import FaceEncodingError, validate_face_encoding
 from auth_jwt import TokenError, decode_token, issue_token
-from database.mongo import users_collection
+from database.mongo import (
+    PyMongoError,
+    provisional_evidence_collection,
+    users_collection,
+)
 from escalation import EscalationTracker
 from validators.landmarkUtils import (
     getEAR, getEyebrowRaise, getMouthOpening, getPitch, getSmileRatio, getYaw,
 )
+from validators.behavioralProfile import (
+    BEHAVIORAL_MIN_BASELINE_SESSIONS,
+    BEHAVIORAL_PROFILE_VERSION,
+    build_behavioral_profile,
+)
+from validators.behavioralBaselineLoader import (
+    load_established_behavioral_baseline_from_collection,
+)
+from validators.behavioralRisk import assess_live_behaviour
+from validators.occlusionChallenge import (
+    OCCLUSION_PROMPTS,
+    OcclusionChallengeEvaluator,
+)
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
-
-DEFAULT_JWT_SECRET = "dev-jwt-secret-change-me"
-if os.getenv("APP_ENV", "development") != "development":
-    jwt_secret = os.getenv("JWT_SECRET")
-    if not jwt_secret or jwt_secret == DEFAULT_JWT_SECRET:
-        raise RuntimeError("JWT_SECRET must be configured outside development")
+from security_limits import (
+    MAX_ENCODED_FRAME_BYTES,
+    MAX_ENCODED_FRAME_CHARS,
+    MAX_FRAME_HEIGHT,
+    MAX_FRAME_PIXELS,
+    MAX_FRAME_WIDTH,
+    MAX_FRAMES_PER_REQUEST,
+    MAX_FRAMES_PER_TOKEN_PER_MINUTE,
+    MAX_MESSAGES_PER_TOKEN_PER_MINUTE,
+    MAX_WS_MESSAGE_BYTES,
+    PROVISIONAL_EVIDENCE_TTL_SECONDS,
+    FrameProcessingBusy,
+    RateLimitExceeded,
+    RequestBodyLimitMiddleware,
+    frame_processing_slot,
+    rate_limiter,
+    run_bounded_frame_work,
+)
+from provisional_evidence import (
+    failure_code,
+    list_participant_evidence,
+    mark_session_verified,
+    record_provisional_evidence,
+)
 
 logger = logging.getLogger("deepshield")
+_ENROLLMENT_REQUEST_ID = ContextVar("enrollment_request_id", default="-")
+
+
+@contextmanager
+def _enrollment_stage(stage, **fields):
+    request_id = _ENROLLMENT_REQUEST_ID.get()
+    details = " ".join(f"{key}={value}" for key, value in fields.items())
+    suffix = f" {details}" if details else ""
+    started_at = time.perf_counter()
+    logger.info(
+        "Enrollment stage started id=%s stage=%s%s",
+        request_id,
+        stage,
+        suffix,
+    )
+    try:
+        yield
+    except FaceEncodingError as exc:
+        logger.warning(
+            "Enrollment stage rejected id=%s stage=%s reason=%s "
+            "duration_ms=%.1f%s",
+            request_id,
+            stage,
+            str(exc),
+            (time.perf_counter() - started_at) * 1000,
+            suffix,
+        )
+        raise
+    except Exception:
+        logger.exception(
+            "Enrollment stage failed id=%s stage=%s%s",
+            request_id,
+            stage,
+            suffix,
+        )
+        raise
+    else:
+        logger.info(
+            "Enrollment stage completed id=%s stage=%s duration_ms=%.1f%s",
+            request_id,
+            stage,
+            (time.perf_counter() - started_at) * 1000,
+            suffix,
+        )
 
 app = FastAPI()
+app.add_middleware(RequestBodyLimitMiddleware)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 allowed_origins = [
@@ -61,11 +164,96 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+_ENROLLMENT_DIAGNOSTIC_PATHS = {
+    "/enroll/monitor",
+    "/enroll/verify-prompt",
+}
+
+
+@app.middleware("http")
+async def log_enrollment_request_lifecycle(request: Request, call_next):
+    request_id = request.headers.get("x-request-id", "")
+    if not _REQUEST_ID_PATTERN.fullmatch(request_id):
+        request_id = uuid4().hex
+
+    path = request.url.path
+    is_enrollment_diagnostic = path in _ENROLLMENT_DIAGNOSTIC_PATHS
+    started_at = time.perf_counter()
+    context_token = _ENROLLMENT_REQUEST_ID.set(request_id)
+    if is_enrollment_diagnostic:
+        logger.info(
+            "Enrollment request started id=%s method=%s path=%s",
+            request_id,
+            request.method,
+            path,
+        )
+
+    try:
+        try:
+            response = await call_next(request)
+        except Exception:
+            if is_enrollment_diagnostic:
+                logger.exception(
+                    "Enrollment request raised id=%s method=%s path=%s",
+                    request_id,
+                    request.method,
+                    path,
+                )
+            raise
+    finally:
+        _ENROLLMENT_REQUEST_ID.reset(context_token)
+
+    response.headers["X-Request-ID"] = request_id
+    if is_enrollment_diagnostic:
+        duration_ms = (time.perf_counter() - started_at) * 1000
+        logger.info(
+            "Enrollment request completed id=%s method=%s path=%s "
+            "status=%s duration_ms=%.1f",
+            request_id,
+            request.method,
+            path,
+            response.status_code,
+            duration_ms,
+        )
+    return response
+
 # ── Call tokens (in-memory, for /call/join-verify + /call/monitor) ─────────────
 CALL_TOKENS = {}
 CALL_TOKEN_TTL_SECONDS = 3600
+LIVEKIT_TOKEN_TTL_SECONDS = 300
+JOIN_VERIFY_MAX_FRAMES = 8
+JOIN_FACE_MATCH_THRESHOLD = float(os.getenv(
+    "JOIN_FACE_MATCH_THRESHOLD", str(sessions.IDENTITY_MAX_DISTANCE)
+))
+if not math.isfinite(JOIN_FACE_MATCH_THRESHOLD) or JOIN_FACE_MATCH_THRESHOLD <= 0:
+    raise RuntimeError("JOIN_FACE_MATCH_THRESHOLD must be a finite positive number")
 CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
 CHALLENGE_TIMEOUT_SECONDS = float(os.getenv("CHALLENGE_TIMEOUT_SECONDS", "20"))
+BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS = float(
+    os.getenv("BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS", "5")
+)
+OCCLUSION_CAPTURE_SECONDS = float(os.getenv("OCCLUSION_CAPTURE_SECONDS", "8"))
+OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES = int(
+    os.getenv("OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES", "3")
+)
+OCCLUSION_RELEASE_CONSECUTIVE_FRAMES = int(
+    os.getenv("OCCLUSION_RELEASE_CONSECUTIVE_FRAMES", "2")
+)
+if (
+    not math.isfinite(BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS)
+    or BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS <= 0
+):
+    raise RuntimeError(
+        "BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS must be positive"
+    )
+if (
+    not math.isfinite(OCCLUSION_CAPTURE_SECONDS)
+    or OCCLUSION_CAPTURE_SECONDS <= 0
+    or OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES < 1
+    or OCCLUSION_RELEASE_CONSECUTIVE_FRAMES < 1
+):
+    raise RuntimeError("Occlusion challenge settings must be positive")
 
 
 def _evict_expired_call_tokens():
@@ -78,6 +266,7 @@ def _evict_expired_call_tokens():
         del CALL_TOKENS[token]
 
 DEFAULT_PROMPT_COUNT = 3
+ENROLLMENT_CONSENT_VERSION = "deepshield-enrollment-v1"
 DEFAULT_MAX_DURATION_MS = 6000
 
 # Seconds a client should record for a challenge prompt that the CV engine has
@@ -127,6 +316,162 @@ def challenge_message(prompt_key, started_at=None):
     }
 
 
+def occlusion_challenge_message(challenge, started_at=None):
+    remaining = (
+        CHALLENGE_TIMEOUT_SECONDS
+        if started_at is None
+        else max(0.0, CHALLENGE_TIMEOUT_SECONDS - (time.time() - started_at))
+    )
+    return {
+        "type": "occlusion_challenge",
+        "challenge_id": challenge["challenge_id"],
+        "prompt": challenge["prompt"],
+        "instruction": OCCLUSION_PROMPTS[challenge["prompt"]],
+        "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
+        "duration_seconds": min(OCCLUSION_CAPTURE_SECONDS, CHALLENGE_TIMEOUT_SECONDS),
+        "next_frame_sequence": (
+            1
+            if challenge["last_frame_sequence"] is None
+            else challenge["last_frame_sequence"] + 1
+        ),
+        "remaining_seconds": round(remaining, 3),
+    }
+
+
+def _next_challenge_delay():
+    return CHALLENGE_INTERVAL_SECONDS * random.uniform(0.75, 1.25)
+
+
+def _select_live_challenge_prompt(call_session):
+    """Choose from ordinary and occlusion prompts, forcing one every third issue."""
+    opportunity = call_session.get("challenge_opportunities", 0) + 1
+    call_session["challenge_opportunities"] = opportunity
+    if opportunity % 3 == 0:
+        selected = "occlusion"
+    else:
+        selected = random.choice(sessions.PROMPTS)
+
+    if selected == "occlusion" or selected in OCCLUSION_PROMPTS:
+        alternatives = [
+            prompt for prompt in OCCLUSION_PROMPTS
+            if prompt != call_session.get("last_occlusion_prompt")
+        ] or list(OCCLUSION_PROMPTS)
+        prompt = (
+            random.choice(alternatives)
+            if selected == "occlusion" or selected == call_session.get("last_occlusion_prompt")
+            else selected
+        )
+        call_session["last_occlusion_prompt"] = prompt
+        return prompt
+    return selected
+
+
+def _issue_live_challenge(call_session, tracker):
+    now = time.time()
+    tracker.last_challenge_at = now
+    call_session["next_challenge_at"] = now + _next_challenge_delay()
+    prompt = _select_live_challenge_prompt(call_session)
+    if prompt in OCCLUSION_PROMPTS:
+        challenge = {
+            "challenge_id": secrets.token_urlsafe(18),
+            "prompt": prompt,
+            "started_at": now,
+            "evaluator": OcclusionChallengeEvaluator(
+                prompt,
+                required_frames=OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES,
+                release_frames=OCCLUSION_RELEASE_CONSECUTIVE_FRAMES,
+            ),
+            "frame_ids": set(),
+            "frame_hashes": set(),
+            "last_frame_sequence": None,
+            "last_timestamp_ms": None,
+        }
+        call_session["occlusion_challenge"] = challenge
+        return occlusion_challenge_message(challenge)
+
+    call_session["challenge_prompt"] = prompt
+    call_session["challenge_started_at"] = now
+    return challenge_message(prompt)
+
+
+def _occlusion_frame_metadata(call_session, msg, frame):
+    challenge = call_session.get("occlusion_challenge")
+    if challenge is None or msg.get("challenge_id") != challenge["challenge_id"]:
+        return None, "stale_or_unknown_challenge"
+    frame_id = msg.get("frame_id")
+    sequence = msg.get("frame_sequence")
+    timestamp = msg.get("monotonic_timestamp_ms")
+    if (
+        not isinstance(frame_id, str)
+        or not frame_id
+        or len(frame_id) > 128
+        or type(sequence) is not int
+        or sequence < 0
+        or frame is None
+    ):
+        return challenge, "invalid_frame_metadata"
+    try:
+        timestamp = float(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return challenge, "invalid_frame_metadata"
+    if not math.isfinite(timestamp) or timestamp < 0:
+        return challenge, "invalid_frame_metadata"
+    content_hash = hashlib.sha256(frame.tobytes()).hexdigest()
+    last_sequence = challenge["last_frame_sequence"]
+    last_timestamp = challenge["last_timestamp_ms"]
+    if (
+        frame_id in challenge["frame_ids"]
+        or content_hash in challenge["frame_hashes"]
+        or last_sequence is not None and sequence <= last_sequence
+        or last_timestamp is not None
+        and (timestamp <= last_timestamp or timestamp - last_timestamp > 2000.0)
+    ):
+        return challenge, "replayed_or_out_of_order_frame"
+    if len(challenge["frame_ids"]) >= 120:
+        return challenge, "frame_limit_reached"
+    challenge["frame_ids"].add(frame_id)
+    challenge["frame_hashes"].add(content_hash)
+    challenge["last_frame_sequence"] = sequence
+    challenge["last_timestamp_ms"] = timestamp
+    return challenge, None
+
+
+def _finish_occlusion_challenge(call_session, tracker, timed_out=False):
+    challenge = call_session.get("occlusion_challenge")
+    if challenge is None:
+        return None
+    result = challenge["evaluator"].finish(timed_out=timed_out)
+    call_session["occlusion_challenge"] = None
+    completed = call_session.setdefault("completed_occlusion_challenge_ids", [])
+    completed.append(challenge["challenge_id"])
+    del completed[:-32]
+
+    if result["status"] == "passed" and tracker.state == escalation.YELLOW:
+        tracker.challenge_response(True)
+
+    return {
+        "type": "occlusion_result",
+        "challenge_id": challenge["challenge_id"],
+        "status": (
+            "occlusion_verified"
+            if result["status"] == "passed"
+            else result["status"]
+        ),
+        "reason_code": result["reason_code"],
+        "state": tracker.state,
+    }
+
+
+def _expire_stale_occlusion_challenge(call_session, tracker):
+    challenge = call_session.get("occlusion_challenge")
+    if (
+        challenge is None
+        or time.time() - challenge["started_at"] < CHALLENGE_TIMEOUT_SECONDS
+    ):
+        return None
+    return _finish_occlusion_challenge(call_session, tracker, timed_out=True)
+
+
 # ── Auth dependency ──────────────────────────────────────────────────────────
 def require_auth(authorization: str = Header(None)):
     """Validate the Bearer JWT, return its payload (contains 'phone')."""
@@ -168,18 +513,86 @@ class VerifyOtpRequest(BaseModel):
         return value
 
 
+class EnrollmentConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    consent: StrictBool
+
+
+FramePayload = Annotated[
+    str,
+    StringConstraints(max_length=MAX_ENCODED_FRAME_CHARS),
+]
+
+
 class VerifyPromptRequest(BaseModel):
     session_id: str
     prompt_index: int
-    frames: List[str] = []
-    timestamps: List[float] = []
-    monitor_frames: List[str] = []
-    monitor_timestamps: List[float] = []
+    frames: List[FramePayload] = Field(
+        default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    timestamps: Optional[List[float]] = Field(
+        default=None, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    monotonic_timestamps: Optional[List[float]] = Field(
+        default=None, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    frame_ids: Optional[List[str]] = Field(
+        default=None, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    frame_indices: Optional[List[int]] = Field(
+        default=None, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    attempt_number: Optional[int] = None
+    monitor_frames: List[FramePayload] = Field(
+        default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    monitor_timestamps: List[float] = Field(
+        default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
+    )
     reveal_shown_at: Optional[float] = None
+
+    @model_validator(mode="after")
+    def validate_frame_metadata(self):
+        frame_count = len(self.frames)
+        if self.timestamps and len(self.timestamps) != frame_count:
+            raise ValueError("frame_timestamp_length_mismatch")
+        if (
+            self.monotonic_timestamps is not None
+            and len(self.monotonic_timestamps) != frame_count
+        ):
+            raise ValueError("monotonic_timestamp_length_mismatch")
+        if (self.frame_ids is None) != (self.frame_indices is None):
+            raise ValueError("frame_id_index_pair_required")
+        if self.frame_ids is not None:
+            if len(self.frame_ids) != frame_count:
+                raise ValueError("frame_id_length_mismatch")
+            if any(not frame_id or len(frame_id) > 128 for frame_id in self.frame_ids):
+                raise ValueError("invalid_frame_id")
+            if len(set(self.frame_ids)) != frame_count:
+                raise ValueError("duplicate_frame_id_in_request")
+        if self.frame_indices is not None:
+            if self.frame_indices != list(range(frame_count)):
+                raise ValueError("invalid_frame_sequence")
+        if self.attempt_number is not None and self.attempt_number < 1:
+            raise ValueError("invalid_attempt_number")
+        return self
+
+
+class EnrollmentMonitorFrameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    frame: FramePayload
 
 
 class JoinVerifyRequest(BaseModel):
-    frames: List[str] = []
+    model_config = ConfigDict(extra="forbid")
+
+    frames: List[FramePayload] = Field(
+        default_factory=list, max_length=JOIN_VERIFY_MAX_FRAMES
+    )
     # Session id of a gaze test (see /enroll/gaze-*, dot_count=2 for a call
     # join) that has already been fully revealed + verified. join-verify
     # can't itself run a live multi-round dot reveal inside one POST, so it
@@ -188,23 +601,266 @@ class JoinVerifyRequest(BaseModel):
 
 
 class GazeVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     session_id: str
     index: int
-    frames: List[str] = []
-    timestamps: List[float] = []
+    frames: List[FramePayload] = Field(
+        default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
+    )
+    timestamps: List[float] = Field(
+        default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
+    )
+
+    @model_validator(mode="after")
+    def validate_frame_metadata(self):
+        if self.timestamps and len(self.timestamps) != len(self.frames):
+            raise ValueError("frame_timestamp_length_mismatch")
+        if any(not math.isfinite(timestamp) for timestamp in self.timestamps):
+            raise ValueError("invalid_frame_timestamp")
+        if any(
+            later <= earlier
+            for earlier, later in zip(self.timestamps, self.timestamps[1:])
+        ):
+            raise ValueError("non_monotonic_frame_timestamps")
+        return self
 
 
-# ── Frame decoding helper (not owned by any section — just b64 -> ndarray) ────
-def _decode_frame(dataurl):
-    try:
-        if "," in dataurl:
-            dataurl = dataurl.split(",", 1)[1]
-        img_bytes = _base64.b64decode(dataurl)
-        np_arr = np.frombuffer(img_bytes, np.uint8)
-        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    except Exception as exc:
-        print("Frame decode error:", exc)
+# ── Bounded JPEG/PNG decoding for all image-processing routes ────────────────
+def _encoded_image_dimensions(image_bytes):
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(image_bytes) < 24 or image_bytes[12:16] != b"IHDR":
+            return None
+        width = int.from_bytes(image_bytes[16:20], "big")
+        height = int.from_bytes(image_bytes[20:24], "big")
+        return width, height
+
+    if not image_bytes.startswith(b"\xff\xd8"):
         return None
+
+    start_of_frame_markers = {
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    }
+    offset = 2
+    while offset < len(image_bytes):
+        if image_bytes[offset] != 0xFF:
+            return None
+        while offset < len(image_bytes) and image_bytes[offset] == 0xFF:
+            offset += 1
+        if offset >= len(image_bytes):
+            return None
+        marker = image_bytes[offset]
+        offset += 1
+        if marker in {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}:
+            continue
+        if marker == 0xDA:
+            return None
+        if offset + 2 > len(image_bytes):
+            return None
+        segment_length = int.from_bytes(image_bytes[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(image_bytes):
+            return None
+        if marker in start_of_frame_markers:
+            if segment_length < 7:
+                return None
+            height = int.from_bytes(image_bytes[offset + 3:offset + 5], "big")
+            width = int.from_bytes(image_bytes[offset + 5:offset + 7], "big")
+            return width, height
+        offset += segment_length
+    return None
+
+
+def _decode_frame(dataurl):
+    if not isinstance(dataurl, str) or not dataurl:
+        return None
+    if len(dataurl) > MAX_ENCODED_FRAME_CHARS:
+        logger.warning("Rejected oversized encoded frame payload.")
+        return None
+
+    try:
+        if dataurl.startswith("data:"):
+            header, separator, payload = dataurl.partition(",")
+            if (
+                not separator
+                or ";base64" not in header.lower()
+                or header.lower().split(";", 1)[0]
+                not in {"data:image/jpeg", "data:image/png"}
+            ):
+                return None
+        else:
+            payload = dataurl
+        img_bytes = _base64.b64decode(payload, validate=True)
+        if not img_bytes or len(img_bytes) > MAX_ENCODED_FRAME_BYTES:
+            return None
+        dimensions = _encoded_image_dimensions(img_bytes)
+        if dimensions is None:
+            return None
+        width, height = dimensions
+        if (
+            width < 1
+            or height < 1
+            or width > MAX_FRAME_WIDTH
+            or height > MAX_FRAME_HEIGHT
+            or width * height > MAX_FRAME_PIXELS
+        ):
+            logger.warning("Rejected image frame dimensions outside configured limits.")
+            return None
+        np_arr = np.frombuffer(img_bytes, np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if frame is None or frame.ndim != 3:
+            return None
+        decoded_height, decoded_width = frame.shape[:2]
+        if (
+            decoded_width != width
+            or decoded_height != height
+            or decoded_width * decoded_height > MAX_FRAME_PIXELS
+        ):
+            return None
+        return frame
+    except (ValueError, TypeError, cv2.error):
+        logger.warning("Rejected malformed image frame payload.")
+        return None
+
+
+def _process_monitor_image(dataurl, extract_landmarks):
+    frame = _decode_frame(dataurl)
+    if frame is None:
+        return None, None, None, None
+    landmarks = cv_engine.extract_landmarks(frame) if extract_landmarks else None
+    score = ml_signals.score_frame(frame, baseline=None)
+    frame_hash = None
+    if extract_landmarks:
+        frame_hash = hashlib.sha256(frame.tobytes()).hexdigest()
+    return frame, landmarks, score, frame_hash
+
+
+def _extract_occlusion_signals(frame):
+    return (
+        cv_engine.extract_landmarks(frame),
+        cv_engine.extract_hand_landmarks(frame),
+        cv_engine.occlusion_frame_quality(frame),
+    )
+
+
+def _process_challenge_response_images(dataurls):
+    landmarks_sequence = []
+    for dataurl in dataurls:
+        frame = _decode_frame(dataurl)
+        if frame is None:
+            return None
+        landmarks = cv_engine.extract_landmarks(frame)
+        if landmarks is not None:
+            landmarks_sequence.append(landmarks)
+    return landmarks_sequence
+
+
+def _consume_http_frame_budget(principal, frame_count):
+    if frame_count > MAX_FRAMES_PER_REQUEST:
+        raise HTTPException(status_code=413, detail="too_many_frames")
+    try:
+        rate_limiter.consume(
+            principal,
+            "frames",
+            frame_count,
+            MAX_FRAMES_PER_TOKEN_PER_MINUTE,
+        )
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="frame_rate_limit_exceeded",
+            headers={"Retry-After": "60"},
+        ) from exc
+
+
+@contextmanager
+def _http_frame_processing_slot():
+    try:
+        with frame_processing_slot():
+            yield
+    except FrameProcessingBusy as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="frame_processing_busy",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+
+async def _receive_ws_json(websocket, principal):
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+
+    text = message.get("text")
+    if text is None:
+        await websocket.send_json({"type": "error", "detail": "text_json_required"})
+        return None
+    if len(text) > MAX_WS_MESSAGE_BYTES or len(text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+        await websocket.close(code=1009, reason="message_too_large")
+        raise WebSocketDisconnect(1009)
+
+    try:
+        rate_limiter.consume(
+            principal,
+            "messages",
+            1,
+            MAX_MESSAGES_PER_TOKEN_PER_MINUTE,
+        )
+    except RateLimitExceeded:
+        await websocket.send_json({"type": "error", "detail": "rate_limit_exceeded"})
+        await websocket.close(code=1008, reason="rate_limit_exceeded")
+        raise WebSocketDisconnect(1008)
+
+    def reject_nonstandard_json_constant(value):
+        raise ValueError(f"non-standard JSON constant: {value}")
+
+    try:
+        payload = json.loads(
+            text,
+            parse_constant=reject_nonstandard_json_constant,
+        )
+    except (ValueError, RecursionError):
+        await websocket.send_json({"type": "error", "detail": "invalid_json"})
+        return None
+    if not isinstance(payload, dict):
+        await websocket.send_json({"type": "error", "detail": "json_object_required"})
+        return None
+
+    message_type = payload.get("type")
+    frame_payloads = []
+    if message_type in {"frame", "occlusion_frame"}:
+        frame_payloads = [payload.get("frame")]
+    elif message_type == "challenge_response":
+        frame_payloads = payload.get("frames") or []
+        if not isinstance(frame_payloads, list):
+            await websocket.send_json({"type": "error", "detail": "invalid_frames"})
+            return None
+
+    if len(frame_payloads) > MAX_FRAMES_PER_REQUEST:
+        await websocket.send_json({"type": "error", "detail": "too_many_frames"})
+        return None
+    if any(
+        not isinstance(frame, str)
+        or not frame
+        or len(frame) > MAX_ENCODED_FRAME_CHARS
+        for frame in frame_payloads
+    ):
+        await websocket.send_json({"type": "error", "detail": "invalid_frame"})
+        return None
+
+    try:
+        rate_limiter.consume(
+            principal,
+            "frames",
+            len(frame_payloads),
+            MAX_FRAMES_PER_TOKEN_PER_MINUTE,
+        )
+    except RateLimitExceeded:
+        await websocket.send_json({"type": "error", "detail": "frame_rate_limit_exceeded"})
+        await websocket.close(code=1008, reason="frame_rate_limit_exceeded")
+        raise WebSocketDisconnect(1008)
+
+    return payload
 
 
 def _prompt_meta(prompt_key, index):
@@ -237,10 +893,15 @@ def _prompt_meta(prompt_key, index):
 # Default on in development so thresholds can be tuned against real cameras;
 # DEBUG_METRICS=1/0 overrides explicitly in any environment.
 def _debug_metrics_enabled():
+    if (
+        APP_ENV != "development"
+        or os.getenv("APP_ENV", "production").strip().lower() != "development"
+    ):
+        return False
     env_val = os.getenv("DEBUG_METRICS")
     if env_val is not None:
         return env_val == "1"
-    return os.getenv("APP_ENV", "development") == "development"
+    return True
 
 
 def _log_debug_metrics(prompt, landmarks_sequence, ts_sequence):
@@ -331,7 +992,11 @@ def _do_send_otp(phone, name):
     otp = generate_otp(phone, name)
 
     response = {"ok": True}
-    if os.getenv("APP_ENV", "development") == "development":
+    if (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+    ):
+        print(f"[DEV ONLY] OTP: {otp}", flush=True)
         response["dev_otp"] = otp
 
     return response
@@ -369,8 +1034,8 @@ def _upsert_user(phone, name):
 
     There is exactly one record per phone for the whole lifetime of the
     account: it is born here at verify-otp time (holding phone, name and
-    member_id) and later gains face_encoding/baseline/liveness_sessions when
-    the user enrolls.
+    member_id) and later gains consented face and behavioral profiles after a
+    complete enrollment. Attempt evidence lives in its separate collection.
 
     The display name is write-once. It is set from the first OTP that creates
     the record and never overwritten, so a later send-otp submitting a
@@ -415,20 +1080,298 @@ def _do_verify_otp(phone, otp):
 
 
 def _do_challenge(phone):
+    user = users_collection.find_one({"phone": phone})
+    if user is None:
+        raise HTTPException(status_code=404, detail="user_not_found")
+    participant_id = ensure_member_id(user, phone)
     session_id, session = sessions.create_session(phone=phone, prompt_count=DEFAULT_PROMPT_COUNT)
+    session["participant_id"] = participant_id
     prompts_meta = [_prompt_meta(p, i) for i, p in enumerate(session["prompts"])]
-    return {"session_id": session_id, "prompts": prompts_meta}
+    return {
+        "session_id": session_id,
+        "prompts": prompts_meta,
+        "evidence_retention_seconds": PROVISIONAL_EVIDENCE_TTL_SECONDS,
+    }
+
+
+def _do_enrollment_consent(session_id, phone, consent):
+    session = sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="invalid_session")
+    sessions.assert_owner(session, phone)
+    if consent is not True:
+        raise HTTPException(status_code=400, detail="enrollment_consent_required")
+    if session.get("profile_committed"):
+        raise HTTPException(status_code=409, detail="enrollment_already_completed")
+
+    existing = session.get("enrollment_consent")
+    if existing is None:
+        existing = {
+            "version": ENROLLMENT_CONSENT_VERSION,
+            "consented_at": datetime.now(timezone.utc),
+        }
+        session["enrollment_consent"] = existing
+    return {"ok": True, "consented_at": existing["consented_at"]}
+
+
+def _development_partial_enrollment_enabled():
+    return (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+    )
+
+
+def _identity_verification_summary(user):
+    required_checks = DEFAULT_PROMPT_COUNT
+    identity = user.get("identity_verification")
+    checks_passed = 0
+    identity_complete = False
+    stored_count = None
+
+    if isinstance(identity, dict):
+        stored_count = identity.get("checks_passed")
+        if type(stored_count) is int and stored_count >= 0:
+            checks_passed = min(stored_count, required_checks)
+        identity_complete = (
+            identity.get("status") == "verified"
+            and identity.get("checks_required") == required_checks
+            and stored_count == required_checks
+            and checks_passed == required_checks
+            and isinstance(identity.get("verified_at"), datetime)
+        )
+    else:
+        profile = user.get("behavioral_profile")
+        history = (
+            profile.get("enrollment_sessions", [])
+            if isinstance(profile, dict) else []
+        )
+        if not isinstance(history, list):
+            history = []
+        for enrollment in history:
+            summaries = (
+                enrollment.get("prompt_summaries")
+                if isinstance(enrollment, dict) else None
+            )
+            if not isinstance(summaries, list):
+                continue
+            passed_indexes = set()
+            for summary in summaries:
+                if not isinstance(summary, dict):
+                    continue
+                index = summary.get("prompt_index")
+                attempt_number = summary.get("successful_attempt_number")
+                if (
+                    type(index) is int
+                    and 0 <= index < required_checks
+                    and type(attempt_number) is int
+                    and attempt_number >= 1
+                    and summary.get("status") == "passed"
+                ):
+                    passed_indexes.add(index)
+            checks_passed = max(checks_passed, len(passed_indexes))
+            if (
+                len(summaries) == required_checks
+                and passed_indexes == set(range(required_checks))
+            ):
+                identity_complete = True
+
+    consent = user.get("enrollment_consent")
+    consent_valid = (
+        isinstance(consent, dict)
+        and consent.get("version") == ENROLLMENT_CONSENT_VERSION
+        and isinstance(consent.get("consented_at"), datetime)
+    )
+    try:
+        validate_face_encoding(user.get("face_encoding"))
+        face_encoding_valid = True
+    except FaceEncodingError:
+        face_encoding_valid = False
+
+    development_partial_access = (
+        _development_partial_enrollment_enabled()
+        and consent_valid
+        and face_encoding_valid
+        and isinstance(identity, dict)
+        and identity.get("status") == "incomplete"
+        and identity.get("checks_required") == required_checks
+        and type(stored_count) is int
+        and 1 <= stored_count < required_checks
+    )
+    call_eligible = (
+        consent_valid
+        and face_encoding_valid
+        and (identity_complete or development_partial_access)
+    )
+
+    return {
+        "status": (
+            "verified"
+            if identity_complete and consent_valid and face_encoding_valid
+            else "incomplete"
+        ),
+        "checks_passed": checks_passed,
+        "checks_required": required_checks,
+        "call_eligible": call_eligible,
+        "call_checks_required": (
+            1 if _development_partial_enrollment_enabled() else required_checks
+        ),
+        "development_partial_access": development_partial_access,
+    }
+
+
+def _behavioral_baseline_summary(user):
+    profile = user.get("behavioral_profile")
+    baseline = profile.get("baseline") if isinstance(profile, dict) else None
+    profile_status = profile.get("status") if isinstance(profile, dict) else None
+    baseline_status = baseline.get("status") if isinstance(baseline, dict) else None
+    if (
+        baseline_status not in {"provisional", "established"}
+        or profile_status != baseline_status
+    ):
+        baseline_status = "not_started" if profile is None else "unavailable"
+
+    eligible_count = (
+        baseline.get("eligible_session_count")
+        if isinstance(baseline, dict) else None
+    )
+    if type(eligible_count) is not int or eligible_count < 0:
+        eligible_count = 0
+
+    return {
+        "status": baseline_status,
+        "eligible_sessions": eligible_count,
+        "required_sessions": BEHAVIORAL_MIN_BASELINE_SESSIONS,
+    }
+
+
+def _authenticated_member_id(phone):
+    user = users_collection.find_one({"phone": phone})
+    if user is None:
+        raise HTTPException(status_code=404, detail="user_not_found")
+    return ensure_member_id(user, phone)
 
 
 def _do_reveal(session_id, index, phone):
     session = sessions.SESSIONS.get(session_id)
     if session is not None:
         sessions.assert_owner(session, phone)
-    return sessions.reveal(session_id, index)
+    result = sessions.reveal(session_id, index)
+    if session is not None and 0 <= index < len(session["prompts"]):
+        result["next_attempt_number"] = sessions.next_behavioral_attempt_number(
+            session, index
+        )
+    return result
 
 
-def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
-                       monitor_frames, monitor_timestamps, reveal_shown_at):
+def _validate_prompt_frame_metadata(
+    frames,
+    timestamps,
+    monotonic_timestamps,
+    frame_ids,
+    frame_indices,
+    attempt_number,
+):
+    frame_count = len(frames)
+    if timestamps and len(timestamps) != frame_count:
+        return "frame_timestamp_length_mismatch"
+    if monotonic_timestamps is not None and len(monotonic_timestamps) != frame_count:
+        return "monotonic_timestamp_length_mismatch"
+    if (frame_ids is None) != (frame_indices is None):
+        return "frame_id_index_pair_required"
+    if frame_ids is not None:
+        if len(frame_ids) != frame_count:
+            return "frame_id_length_mismatch"
+        if any(not frame_id or len(frame_id) > 128 for frame_id in frame_ids):
+            return "invalid_frame_id"
+        if len(set(frame_ids)) != frame_count:
+            return "duplicate_frame_id_in_request"
+    if frame_indices is not None and frame_indices != list(range(frame_count)):
+        return "invalid_frame_sequence"
+    if attempt_number is not None and (
+        type(attempt_number) is not int or attempt_number < 1
+    ):
+        return "invalid_attempt_number"
+    return None
+
+
+def _process_monitor_frame(session, frame, timestamp_ms):
+    if timestamp_ms is None:
+        timestamp_ms = time.time() * 1000
+    with _enrollment_stage("monitor.face_mesh"):
+        landmarks = cv_engine.extract_landmarks(frame)
+    face_present = landmarks is not None
+    last_encoding_ts = session.get("last_monitor_encoding_ts")
+    should_sample_encoding = (
+        face_present
+        and (
+            last_encoding_ts is None
+            or timestamp_ms - last_encoding_ts >= 5000
+        )
+    )
+    if should_sample_encoding:
+        try:
+            with _enrollment_stage("monitor.face_encoding"):
+                encoding = ml_signals.compute_encoding(frame)
+        except FaceEncodingError:
+            face_present = False
+        else:
+            monitor_encodings = session.setdefault("monitor_encodings", [])
+            if len(monitor_encodings) >= 16:
+                del monitor_encodings[0]
+            monitor_encodings.append(encoding)
+            session["last_monitor_encoding_ts"] = timestamp_ms
+            with _enrollment_stage("monitor.identity_consistency"):
+                sessions.check_identity_consistency(session)
+
+    with _enrollment_stage("monitor.continuity"):
+        sessions.check_monitor_continuity(
+            session, [timestamp_ms], [face_present]
+        )
+    return face_present
+
+
+def _do_enrollment_monitor_frame(phone, session_id, frame_data):
+    session = sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="invalid_session")
+    sessions.assert_owner(session, phone)
+    if session.get("profile_committed"):
+        raise HTTPException(status_code=409, detail="enrollment_already_completed")
+    consent = session.get("enrollment_consent")
+    if (
+        not isinstance(consent, dict)
+        or consent.get("version") != ENROLLMENT_CONSENT_VERSION
+        or not isinstance(consent.get("consented_at"), datetime)
+    ):
+        raise HTTPException(
+            status_code=403, detail="enrollment_consent_required"
+        )
+    if not session.get("participant_id"):
+        raise HTTPException(status_code=404, detail="user_not_found")
+
+    with _enrollment_stage("monitor.frame_decode"):
+        frame = _decode_frame(frame_data)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="invalid_frame")
+
+    with session["behavioral_lock"]:
+        with _enrollment_stage("monitor.frame_processing"):
+            face_present = _process_monitor_frame(
+                session, frame, time.time() * 1000
+            )
+    return {
+        "ok": True,
+        "face_present": face_present,
+        **sessions.session_flags(session),
+    }
+
+
+def _process_verify_prompt(
+    phone, session_id, prompt_index, frames, timestamps,
+    monitor_frames, monitor_timestamps, reveal_shown_at,
+    monotonic_timestamps=None, frame_ids=None, frame_indices=None,
+    attempt_number=None,
+):
     """Runs `def` (threadpool) — this does frame decode + real CV work
     (cv_engine, Section 2) + stubbed ML work (ml_signals, Section 3),
     never `async def`."""
@@ -441,30 +1384,120 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         sessions.assert_owner(session, phone)
         if prompt_index is None or not (0 <= prompt_index < len(session["prompts"])):
             return {"ok": False, "detail": "invalid_session"}
+        if session.get("profile_committed"):
+            return {"ok": False, "detail": "enrollment_already_completed"}
+        consent = session.get("enrollment_consent")
+        if (
+            not isinstance(consent, dict)
+            or consent.get("version") != ENROLLMENT_CONSENT_VERSION
+            or not isinstance(consent.get("consented_at"), datetime)
+        ):
+            return {"ok": False, "detail": "enrollment_consent_required"}
         prompt = session["prompts"][prompt_index]
     else:
         return {"ok": False, "detail": "invalid_session"}
 
+    timestamps = timestamps or []
+    metadata_error = _validate_prompt_frame_metadata(
+        frames,
+        timestamps,
+        monotonic_timestamps,
+        frame_ids,
+        frame_indices,
+        attempt_number,
+    )
+    if metadata_error:
+        return {"ok": False, "detail": metadata_error}
+
+    sessions.begin_prompt_attempt(session, prompt_index)
+
+    with session["behavioral_lock"]:
+        try:
+            attempt = sessions.begin_behavioral_attempt(
+                session, session_id, prompt_index, attempt_number
+            )
+        except ValueError as exc:
+            return {"ok": False, "detail": str(exc)}
+    attempt_number_used = attempt["attempt_number"]
+    attempt.setdefault("verification", {})
+
+    def reject_attempt(detail):
+        sessions.close_behavioral_attempt(session, attempt)
+        return {"ok": False, "detail": detail}
+
     if not frames:
-        return {"ok": False, "detail": "No frames received"}
+        return reject_attempt("No frames received")
+    if len(frames) + len(monitor_frames) > MAX_FRAMES_PER_REQUEST:
+        return reject_attempt("too_many_frames")
+    decoded_frames = []
+    try:
+        for frame_index, dataurl in enumerate([*frames, *monitor_frames]):
+            with _enrollment_stage(
+                "verify_prompt.frame_decode",
+                frame_index=frame_index,
+                frame_count=len(frames) + len(monitor_frames),
+            ):
+                frame = _decode_frame(dataurl)
+            if frame is None:
+                return reject_attempt("invalid_frame")
+            decoded_frames.append(frame)
+    except Exception:
+        sessions.close_behavioral_attempt(session, attempt)
+        raise
 
     # ── Extract landmarks per frame via cv_engine (real MediaPipe now) ──────
     landmarks_sequence = []
     candidate_frames = []
     ts_sequence = []
+    with session["behavioral_lock"]:
+        effective_frame_indices = (
+            frame_indices if frame_indices is not None
+            else list(range(len(frames)))
+        )
+        effective_frame_ids = (
+            frame_ids if frame_ids is not None
+            else [
+                f"{session_id}:{prompt_index}:{attempt['attempt_number']}:{idx}"
+                for idx in range(len(frames))
+            ]
+        )
+        try:
+            for idx, frame in enumerate(decoded_frames[:len(frames)]):
+                ts = timestamps[idx] if idx < len(timestamps) else idx * 150
+                feature_ts = (
+                    monotonic_timestamps[idx]
+                    if monotonic_timestamps is not None else None
+                )
+                frame_hash = None
+                landmarks = None
+                digest = hashlib.sha256()
+                digest.update(np.asarray(frame.shape, dtype=np.int64).tobytes())
+                digest.update(frame.tobytes())
+                frame_hash = digest.hexdigest()
+                with _enrollment_stage(
+                    "verify_prompt.face_mesh", frame_index=idx
+                ):
+                    landmarks = cv_engine.extract_landmarks(frame)
 
-    for idx, dataurl in enumerate(frames):
-        frame = _decode_frame(dataurl)
-        if frame is None:
-            continue
+                with _enrollment_stage(
+                    "verify_prompt.behavioral_features", frame_index=idx
+                ):
+                    sessions.record_behavioral_frame(
+                        session,
+                        attempt,
+                        effective_frame_ids[idx],
+                        effective_frame_indices[idx],
+                        frame_hash,
+                        landmarks,
+                        feature_ts,
+                    )
 
-        landmarks = cv_engine.extract_landmarks(frame)
-        ts = timestamps[idx] if idx < len(timestamps) else idx * 150
-
-        if landmarks is not None:
-            landmarks_sequence.append(landmarks)
-            candidate_frames.append(frame)
-            ts_sequence.append(ts)
+                if landmarks is not None:
+                    landmarks_sequence.append(landmarks)
+                    candidate_frames.append(frame)
+                    ts_sequence.append(ts)
+        finally:
+            sessions.close_behavioral_attempt(session, attempt)
 
     if len(landmarks_sequence) == 0:
         return {"ok": False, "detail": "No face landmarks detected"}
@@ -474,68 +1507,123 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
 
     # ── Monitor-frame continuity + identity checks ─────────────────────────
     if monitor_frames:
-        monitor_present_flags = []
-        monitor_ts = []
-        encodings_this_batch = []
-
-        for i, dataurl in enumerate(monitor_frames):
-            ts = monitor_timestamps[i] if i < len(monitor_timestamps) else None
-            monitor_ts.append(ts)
-
-            frame = _decode_frame(dataurl)
-            if frame is None:
-                monitor_present_flags.append(False)
-                continue
-
-            landmarks = cv_engine.extract_landmarks(frame)
-            monitor_present_flags.append(landmarks is not None)
-
-            if landmarks is not None:
-                encodings_this_batch.append(ml_signals.compute_encoding(frame))
-
-        sessions.check_monitor_continuity(session, monitor_ts, monitor_present_flags)
-
-        if encodings_this_batch:
-            # one representative encoding per verify-prompt call, like before
-            session["monitor_encodings"].append(encodings_this_batch[len(encodings_this_batch) // 2])
-            sessions.check_identity_consistency(session)
+        with session["behavioral_lock"]:
+            for i, frame in enumerate(decoded_frames[len(frames):]):
+                ts = monitor_timestamps[i] if i < len(monitor_timestamps) else None
+                with _enrollment_stage(
+                    "verify_prompt.monitor_frame", frame_index=i
+                ):
+                    _process_monitor_frame(session, frame, ts)
 
     # ── Liveness validation via cv_engine (real, Section 2) ─────────────────
-    liveness_ok = cv_engine.validate_prompt(prompt, landmarks_sequence, ts_sequence)
+    with _enrollment_stage(
+        "verify_prompt.prompt_evaluation",
+        prompt_index=prompt_index,
+        landmark_frames=len(landmarks_sequence),
+    ):
+        liveness_ok = cv_engine.validate_prompt(
+            prompt, landmarks_sequence, ts_sequence
+        )
+    attempt["verification"]["prompt_liveness_passed"] = bool(liveness_ok)
 
-    reaction_ms = _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at)
+    with _enrollment_stage(
+        "verify_prompt.reaction_calculation",
+        prompt_index=prompt_index,
+        landmark_frames=len(landmarks_sequence),
+    ):
+        reaction_ms = _compute_reaction_ms(
+            prompt, landmarks_sequence, ts_sequence, reveal_shown_at
+        )
 
     if not liveness_ok:
-        sessions.record_prompt_result(session, prompt, False, reaction_ms)
+        sessions.record_prompt_result(
+            session, prompt, False, reaction_ms, prompt_index,
+            attempt_number=attempt_number_used,
+        )
         return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
-    # ── Face-match via the ML stub ──────────────────────────────────────────
-    encodings = [ml_signals.compute_encoding(f) for f in candidate_frames]
-    mean_enc = _mean_encoding(encodings)
+    # ── Generate and validate real face encodings ────────────────────────────
+    try:
+        encodings = []
+        no_face_frame_count = 0
+        for frame_index, frame in enumerate(candidate_frames):
+            try:
+                with _enrollment_stage(
+                    "verify_prompt.face_encoding", frame_index=frame_index
+                ):
+                    encoding = ml_signals.compute_encoding(frame)
+            except FaceEncodingError as exc:
+                if str(exc) != "no_face_detected":
+                    raise
+                no_face_frame_count += 1
+                continue
+            encodings.append(encoding)
 
-    user = users_collection.find_one({"phone": phone}) if phone else None
+        logger.info(
+            "Enrollment face encoding summary id=%s candidate_frames=%s "
+            "valid_encodings=%s no_face_frames=%s",
+            _ENROLLMENT_REQUEST_ID.get(),
+            len(candidate_frames),
+            len(encodings),
+            no_face_frame_count,
+        )
+        if not encodings:
+            raise FaceEncodingError("no_face_detected")
+
+        with _enrollment_stage(
+            "verify_prompt.mean_face_encoding",
+            encoding_count=len(encodings),
+        ):
+            mean_enc = _mean_encoding(encodings)
+    except FaceEncodingError as exc:
+        sessions.record_prompt_result(
+            session, prompt, False, reaction_ms, prompt_index,
+            attempt_number=attempt_number_used,
+        )
+        return _finalize_response(
+            False, f"Face encoding failed: {exc}", session, prompt_index, phone
+        )
+
+    if mean_enc is None:
+        sessions.record_prompt_result(
+            session, prompt, False, reaction_ms, prompt_index,
+            attempt_number=attempt_number_used,
+        )
+        return _finalize_response(
+            False, "Face encoding failed: no valid embeddings",
+            session, prompt_index, phone,
+        )
+
+    with _enrollment_stage("verify_prompt.user_lookup"):
+        user = users_collection.find_one({"phone": phone}) if phone else None
 
     if user and user.get("face_encoding"):
-        stored = user["face_encoding"]
+        try:
+            stored = validate_face_encoding(user["face_encoding"])
+        except FaceEncodingError as exc:
+            sessions.record_prompt_result(
+                session, prompt, False, reaction_ms, prompt_index,
+                attempt_number=attempt_number_used,
+            )
+            return _finalize_response(
+                False, f"Stored face encoding is invalid: {exc}",
+                session, prompt_index, phone,
+            )
         distance = sessions.l2_distance(stored, mean_enc)
         face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
         final_ok = bool(face_match and liveness_ok)
+        attempt["verification"]["face_match_passed"] = face_match
 
-        users_collection.update_one(
-            {"phone": phone},
-            {"$push": {
-                "liveness_sessions": {
-                    "prompt": prompt,
-                    "distance": float(distance),
-                    "face_match": face_match,
-                    "liveness_ok": liveness_ok,
-                    "ok": final_ok,
-                    "timestamp": datetime.utcnow(),
-                }
-            }},
+        if face_match:
+            sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+            sessions.check_identity_consistency(session)
+
+        sessions.record_prompt_result(
+            session, prompt, final_ok, reaction_ms, prompt_index,
+            attempt_number=attempt_number_used,
         )
-
-        sessions.record_prompt_result(session, prompt, final_ok, reaction_ms)
+        with _enrollment_stage("verify_prompt.enrollment_commit"):
+            _commit_enrollment_face_encoding(session, phone, prompt_index)
 
         detail = "Liveness and face match passed" if final_ok else "Face match failed"
         return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
@@ -545,42 +1633,483 @@ def _do_verify_prompt(phone, session_id, prompt_index, frames, timestamps,
         })
 
     else:
-        # First enrollment for this phone. The record already exists (it was
-        # created at verify-otp time with the user's name), so this ADDS the
-        # enrollment fields to it rather than inserting a second record.
-        enrollment = {
-            "face_encoding": list(mean_enc),
-            "baseline": {"reaction": 0.4},
-            "liveness_sessions": [{
-                "prompt": prompt,
-                "liveness_ok": True,
-                "ok": True,
-                "timestamp": datetime.utcnow(),
-            }],
-        }
+        sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+        sessions.check_identity_consistency(session)
+        identity_consistent = not session["identity_inconsistent"]
+        attempt["verification"]["identity_consistency_passed"] = (
+            identity_consistent
+        )
+        prompt_ok = bool(liveness_ok and identity_consistent)
+        sessions.record_prompt_result(
+            session, prompt, prompt_ok, reaction_ms, prompt_index,
+            attempt_number=attempt_number_used,
+        )
+        with _enrollment_stage("verify_prompt.enrollment_commit"):
+            committed = _commit_enrollment_face_encoding(
+                session, phone, prompt_index
+            )
 
-        if user is None:
-            users_collection.insert_one({"phone": phone, "name": None, **enrollment})
+        if committed and sessions.all_prompt_results_passed(session):
+            detail = "Enrollment complete"
+        elif committed:
+            detail = "Development-only partial face enrollment saved"
+        elif prompt_ok:
+            detail = "Enrollment prompt passed"
         else:
-            users_collection.update_one({"phone": phone}, {"$set": enrollment})
-
-        sessions.record_prompt_result(session, prompt, True, reaction_ms)
-
-        return _finalize_response(True, "Baseline enrolled", session, prompt_index, phone, extra={
-            "face_match": True,
-            "liveness_ok": True,
+            detail = "Enrollment identity continuity failed"
+        return _finalize_response(prompt_ok, detail, session, prompt_index, phone, extra={
+            "face_match": identity_consistent,
+            "liveness_ok": liveness_ok,
         })
 
 
+def _do_verify_prompt(
+    phone, session_id, prompt_index, frames, timestamps,
+    monitor_frames, monitor_timestamps, reveal_shown_at,
+    monotonic_timestamps=None, frame_ids=None, frame_indices=None,
+    attempt_number=None,
+):
+    session = sessions.get_session(session_id) if session_id else None
+    result = _process_verify_prompt(
+        phone, session_id, prompt_index, frames, timestamps,
+        monitor_frames, monitor_timestamps, reveal_shown_at,
+        monotonic_timestamps, frame_ids, frame_indices, attempt_number,
+    )
+    if (
+        session is None
+        or type(prompt_index) is not int
+        or not 0 <= prompt_index < len(session.get("prompts", []))
+        or result.get("detail") in {"duplicate_attempt", "attempt_in_progress"}
+    ):
+        return result
+
+    try:
+        participant_id = session.get("participant_id")
+        if not participant_id:
+            participant_id = _authenticated_member_id(phone)
+            session["participant_id"] = participant_id
+
+        attempts = session.get("behavioral_attempts", {})
+        if type(attempt_number) is int and attempt_number >= 1:
+            attempt = attempts.get((prompt_index, attempt_number))
+        else:
+            matching_attempts = [
+                attempt for (index, _number), attempt in attempts.items()
+                if index == prompt_index
+            ]
+            attempt = max(
+                matching_attempts,
+                key=lambda item: item["attempt_number"],
+                default=None,
+            )
+        if attempt is None:
+            return result
+        evidence_attempt_number = attempt["attempt_number"]
+        verification = attempt.get("verification", {})
+        valid_frames = attempt.get("valid_frames", 0)
+        invalid_frames = attempt.get("invalid_frames", 0)
+        gaze_session = sessions.SESSIONS.get(session.get("gaze_session_id"))
+        gaze_passed = None
+        if gaze_session is not None:
+            gaze_results = gaze_session.get("gaze_results", [])
+            gaze_passed = (
+                all(value is True for value in gaze_results)
+                if gaze_results else False
+            )
+        flags = sessions.session_flags(session)
+        prompt_passed = verification.get("prompt_liveness_passed")
+        face_match_passed = verification.get("face_match_passed")
+        identity_passed = verification.get("identity_consistency_passed")
+        attempted = []
+        passed_checks = []
+        if session.get("enrollment_consent"):
+            attempted.append("consent")
+            passed_checks.append("consent")
+        elif result.get("detail") == "enrollment_consent_required":
+            attempted.append("consent")
+        if gaze_session is not None:
+            attempted.append("gaze")
+            if gaze_passed:
+                passed_checks.append("gaze")
+        if attempt:
+            attempted.append("frame_quality")
+            if valid_frames > 0:
+                passed_checks.append("frame_quality")
+        if prompt_passed is not None:
+            attempted.append("liveness")
+            if prompt_passed:
+                passed_checks.append("liveness")
+        if face_match_passed is not None:
+            attempted.append("face_match")
+            if face_match_passed:
+                passed_checks.append("face_match")
+        if identity_passed is not None:
+            attempted.append("identity_consistency")
+            if identity_passed:
+                passed_checks.append("identity_consistency")
+        if monitor_frames:
+            attempted.append("session_continuity")
+            if flags["continuity_ok"]:
+                passed_checks.append("session_continuity")
+
+        liveness_results = {
+            "gaze_passed": gaze_passed,
+            "prompt_passed": prompt_passed,
+            "face_match_passed": face_match_passed,
+            "identity_consistency_passed": identity_passed,
+            "continuity_passed": flags["continuity_ok"],
+        }
+        distance = result.get("distance")
+        failure_reasons = (
+            [] if result.get("ok") else [failure_code(result.get("detail"))]
+        )
+        with _enrollment_stage("verify_prompt.provisional_evidence_write"):
+            record_provisional_evidence(
+                provisional_evidence_collection,
+                participant_id=participant_id,
+                session_id=session_id,
+                prompt_index=prompt_index,
+                prompt_code=session["prompts"][prompt_index],
+                attempt_number=evidence_attempt_number,
+                ttl_seconds=PROVISIONAL_EVIDENCE_TTL_SECONDS,
+                checks_attempted=attempted,
+                checks_passed=passed_checks,
+                valid_frame_count=valid_frames,
+                invalid_frame_count=invalid_frames,
+                match_distance=distance,
+                liveness_results=liveness_results,
+                failure_reasons=failure_reasons,
+            )
+        if session.get("profile_committed"):
+            successful_attempts = [
+                {"prompt_index": index, "attempt_number": prompt_result["attempt_number"]}
+                for index, prompt_result in enumerate(
+                    session.get("prompt_results_by_index", [])
+                )
+                if prompt_result and prompt_result.get("ok")
+            ]
+            with _enrollment_stage("verify_prompt.provisional_evidence_verify"):
+                mark_session_verified(
+                    provisional_evidence_collection,
+                    participant_id,
+                    session_id,
+                    successful_attempts,
+                )
+    except PyMongoError as exc:
+        logger.exception(
+            "Could not persist provisional enrollment evidence "
+            "(%s).",
+            type(exc).__name__,
+        )
+    except HTTPException as exc:
+        logger.exception(
+            "Could not resolve a trusted participant for provisional evidence "
+            "(status=%s).",
+            exc.status_code,
+        )
+
+    return result
+
+
 def _mean_encoding(encodings):
+    if encodings is None:
+        return None
+
+    try:
+        encodings = list(encodings)
+    except TypeError as exc:
+        raise FaceEncodingError("invalid_face_encodings") from exc
+
     if not encodings:
-        return [0.0] * ml_signals.ENCODING_DIM
-    dim = len(encodings[0])
-    sums = [0.0] * dim
-    for enc in encodings:
-        for i, v in enumerate(enc):
-            sums[i] += v
-    return [s / len(encodings) for s in sums]
+        return None
+
+    validated = [validate_face_encoding(encoding) for encoding in encodings]
+    mean = np.mean(np.asarray(validated, dtype=np.float64), axis=0)
+    return validate_face_encoding(mean)
+
+
+def _commit_development_partial_face_encoding(session, phone, prompt_index, consent):
+    if not _development_partial_enrollment_enabled():
+        return False
+
+    prompts = session.get("prompts")
+    results = session.get("prompt_results_by_index")
+    if (
+        not isinstance(prompts, list)
+        or not isinstance(results, list)
+        or len(prompts) != DEFAULT_PROMPT_COUNT
+        or prompt_index is None
+        or not 0 <= prompt_index < len(results)
+        or not isinstance(results[prompt_index], dict)
+        or results[prompt_index].get("ok") is not True
+    ):
+        return False
+
+    successful_indexes = [
+        index
+        for index, result in enumerate(results)
+        if isinstance(result, dict) and result.get("ok") is True
+    ]
+    if not 1 <= len(successful_indexes) < DEFAULT_PROMPT_COUNT:
+        return False
+
+    flags = sessions.session_flags(session)
+    if not flags["continuity_ok"] or not flags["identity_consistent"]:
+        return False
+
+    candidates = session.get("candidate_encodings")
+    if not isinstance(candidates, list) or len(candidates) != len(prompts):
+        return False
+    try:
+        face_encoding = _mean_encoding(
+            [candidates[index] for index in successful_indexes]
+        )
+    except FaceEncodingError:
+        logger.exception("Development partial enrollment has invalid face encodings.")
+        return False
+    if face_encoding is None:
+        return False
+
+    try:
+        with _enrollment_stage("enrollment_commit.partial_user_lookup"):
+            user = users_collection.find_one({"phone": phone})
+    except PyMongoError as exc:
+        logger.exception(
+            "Development partial enrollment could not load the user (%s).",
+            type(exc).__name__,
+        )
+        return False
+    if user is None:
+        return False
+
+    if _identity_verification_summary(user)["status"] == "verified":
+        return False
+
+    previous_identity = user.get("identity_verification")
+    previous_encoding = user.get("face_encoding")
+    try:
+        validate_face_encoding(previous_encoding)
+        store_face_encoding = False
+    except FaceEncodingError:
+        if previous_encoding is not None and not (
+            isinstance(previous_encoding, list) and not previous_encoding
+        ):
+            return False
+        store_face_encoding = True
+
+    identity_verification = {
+        "status": "incomplete",
+        "checks_passed": len(successful_indexes),
+        "checks_required": DEFAULT_PROMPT_COUNT,
+        "verified_at": None,
+        "development_only": True,
+    }
+    update_filter = {"phone": phone}
+    for field in ("face_encoding", "identity_verification"):
+        if field in user:
+            update_filter[field] = user[field]
+        else:
+            update_filter[field] = {"$exists": False}
+    update_fields = {
+        "identity_verification": identity_verification,
+        "enrollment_consent": {
+            "version": consent["version"],
+            "consented_at": consent["consented_at"],
+        },
+    }
+    if store_face_encoding:
+        update_fields["face_encoding"] = face_encoding
+
+    try:
+        with _enrollment_stage("enrollment_commit.partial_user_update"):
+            result = users_collection.update_one(
+                update_filter,
+                {"$set": update_fields},
+            )
+    except PyMongoError as exc:
+        logger.exception(
+            "Development partial enrollment could not update the user (%s).",
+            type(exc).__name__,
+        )
+        return False
+
+    if getattr(result, "matched_count", 0) != 1:
+        logger.error(
+            "Development partial enrollment detected a concurrent or missing "
+            "user update; no partial enrollment data was committed."
+        )
+        return False
+    return True
+
+
+def _commit_enrollment_face_encoding(session, phone, prompt_index):
+    """Persist eligible face identity; build behavior profile only after full checks."""
+    with session["behavioral_lock"]:
+        consent = session.get("enrollment_consent")
+        if (
+            not isinstance(consent, dict)
+            or consent.get("version") != ENROLLMENT_CONSENT_VERSION
+            or not isinstance(consent.get("consented_at"), datetime)
+        ):
+            return False
+        if (
+            not sessions.is_last_prompt(session, prompt_index)
+            or not sessions.all_prompt_results_passed(session)
+        ):
+            return _commit_development_partial_face_encoding(
+                session, phone, prompt_index, consent
+            )
+
+        flags = sessions.session_flags(session)
+        if not flags["continuity_ok"] or not flags["identity_consistent"]:
+            return False
+
+        encodings = sessions.get_candidate_encodings(session)
+        if encodings is None:
+            return False
+
+        face_encoding = _mean_encoding(encodings)
+        if face_encoding is None:
+            return False
+
+        try:
+            with _enrollment_stage("enrollment_commit.user_lookup"):
+                user = users_collection.find_one({"phone": phone})
+        except PyMongoError as exc:
+            logger.exception(
+                "Enrollment persistence failed while loading the user (%s).",
+                type(exc).__name__,
+            )
+            return False
+
+        session_id = session["session_id"]
+        now = datetime.now(timezone.utc)
+        previous_profile = user.get("behavioral_profile") if user else None
+        existing_sessions = (
+            previous_profile.get("enrollment_sessions", [])
+            if isinstance(previous_profile, dict) else []
+        )
+        existing_profile_is_valid = (
+            isinstance(previous_profile, dict)
+            and previous_profile.get("version") == BEHAVIORAL_PROFILE_VERSION
+            and isinstance(existing_sessions, list)
+            and previous_profile.get("sessions_count") == len(existing_sessions)
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("features"), dict)
+                and isinstance(item.get("quality"), dict)
+                and isinstance(item.get("total_observations"), int)
+                for item in existing_sessions
+            )
+        )
+        if user and existing_profile_is_valid and any(
+            item.get("session_id") == session_id
+            for item in existing_sessions
+        ):
+            try:
+                stored_encoding = validate_face_encoding(
+                    user.get("face_encoding")
+                )
+            except FaceEncodingError:
+                return False
+            if not np.array_equal(
+                np.asarray(stored_encoding),
+                np.asarray(face_encoding),
+            ):
+                logger.error(
+                    "Enrollment commit found conflicting data for a stored session."
+                )
+                return False
+            session["profile_committed"] = True
+            return True
+
+        try:
+            with _enrollment_stage("enrollment_commit.behavioral_profile_build"):
+                behavioral_profile = build_behavioral_profile(
+                    session,
+                    session_id,
+                    previous_profile=previous_profile,
+                    created_at=now,
+                )
+        except ValueError as exc:
+            logger.exception(
+                "Behavioral profile could not be prepared (%s).", str(exc)
+            )
+            return False
+
+        successful_prompt_count = sum(
+            result is not None and result.get("ok") is True
+            for result in session.get("prompt_results_by_index", [])
+        )
+        identity_status = (
+            "verified"
+            if len(session.get("prompts", [])) == DEFAULT_PROMPT_COUNT
+            and successful_prompt_count == DEFAULT_PROMPT_COUNT
+            else "incomplete"
+        )
+        identity_verification = {
+            "status": identity_status,
+            "checks_passed": successful_prompt_count,
+            "checks_required": DEFAULT_PROMPT_COUNT,
+            "verified_at": now if identity_status == "verified" else None,
+        }
+
+        if user is None:
+            try:
+                with _enrollment_stage("enrollment_commit.user_insert"):
+                    users_collection.insert_one({
+                        "phone": phone,
+                        "name": None,
+                        "member_id": session.get("participant_id") or _new_member_id(),
+                        "face_encoding": face_encoding,
+                        "behavioral_profile": behavioral_profile,
+                        "identity_verification": identity_verification,
+                        "enrollment_consent": {
+                            "version": consent["version"],
+                            "consented_at": consent["consented_at"],
+                        },
+                    })
+            except PyMongoError as exc:
+                logger.exception(
+                    "Enrollment persistence failed while creating the user (%s).",
+                    type(exc).__name__,
+                )
+                return False
+        else:
+            try:
+                update_filter = {"phone": phone}
+                if "behavioral_profile" in user:
+                    update_filter["behavioral_profile"] = previous_profile
+                else:
+                    update_filter["behavioral_profile"] = {"$exists": False}
+                with _enrollment_stage("enrollment_commit.user_update"):
+                    result = users_collection.update_one(
+                        update_filter,
+                        {"$set": {
+                            "face_encoding": face_encoding,
+                            "behavioral_profile": behavioral_profile,
+                            "identity_verification": identity_verification,
+                            "enrollment_consent": {
+                                "version": consent["version"],
+                                "consented_at": consent["consented_at"],
+                            },
+                        }},
+                    )
+            except PyMongoError as exc:
+                logger.exception(
+                    "Enrollment persistence failed while updating the user (%s).",
+                    type(exc).__name__,
+                )
+                return False
+            if getattr(result, "matched_count", 0) != 1:
+                logger.error(
+                    "Enrollment persistence detected a concurrent or missing "
+                    "profile update; no enrollment data was committed."
+                )
+                return False
+
+        session["profile_committed"] = True
+        return True
 
 
 def _compute_reaction_ms(prompt, landmarks_sequence, ts_sequence, reveal_shown_at):
@@ -610,47 +2139,34 @@ def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
         resp["session"] = flags
 
         if sessions.is_last_prompt(session, prompt_index):
-            summary = {
-                "session_prompts": session["prompt_results"],
-                "continuity_ok": flags["continuity_ok"],
-                "identity_consistent": flags["identity_consistent"],
-                "timestamp": datetime.utcnow(),
-            }
-            if phone:
-                users_collection.update_one(
-                    {"phone": phone},
-                    {"$push": {"liveness_sessions": summary}},
-                )
             print(f"SESSION FINALIZED: continuity_ok={flags['continuity_ok']}, "
                   f"identity_consistent={flags['identity_consistent']}")
 
-            if not flags["continuity_ok"] or not flags["identity_consistent"]:
+            if not sessions.all_prompt_results_passed(session):
+                resp["ok"] = False
+                resp["detail"] = "enrollment_session_failed"
+            elif not flags["continuity_ok"] or not flags["identity_consistent"]:
                 resp["ok"] = False
                 resp["detail"] = "session_integrity_failed"
+            elif not session.get("profile_committed"):
+                resp["ok"] = False
+                resp["detail"] = "enrollment_profile_not_committed"
 
     return resp
 
 
 def _do_join_verify(phone, frames, gaze_session_id=None):
-    """Verify the caller's face against their enrolled baseline once more,
-    then issue a short-lived call_token for /call/monitor and /call/signal.
+    """Verify fresh caller frames against their enrolled face baseline, then
+    issue a short-lived call_token for /call/monitor and /call/signal.
 
     Gated FIRST on a 2-dot gaze-following check: gaze_session_id must name
     a gaze session (created via /enroll/gaze-challenge?dot_count=2, then
     fully revealed + verified via /enroll/gaze-reveal + /enroll/gaze-verify)
     that has already passed every dot. Join fails outright if that's
-    missing/expired/incomplete/failed — the existing frames-based face
-    check still runs afterward as before.
+    missing/expired/incomplete/failed; face identity is then checked using
+    server-generated encodings from the submitted frames.
     """
-    gaze_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
-
-    if gaze_session is not None:
-        sessions.assert_owner(gaze_session, phone)
-
-    if not sessions.is_gaze_session(gaze_session) or sessions.is_expired(gaze_session):
-        return {"ok": False, "detail": "gaze_check_failed"}
-
-    if not sessions.gaze_step_passed(gaze_session):
+    if not sessions.claim_gaze_session_for_join(gaze_session_id, phone):
         return {"ok": False, "detail": "gaze_check_failed"}
 
     # A user who verified an OTP but never enrolled has a record with no
@@ -658,18 +2174,55 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     user = users_collection.find_one({"phone": phone})
     if user is None or not user.get("face_encoding"):
         raise HTTPException(status_code=404, detail="not_enrolled")
+    if not _identity_verification_summary(user)["call_eligible"]:
+        return {"ok": False, "detail": "identity_verification_incomplete"}
 
-    if frames:
-        frame = _decode_frame(frames[0])
-        if frame is not None:
-            landmarks = cv_engine.extract_landmarks(frame)
-            if landmarks is None:
-                return {"ok": False, "detail": "No face landmarks detected"}
+    if not frames:
+        return {"ok": False, "detail": "no_frames"}
+    if len(frames) > JOIN_VERIFY_MAX_FRAMES:
+        return {"ok": False, "detail": "too_many_frames"}
+
+    decoded_frames = []
+    for dataurl in frames:
+        frame = _decode_frame(dataurl)
+        if frame is None:
+            return {"ok": False, "detail": "invalid_frame"}
+        decoded_frames.append(frame)
+
+    try:
+        enrolled_encoding = validate_face_encoding(user["face_encoding"])
+    except FaceEncodingError:
+        return {"ok": False, "detail": "invalid_enrollment"}
+
+    join_encodings = []
+    for frame in decoded_frames:
+        try:
+            encoding = ml_signals.compute_encoding(frame)
+            join_encodings.append(validate_face_encoding(encoding))
+        except FaceEncodingError as exc:
+            return {"ok": False, "detail": str(exc)}
+
+    try:
+        mean_encoding = _mean_encoding(join_encodings)
+    except FaceEncodingError:
+        return {"ok": False, "detail": "invalid_face_encoding"}
+    if mean_encoding is None:
+        return {"ok": False, "detail": "no_usable_face_encoding"}
+
+    distance = sessions.l2_distance(enrolled_encoding, mean_encoding)
+    if not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD:
+        return {"ok": False, "detail": "face_mismatch"}
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
     tracker = EscalationTracker()
     tracker.last_challenge_at = time.time()
+    behavioral_baseline_load = (
+        load_established_behavioral_baseline_from_collection(
+            users_collection,
+            phone,
+        )
+    )
     CALL_TOKENS[call_token] = {
         "phone": phone,
         "member_id": ensure_member_id(user, phone),
@@ -683,13 +2236,17 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
+        "behavioral_baseline": behavioral_baseline_load,
     }
     return {"ok": True, "call_token": call_token}
 
 
 def _do_gaze_challenge(phone, dot_count):
-    session_id, _session = sessions.create_gaze_session(phone=phone, dot_count=dot_count)
-    return {"session_id": session_id, "dot_count": dot_count}
+    session_id, session = sessions.create_gaze_session(
+        phone=phone,
+        dot_count=dot_count,
+    )
+    return {"session_id": session_id, "dot_count": session["dot_count"]}
 
 
 def _do_gaze_reveal(session_id, index, phone):
@@ -712,6 +2269,21 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         return {"ok": False, "detail": "invalid_session"}
 
     sessions.assert_owner(session, phone)
+    enrollment_session_id = session.get("enrollment_session_id")
+    if enrollment_session_id:
+        enrollment_session = sessions.get_session(enrollment_session_id)
+        consent = (
+            enrollment_session.get("enrollment_consent")
+            if enrollment_session is not None else None
+        )
+        if (
+            enrollment_session is None
+            or not isinstance(consent, dict)
+            or consent.get("version") != ENROLLMENT_CONSENT_VERSION
+            or not isinstance(consent.get("consented_at"), datetime)
+        ):
+            return {"ok": False, "detail": "enrollment_consent_required"}
+        sessions.assert_owner(enrollment_session, phone)
 
     last_targets = session["last_revealed_target"]
     if index < 0 or index >= len(last_targets):
@@ -719,6 +2291,17 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
             print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
                   f"target=? result=FAIL(invalid_index)")
         return {"ok": False, "detail": "invalid_index"}
+
+    expected_index = next(
+        (
+            position
+            for position, result in enumerate(session["gaze_results"])
+            if result is not True
+        ),
+        None,
+    )
+    if index != expected_index:
+        return {"ok": False, "detail": "invalid_challenge_order"}
 
     # Verify against the target most recently REVEALED for this index (not
     # a fixed pre-sampled one — see sessions.reveal_gaze()'s replay-
@@ -743,9 +2326,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     for i, dataurl in enumerate(frames):
         frame = _decode_frame(dataurl)
         if frame is None:
-            if debug:
-                print(f"GAZE[{index}] frame={i} decoded=False landmarks=None")
-            continue
+            return {"ok": False, "detail": "invalid_frame"}
         decoded_count += 1
 
         landmarks = cv_engine.extract_landmarks(frame)
@@ -833,9 +2414,65 @@ def auth_verify_otp(request: VerifyOtpRequest):
     return _do_verify_otp(request.phone, request.otp)
 
 
+@app.get("/profile")
+def get_profile(payload: dict = Depends(require_auth)):
+    user = users_collection.find_one({"phone": payload["phone"]})
+    if user is None:
+        raise HTTPException(status_code=404, detail="profile_not_found")
+    return {
+        "identity_verification": _identity_verification_summary(user),
+        "gaze_verification": {
+            "status": "required_for_each_call",
+            "required_dots": sessions.GAZE_JOIN_DOT_COUNT,
+        },
+        "behavioral_baseline": _behavioral_baseline_summary(user),
+    }
+
+
 @app.get("/enroll/challenge")
 def enroll_challenge(payload: dict = Depends(require_auth)):
     return _do_challenge(payload["phone"])
+
+
+@app.post("/enroll/consent")
+def enroll_consent(
+    request: EnrollmentConsentRequest,
+    payload: dict = Depends(require_auth),
+):
+    try:
+        return _do_enrollment_consent(
+            request.session_id, payload["phone"], request.consent
+        )
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
+
+
+@app.post("/enroll/monitor")
+def enroll_monitor_frame(
+    request: EnrollmentMonitorFrameRequest,
+    payload: dict = Depends(require_auth),
+):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", 1)
+    with _enrollment_stage("monitor.request"):
+        try:
+            with _http_frame_processing_slot():
+                return _do_enrollment_monitor_frame(
+                    payload["phone"], request.session_id, request.frame
+                )
+        except sessions.SessionOwnershipError:
+            raise HTTPException(status_code=403, detail="session_not_owned")
+
+
+@app.get("/enroll/provisional-evidence")
+def enroll_provisional_evidence(
+    limit: int = Query(50, ge=1, le=100),
+    payload: dict = Depends(require_auth),
+):
+    participant_id = _authenticated_member_id(payload["phone"])
+    records = list_participant_evidence(
+        provisional_evidence_collection, participant_id, limit=limit
+    )
+    return {"records": records}
 
 
 @app.get("/enroll/reveal")
@@ -849,21 +2486,60 @@ def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
 
 @app.post("/enroll/verify-prompt")
 def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
-    try:
-        return _do_verify_prompt(
-            payload["phone"], request.session_id, request.prompt_index,
-            request.frames, request.timestamps,
-            request.monitor_frames, request.monitor_timestamps,
-            request.reveal_shown_at,
-        )
-    except sessions.SessionOwnershipError:
-        raise HTTPException(status_code=403, detail="session_not_owned")
+    frame_count = len(request.frames) + len(request.monitor_frames)
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", frame_count)
+    with _enrollment_stage(
+        "verify_prompt.request",
+        prompt_index=request.prompt_index,
+        frame_count=frame_count,
+    ):
+        try:
+            with _http_frame_processing_slot():
+                return _do_verify_prompt(
+                    payload["phone"], request.session_id, request.prompt_index,
+                    request.frames, request.timestamps or [],
+                    request.monitor_frames, request.monitor_timestamps,
+                    request.reveal_shown_at, request.monotonic_timestamps,
+                    request.frame_ids, request.frame_indices, request.attempt_number,
+                )
+        except sessions.SessionOwnershipError:
+            raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.get("/enroll/gaze-challenge")
-def enroll_gaze_challenge(dot_count: int = Query(sessions.GAZE_ENROLL_DOT_COUNT),
+def enroll_gaze_challenge(
+                           dot_count: int = Query(
+                               sessions.GAZE_ENROLL_DOT_COUNT,
+                               ge=1,
+                               le=len(sessions.GAZE_TARGET_POOL),
+                           ),
+                           enrollment_session_id: Optional[str] = Query(None),
                            payload: dict = Depends(require_auth)):
-    return _do_gaze_challenge(payload["phone"], dot_count)
+    if enrollment_session_id:
+        enrollment_session = sessions.get_session(enrollment_session_id)
+        if enrollment_session is None:
+            raise HTTPException(status_code=404, detail="invalid_session")
+        try:
+            sessions.assert_owner(enrollment_session, payload["phone"])
+        except sessions.SessionOwnershipError:
+            raise HTTPException(status_code=403, detail="session_not_owned")
+        consent = enrollment_session.get("enrollment_consent")
+        if (
+            not isinstance(consent, dict)
+            or consent.get("version") != ENROLLMENT_CONSENT_VERSION
+            or not isinstance(consent.get("consented_at"), datetime)
+        ):
+            raise HTTPException(
+                status_code=403, detail="enrollment_consent_required"
+            )
+
+    gaze_challenge = _do_gaze_challenge(payload["phone"], dot_count)
+    if enrollment_session_id:
+        enrollment_session["gaze_session_id"] = gaze_challenge["session_id"]
+        gaze_session = sessions.get_session(gaze_challenge["session_id"])
+        if gaze_session is not None:
+            gaze_session["enrollment_session_id"] = enrollment_session_id
+    return gaze_challenge
 
 
 @app.get("/enroll/gaze-reveal")
@@ -877,19 +2553,27 @@ def enroll_gaze_reveal(session_id: str = Query(...), index: int = Query(...),
 
 @app.post("/enroll/gaze-verify")
 def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", len(request.frames))
     try:
-        return _do_gaze_verify(
-            request.session_id, request.index, request.frames, request.timestamps,
-            payload["phone"],
-        )
+        with _http_frame_processing_slot():
+            return _do_gaze_verify(
+                request.session_id, request.index, request.frames, request.timestamps,
+                payload["phone"],
+            )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
 
 @app.post("/call/join-verify")
 def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", len(request.frames))
     try:
-        return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
+        with _http_frame_processing_slot():
+            return _do_join_verify(
+                payload["phone"],
+                request.frames,
+                request.gaze_session_id,
+            )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
@@ -959,6 +2643,63 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
     if _member_id(call_session) not in room["members"]:
         raise HTTPException(status_code=403, detail="not_room_member")
     return {"room_id": room_id, "members": rooms.snapshot(room_id)}
+
+
+@app.post("/call/rooms/{room_id}/livekit-token")
+def create_livekit_room_token(
+    room_id: str,
+    call_session: dict = Depends(require_call_token),
+):
+    room = rooms.get_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail="room_not_found")
+
+    member_id = _member_id(call_session)
+    if (
+        call_session.get("room_id") != room_id
+        or member_id not in room["members"]
+    ):
+        raise HTTPException(status_code=403, detail="not_room_member")
+
+    if not (
+        settings.livekit_url
+        and settings.livekit_api_key
+        and settings.livekit_api_secret
+    ):
+        raise HTTPException(status_code=503, detail="livekit_not_configured")
+
+    member = room["members"][member_id]
+    token = (
+        livekit_api.AccessToken(
+            settings.livekit_api_key,
+            settings.livekit_api_secret,
+        )
+        .with_identity(member_id)
+        .with_name(member.get("name") or call_session.get("name") or member_id)
+        .with_ttl(timedelta(seconds=LIVEKIT_TOKEN_TTL_SECONDS))
+        .with_grants(
+            livekit_api.VideoGrants(
+                room=room_id,
+                room_join=True,
+                room_create=False,
+                room_list=False,
+                room_record=False,
+                room_admin=False,
+                ingress_admin=False,
+                can_publish=True,
+                can_publish_sources=["camera", "microphone"],
+                can_subscribe=True,
+                can_publish_data=False,
+                can_update_own_metadata=False,
+            )
+        )
+        .to_jwt()
+    )
+    return {
+        "server_url": settings.livekit_url,
+        "token": token,
+        "expires_in": LIVEKIT_TOKEN_TTL_SECONDS,
+    }
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1061,6 +2802,119 @@ def _clear_challenge(call_session):
     call_session["challenge_started_at"] = None
 
 
+def _behavioral_metadata(msg):
+    """Validate optional live-frame metadata; legacy frames return None."""
+    frame_id = msg.get("frame_id")
+    sequence = msg.get("frame_sequence")
+    monotonic_timestamp = msg.get("monotonic_timestamp_ms")
+    wall_clock_timestamp = msg.get("wall_clock_timestamp_ms")
+
+    if frame_id is None and sequence is None and monotonic_timestamp is None:
+        return None
+
+    if not isinstance(frame_id, str) or not frame_id or len(frame_id) > 128:
+        return {"ok": False, "reason": "invalid_frame_id"}
+    if type(sequence) is not int or sequence < 0:
+        return {"ok": False, "reason": "invalid_frame_sequence"}
+    try:
+        monotonic = float(monotonic_timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
+    if not math.isfinite(monotonic):
+        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
+    if wall_clock_timestamp is not None:
+        try:
+            wall_clock = float(wall_clock_timestamp)
+            if not math.isfinite(wall_clock):
+                wall_clock = None
+        except (TypeError, ValueError, OverflowError):
+            wall_clock = None
+    else:
+        wall_clock = None
+    return {
+        "ok": True,
+        "frame_id": frame_id,
+        "frame_sequence": sequence,
+        "monotonic_timestamp_ms": monotonic,
+        "wall_clock_timestamp_ms": wall_clock,
+    }
+
+
+def _behavioral_risk_message(call_session):
+    """Assess accumulated observations without touching escalation state."""
+    baseline_load = call_session.get("behavioral_baseline")
+    if not isinstance(baseline_load, dict):
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["baseline_unavailable"],
+        }
+    if baseline_load.get("status") != "available":
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": list(baseline_load.get("reason_codes") or [
+                "baseline_unavailable"
+            ]),
+        }
+
+    baseline_snapshot = baseline_load.get("snapshot")
+    if not isinstance(baseline_snapshot, dict):
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["baseline_unavailable"],
+        }
+
+    try:
+        snapshot = sessions.snapshot_live_behavioral(call_session)
+        result = assess_live_behaviour(
+            {
+                "version": baseline_snapshot["profile_version"],
+                "status": "established",
+                "baseline": {
+                    "version": baseline_snapshot["baseline_version"],
+                    "status": "established",
+                    "features": baseline_snapshot["features"],
+                    "consistency": baseline_snapshot["consistency"],
+                },
+            },
+            snapshot["live_features"],
+            snapshot["quality"],
+        )
+    except Exception as exc:
+        logger.error(
+            "Behavioural risk assessment failed (%s).",
+            type(exc).__name__,
+        )
+        return {
+            "type": "behavioral_risk",
+            "status": "insufficient",
+            "risk": None,
+            "coverage": 0.0,
+            "missing_features": [],
+            "reason_codes": ["behavioral_assessment_error"],
+        }
+
+    return {
+        "type": "behavioral_risk",
+        "status": result["status"],
+        "risk": result["risk"],
+        "coverage": result["coverage"],
+        "missing_features": result["missing_features"],
+        "reason_codes": result["reason_codes"],
+    }
+
+
 def _expire_stale_challenge(call_session, tracker):
     """Resolve, as failed, a challenge whose deadline passed while the
     monitor socket was disconnected. Returns True if one was resolved."""
@@ -1123,8 +2977,21 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         return
 
     await websocket.accept()
+    rate_principal = f"call:{_member_id(call_session)}"
     tracker = _call_tracker(call_session)
     _expire_stale_challenge(call_session, tracker)
+    expired_occlusion_result = _expire_stale_occlusion_challenge(
+        call_session,
+        tracker,
+    )
+    call_session.setdefault(
+        "behavioral_last_assessment_monotonic",
+        time.monotonic(),
+    )
+    call_session.setdefault(
+        "next_challenge_at",
+        time.time() + _next_challenge_delay(),
+    )
     room_id = call_session.get("room_id")
 
     if room_id:
@@ -1166,6 +3033,16 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             call_session["challenge_prompt"],
             started_at=call_session.get("challenge_started_at"),
         ))
+    elif call_session.get("occlusion_challenge") is not None:
+        challenge = call_session["occlusion_challenge"]
+        await websocket.send_json(
+            occlusion_challenge_message(
+                challenge,
+                started_at=challenge["started_at"],
+            )
+        )
+    if expired_occlusion_result is not None:
+        await websocket.send_json(expired_occlusion_result)
 
     try:
         while True:
@@ -1174,38 +3051,130 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (
                     time.time() - call_session["challenge_started_at"]
                 )
+            occlusion_challenge = call_session.get("occlusion_challenge")
+            if occlusion_challenge is not None:
+                occlusion_timeout = CHALLENGE_TIMEOUT_SECONDS - (
+                    time.time() - occlusion_challenge["started_at"]
+                )
+                receive_timeout = (
+                    occlusion_timeout
+                    if receive_timeout is None
+                    else min(receive_timeout, occlusion_timeout)
+                )
 
             try:
                 if receive_timeout is not None and receive_timeout <= 0:
                     raise asyncio.TimeoutError
                 if receive_timeout is None:
-                    msg = await websocket.receive_json()
+                    msg = await _receive_ws_json(websocket, rate_principal)
                 else:
                     msg = await asyncio.wait_for(
-                        websocket.receive_json(), timeout=receive_timeout
+                        _receive_ws_json(websocket, rate_principal),
+                        timeout=receive_timeout,
                     )
             except asyncio.TimeoutError:
-                new_state = tracker.challenge_response(False)
-                _clear_challenge(call_session)
+                occlusion_challenge = call_session.get("occlusion_challenge")
+                if (
+                    occlusion_challenge is not None
+                    and time.time() - occlusion_challenge["started_at"]
+                    >= CHALLENGE_TIMEOUT_SECONDS
+                ):
+                    result = _finish_occlusion_challenge(
+                        call_session,
+                        tracker,
+                        timed_out=True,
+                    )
+                    await _update_room_member(
+                        call_session,
+                        websocket,
+                        tracker.state,
+                    )
+                    await websocket.send_json(result)
+                else:
+                    new_state = tracker.challenge_response(False)
+                    _clear_challenge(call_session)
 
-                if new_state == escalation.RED:
-                    await _revoke_call_session(call_session, websocket)
-                    return
+                    if new_state == escalation.RED:
+                        await _revoke_call_session(call_session, websocket)
+                        return
 
-                await _update_room_member(call_session, websocket, new_state)
-                await websocket.send_json({
-                    "type": "status",
-                    "state": new_state,
-                    "score": None,
-                    "signals": None,
-                })
+                    await _update_room_member(call_session, websocket, new_state)
+                    await websocket.send_json({
+                        "type": "status",
+                        "state": new_state,
+                        "score": None,
+                        "signals": None,
+                    })
                 continue
 
+            if msg is None:
+                continue
             mtype = msg.get("type")
 
             if mtype == "frame":
-                frame = _decode_frame(msg.get("frame", ""))
-                result = ml_signals.score_frame(frame, baseline=None)
+                behavioral_message = None
+                behavioral_metadata = _behavioral_metadata(msg)
+                try:
+                    frame, landmarks, result, frame_hash = await run_bounded_frame_work(
+                        _process_monitor_image,
+                        msg["frame"],
+                        bool(behavioral_metadata and behavioral_metadata["ok"]),
+                    )
+                except FrameProcessingBusy:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "frame_processing_busy",
+                    })
+                    continue
+                if frame is None:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "invalid_frame",
+                    })
+                    continue
+
+                if behavioral_metadata is not None:
+                    if not behavioral_metadata["ok"]:
+                        behavioral_message = {
+                            "type": "behavioral_risk",
+                            "status": "insufficient",
+                            "risk": None,
+                            "coverage": 0.0,
+                            "missing_features": [],
+                            "reason_codes": [
+                                behavioral_metadata["reason"]
+                            ],
+                        }
+                    else:
+                        sessions.process_live_behavioral_frame(
+                            call_session,
+                            landmarks,
+                            behavioral_metadata[
+                                "monotonic_timestamp_ms"
+                            ],
+                            frame_id=behavioral_metadata["frame_id"],
+                            frame_sequence_index=behavioral_metadata[
+                                "frame_sequence"
+                            ],
+                            frame_hash=frame_hash,
+                        )
+
+                        now_monotonic = time.monotonic()
+                        last_assessment = call_session.get(
+                            "behavioral_last_assessment_monotonic",
+                            0.0,
+                        )
+                        if (
+                            now_monotonic - last_assessment
+                            >= BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS
+                        ):
+                            call_session[
+                                "behavioral_last_assessment_monotonic"
+                            ] = now_monotonic
+                            behavioral_message = (
+                                _behavioral_risk_message(call_session)
+                            )
+
                 if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
                     result = {**result, "score": float(msg["debug_score"])}
                 state = tracker.feed_score(result)
@@ -1226,24 +3195,127 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     "score": result.get("score"),
                     "signals": result.get("signals"),
                 })
+                if behavioral_message is not None:
+                    await websocket.send_json(behavioral_message)
 
                 should_challenge = (
                     state == escalation.YELLOW and
                     tracker.challenge_pending and
-                    call_session.get("challenge_prompt") is None
+                    call_session.get("challenge_prompt") is None and
+                    call_session.get("occlusion_challenge") is None
                 )
-                if state == escalation.GREEN and call_session.get("challenge_prompt") is None:
+                if (
+                    state == escalation.GREEN
+                    and call_session.get("challenge_prompt") is None
+                    and call_session.get("occlusion_challenge") is None
+                ):
                     should_challenge = (
-                        time.time() - tracker.last_challenge_at >= CHALLENGE_INTERVAL_SECONDS
+                        time.time() >= call_session["next_challenge_at"]
                     )
 
                 if should_challenge:
-                    tracker.last_challenge_at = time.time()
-                    call_session["challenge_prompt"] = random.choice(sessions.PROMPTS)
-                    call_session["challenge_started_at"] = tracker.last_challenge_at
-                    await websocket.send_json(challenge_message(call_session["challenge_prompt"]))
+                    await websocket.send_json(
+                        _issue_live_challenge(call_session, tracker)
+                    )
+
+            elif mtype == "occlusion_frame":
+                current_session = get_call_session(token)
+                if current_session is not call_session:
+                    revoked = get_call_session(token, include_revoked=True)
+                    await websocket.close(code=4403 if revoked else 4401)
+                    return
+
+                try:
+                    frame = await run_bounded_frame_work(
+                        _decode_frame,
+                        msg["frame"],
+                    )
+                except FrameProcessingBusy:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "frame_processing_busy",
+                    })
+                    continue
+                if frame is None:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "invalid_frame",
+                    })
+                    continue
+                challenge, metadata_error = _occlusion_frame_metadata(
+                    call_session,
+                    msg,
+                    frame,
+                )
+                if challenge is None:
+                    detail = (
+                        "challenge_replayed"
+                        if msg.get("challenge_id")
+                        in call_session.get("completed_occlusion_challenge_ids", [])
+                        else "stale_or_unknown_challenge"
+                    )
+                    await websocket.send_json({"type": "error", "detail": detail})
+                    continue
+                if metadata_error is not None:
+                    progress = challenge["evaluator"].process_frame(
+                        None,
+                        None,
+                        quality_ok=False,
+                    )
+                else:
+                    try:
+                        face_landmarks, hands_landmarks, quality_ok = (
+                            await run_bounded_frame_work(
+                                _extract_occlusion_signals,
+                                frame,
+                            )
+                        )
+                    except FrameProcessingBusy:
+                        await websocket.send_json({
+                            "type": "error",
+                            "detail": "frame_processing_busy",
+                        })
+                        continue
+                    progress = challenge["evaluator"].process_frame(
+                        face_landmarks,
+                        hands_landmarks,
+                        quality_ok=quality_ok,
+                    )
+                await websocket.send_json({
+                    "type": "occlusion_progress",
+                    "challenge_id": challenge["challenge_id"],
+                    "status": progress["status"],
+                    "reason_code": (
+                        metadata_error or progress["reason_code"]
+                    ),
+                })
+
+            elif mtype == "occlusion_finish":
+                challenge = call_session.get("occlusion_challenge")
+                if challenge is None or msg.get("challenge_id") != challenge["challenge_id"]:
+                    detail = (
+                        "challenge_replayed"
+                        if msg.get("challenge_id")
+                        in call_session.get("completed_occlusion_challenge_ids", [])
+                        else "stale_or_unknown_challenge"
+                    )
+                    await websocket.send_json({"type": "error", "detail": detail})
+                    continue
+                result = _finish_occlusion_challenge(call_session, tracker)
+                await _update_room_member(
+                    call_session,
+                    websocket,
+                    tracker.state,
+                )
+                await websocket.send_json(result)
 
             elif mtype == "challenge_response":
+                if call_session.get("occlusion_challenge") is not None:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "occlusion_challenge_pending",
+                    })
+                    continue
                 active_challenge_prompt = call_session.get("challenge_prompt")
                 asserted = msg.get("passed")
 
@@ -1258,12 +3330,23 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     # Evaluate the supplied frames against the active challenge
                     # via cv_engine (real, Section 2). No frames, no pass.
                     response_frames = msg.get("frames") or []
-                    landmarks_seq = []
-                    for f in response_frames:
-                        frame = _decode_frame(f)
-                        landmarks = cv_engine.extract_landmarks(frame) if frame is not None else None
-                        if landmarks is not None:
-                            landmarks_seq.append(landmarks)
+                    try:
+                        landmarks_seq = await run_bounded_frame_work(
+                            _process_challenge_response_images,
+                            response_frames,
+                        )
+                    except FrameProcessingBusy:
+                        await websocket.send_json({
+                            "type": "error",
+                            "detail": "frame_processing_busy",
+                        })
+                        continue
+                    if landmarks_seq is None:
+                        await websocket.send_json({
+                            "type": "error",
+                            "detail": "invalid_frame",
+                        })
+                        continue
 
                     passed = bool(active_challenge_prompt) and cv_engine.validate_prompt(
                         active_challenge_prompt, landmarks_seq
@@ -1291,7 +3374,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     except WebSocketDisconnect:
         pass
     except Exception:
-        pass
+        logger.exception("Monitor WebSocket failed.")
     finally:
         await _mark_room_member_offline(call_session, websocket)
 
@@ -1320,6 +3403,7 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
 
     await websocket.accept()
     member_id = _member_id(call_session)
+    rate_principal = f"call:{member_id}"
     _prune_signal_rooms()
     peers = SIGNAL_ROOMS.setdefault(room_id, [])
     entry = {"ws": websocket, "member_id": member_id}
@@ -1327,7 +3411,9 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
 
     try:
         while True:
-            msg = await websocket.receive_json()
+            msg = await _receive_ws_json(websocket, rate_principal)
+            if msg is None:
+                continue
             # "from" is server-set and overwrites anything the client sent.
             payload = {**msg, "from": member_id}
             target = msg.get("to")
@@ -1345,7 +3431,7 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
     except WebSocketDisconnect:
         pass
     except Exception:
-        pass
+        logger.exception("Signaling WebSocket failed.")
     finally:
         if entry in peers:
             peers.remove(entry)

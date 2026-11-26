@@ -55,16 +55,20 @@ export default function CallJoinPage() {
   }, [hasJwt, navigate]);
 
   /* ── Screen 1: gaze passed -> exchange it for a call token ── */
-  const handleGazePass = useCallback((gazeSessionId) => {
+  const handleGazePass = useCallback((gazeSessionId, cameraFrames) => {
     setBusy(true);
     setError(null);
+
+    if (!Array.isArray(cameraFrames) || cameraFrames.length < 3) {
+      setError("Could not capture fresh camera frames. Please retry the verification.");
+      setBusy(false);
+      return;
+    }
 
     fetch("/call/join-verify", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...jwtHeaders() },
-      // The backend reads `gaze_session_id` (JoinVerifyRequest); `frames` is
-      // optional there and the gaze step has already proven a live face.
-      body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: [] }),
+      body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: cameraFrames }),
     })
       .then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
       .then(({ status, data }) => {

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import NavBar from "../components/NavBar";
+import LiveKitCallMedia from "../components/LiveKitCallMedia";
 import { callTheme } from "../utils/callTheme";
-import { callHeaders, clearCallToken, getCallToken, maskPhone, wsUrl } from "../utils/callApi";
+import { callHeaders, clearCallToken, getCallToken, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
+import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
 
 /*
  * In-call monitoring.
@@ -11,8 +13,8 @@ import { promptDuration, promptLabel } from "../utils/promptLabels";
  * Opens ws://<host>/call/monitor?token=<call_token> and speaks the full
  * message schema:
  *
- *   incoming: status | challenge | error | room_snapshot | member_update
- *   outgoing: frame  | challenge_response
+ *   incoming: status | challenge | occlusion_challenge | error | room_snapshot | member_update
+ *   outgoing: frame  | challenge_response | occlusion_frame | occlusion_finish
  *
  * Frames go out every FRAME_INTERVAL_MS while the socket is open, the tab is
  * visible and no challenge is running; during a challenge they are buffered
@@ -33,15 +35,23 @@ const roomStyles = `
   @media(max-width:820px){ .cr-grid { grid-template-columns: 1fr; } }
 
   .cr-cam { background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-            overflow: hidden; position: relative; aspect-ratio: 4 / 3; }
-  .cr-cam video { width: 100%; height: 100%; object-fit: cover; display: block; transform: scaleX(-1); }
-  .cr-camlabel {
-    position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px;
-    background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.1); border-radius: 20px;
-    padding: 4px 12px; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--cyan);
-  }
-  .cr-livedot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: crblink 1.4s infinite; }
-  @keyframes crblink { 0%,100%{opacity:1} 50%{opacity:.3} }
+            overflow: hidden; position: relative; min-height: 380px; }
+  .cr-media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+  .cr-media-tile { position: relative; aspect-ratio: 4 / 3; min-width: 0; overflow: hidden;
+                   background: rgba(0,0,0,.35); }
+  .cr-media-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cr-media-tile.local video { transform: scaleX(-1); }
+  .cr-media-placeholder { width: 100%; height: 100%; display: flex; flex-direction: column;
+                          align-items: center; justify-content: center; gap: 6px; color: var(--text); }
+  .cr-media-placeholder small { color: var(--muted); }
+  .cr-media-label { position: absolute; bottom: 10px; left: 10px; padding: 4px 9px;
+                    border-radius: 16px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; }
+  .cr-media-status { position: absolute; top: 12px; left: 12px; z-index: 3; padding: 4px 10px;
+                     border-radius: 16px; background: rgba(0,0,0,.6); color: var(--text); font-size: 11px; }
+  .cr-monitor-video { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
+  .cr-media-controls { display: flex; justify-content: center; gap: 10px; padding: 12px; flex-wrap: wrap; }
+  .cr-audio-start { margin: 0 auto 8px; }
+  .cr-media-error, .cr-media-loading { padding: 32px 16px; text-align: center; color: var(--amber); }
 
   .cr-badge {
     position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 10px;
@@ -123,6 +133,7 @@ export default function CallRoomPage() {
 
   const [status, setStatus] = useState({ state: null, score: null, signals: null });
   const [members, setMembers] = useState([]);
+  const [selfMemberId, setSelfMemberId] = useState(null);
   const [challenge, setChallenge] = useState(null);
   const [fatal, setFatal] = useState(null);      // { title, message } — terminal
   const [notice, setNotice] = useState(null);    // transient server "error" messages
@@ -130,10 +141,15 @@ export default function CallRoomPage() {
   const [copied, setCopied] = useState(false);
   const [devEnabled, setDevEnabled] = useState(false);
   const [devScore, setDevScore] = useState(0.9);
+  const [behavioralRisk, setBehavioralRisk] = useState({
+    status: "insufficient",
+    risk: null,
+    coverage: 0,
+  });
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const streamRef = useRef(null);
+  const liveKitRoomRef = useRef(null);
   const wsRef = useRef(null);
   const frameTimerRef = useRef(null);
   const reconnectTimerRef = useRef(null);
@@ -143,46 +159,43 @@ export default function CallRoomPage() {
   const challengeFramesRef = useRef([]);
   const challengeTimersRef = useRef([]);
   const awaitingChallengeResultRef = useRef(false);
+  const frameIdCounterRef = useRef(0);
+  const performanceStartRef = useRef(null);
+  useEffect(() => {
+    performanceStartRef.current = performance.now();
+  }, []);
 
   // Read inside the socket effect without making it a dependency.
   const devRef = useRef({ enabled: false, score: 0.9 });
   useEffect(() => { devRef.current = { enabled: devEnabled, score: devScore }; }, [devEnabled, devScore]);
 
   const callToken = getCallToken();
-  const ownMask = maskPhone(typeof window !== "undefined" ? localStorage.getItem("ds_phone") || "" : "");
 
   /* ── No call token at all: the user never passed join-verify ── */
   useEffect(() => {
     if (!callToken) navigate("/call/join", { replace: true });
   }, [callToken, navigate]);
 
-  /* ── Camera ── */
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: 640, height: 480, facingMode: "user" }, audio: false,
-        });
-        streamRef.current = stream;
-        if (!mounted) {
-          stream.getTracks().forEach(t => t.stop());
-          return;
-        }
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        video.playsInline = true;
-        await video.play();
-      } catch (err) {
-        console.error("Camera error:", err);
-        setNotice("Camera unavailable — monitoring can't run without it.");
-      }
-    })();
-    return () => {
-      mounted = false;
-      if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
-    };
+  const handleRoomReady = useCallback((room) => {
+    liveKitRoomRef.current = room;
+  }, []);
+
+  const handleMediaError = useCallback((error) => {
+    console.error("[call] LiveKit media error:", error);
+    if (error?.status === 401) {
+      clearCallToken();
+      setFatal({ title: "Session expired", message: MSG_EXPIRED });
+      return;
+    }
+    if (error?.status === 403 || error?.status === 404) {
+      setNotice("Room access could not be verified. Leave and rejoin the call.");
+      return;
+    }
+    setNotice("Secure media is unavailable. Check your camera, microphone and network permissions.");
+  }, []);
+
+  const setMonitorVideoElement = useCallback((video) => {
+    videoRef.current = video;
   }, []);
 
   /* ── One JPEG data URL from the current video frame, 320px wide ── */
@@ -235,7 +248,17 @@ export default function CallRoomPage() {
       const frame = grabFrame();
       if (!frame) return;
 
-      const message = { type: "frame", frame };
+      frameIdCounterRef.current += 1;
+      const message = {
+        type: "frame",
+        frame,
+        frame_id: `frame-${Date.now()}-${frameIdCounterRef.current}`,
+        frame_sequence: frameIdCounterRef.current,
+        monotonic_timestamp_ms: performanceStartRef.current === null
+          ? null
+          : performance.now() - performanceStartRef.current,
+        wall_clock_timestamp_ms: Date.now(),
+      };
       if (devRef.current.enabled) message.debug_score = devRef.current.score;
       ws.send(JSON.stringify(message));
     };
@@ -247,19 +270,34 @@ export default function CallRoomPage() {
 
     /* ── Challenge: record ~10 fps for the prompt's duration, then answer ── */
     const startChallenge = (msg) => {
+      const isOcclusion = msg.type === "occlusion_challenge";
       const prompt = msg.prompt || "";
 
       // The server states its own timing (ws-protocol.md §4). Count down from
       // remaining_seconds, NOT timeout_seconds: on a reconnect the deadline
       // still runs from when the challenge was first issued, so a resumed
       // challenge has less than the full window left.
-      const countdownSec = positiveNumber(
+      const deadlineRemainingSec = positiveNumber(
         msg.remaining_seconds,
         positiveNumber(msg.timeout_seconds, DEFAULT_CHALLENGE_TIMEOUT),
       );
       // Capture length is per-prompt and also server-stated; promptDuration()
       // is only a fallback for a server that predates duration_seconds.
-      const durationSec = positiveNumber(msg.duration_seconds, promptDuration(prompt));
+      const captureDurationSec = Math.min(
+        deadlineRemainingSec,
+        positiveNumber(msg.duration_seconds, promptDuration(prompt)),
+      );
+      const countdownSec = isOcclusion ? captureDurationSec : deadlineRemainingSec;
+      const durationSec = isOcclusion
+        ? captureDurationSec
+        : positiveNumber(msg.duration_seconds, promptDuration(prompt));
+      const nextFrameSequence = Number(msg.next_frame_sequence);
+      if (isOcclusion && Number.isSafeInteger(nextFrameSequence) && nextFrameSequence > 0) {
+        frameIdCounterRef.current = Math.max(
+          frameIdCounterRef.current,
+          nextFrameSequence - 1,
+        );
+      }
 
       clearChallengeTimers();
       challengeActiveRef.current = true;
@@ -267,16 +305,34 @@ export default function CallRoomPage() {
       awaitingChallengeResultRef.current = false;
 
       setChallenge({
+        kind: isOcclusion ? "occlusion" : "facial",
+        challengeId: msg.challenge_id || null,
         prompt,
-        label: promptLabel(prompt),
+        label: isOcclusion ? msg.instruction : promptLabel(prompt),
         remaining: Math.ceil(countdownSec),
         phase: "recording",
+        progress: "waiting_for_action",
         result: null,
       });
 
       const capture = setInterval(() => {
         const frame = grabFrame();
-        if (frame) challengeFramesRef.current.push(frame);
+        if (!frame) return;
+        if (isOcclusion) {
+          const ws = wsRef.current;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          frameIdCounterRef.current += 1;
+          ws.send(JSON.stringify({
+            type: "occlusion_frame",
+            challenge_id: msg.challenge_id,
+            frame,
+            frame_id: `occlusion-${Date.now()}-${frameIdCounterRef.current}`,
+            frame_sequence: frameIdCounterRef.current,
+            monotonic_timestamp_ms: performance.now(),
+          }));
+        } else {
+          challengeFramesRef.current.push(frame);
+        }
       }, CHALLENGE_FPS_MS);
 
       const tick = setInterval(() => {
@@ -285,15 +341,22 @@ export default function CallRoomPage() {
 
       const finish = setTimeout(() => {
         clearInterval(capture);
-        const frames = [...challengeFramesRef.current];
-        challengeFramesRef.current = [];
         challengeActiveRef.current = false;
 
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
-          // No `passed` flag: the server decides from these frames.
-          ws.send(JSON.stringify({ type: "challenge_response", frames }));
-          awaitingChallengeResultRef.current = true;
+          if (isOcclusion) {
+            ws.send(JSON.stringify({
+              type: "occlusion_finish",
+              challenge_id: msg.challenge_id,
+            }));
+          } else {
+            const frames = [...challengeFramesRef.current];
+            // No `passed` flag: the server decides from these frames.
+            ws.send(JSON.stringify({ type: "challenge_response", frames }));
+            awaitingChallengeResultRef.current = true;
+          }
+          challengeFramesRef.current = [];
           setChallenge(prev => (prev ? { ...prev, phase: "sent" } : prev));
         } else {
           setChallenge(null);
@@ -311,6 +374,19 @@ export default function CallRoomPage() {
       challengeTimersRef.current = [close];
     };
 
+    const showOcclusionResult = (status) => {
+      clearChallengeTimers();
+      const result = status === "occlusion_verified"
+        ? "occlusion_verified"
+        : status === "insufficient_camera_quality"
+          ? "insufficient_camera_quality"
+          : "challenge_failed";
+      setChallenge(prev => (prev
+        ? { ...prev, phase: "result", progress: result, result }
+        : prev));
+      challengeTimersRef.current = [setTimeout(() => setChallenge(null), 3000)];
+    };
+
     /* ── Every message type in the schema ── */
     const handleMessage = (msg) => {
       switch (msg.type) {
@@ -324,8 +400,35 @@ export default function CallRoomPage() {
           }
           break;
 
+        case "behavioral_risk":
+          setBehavioralRisk({
+            status: msg.status === "low_risk"
+              || msg.status === "elevated_risk"
+              ? msg.status
+              : "insufficient",
+            risk: typeof msg.risk === "number" ? msg.risk : null,
+            coverage: typeof msg.coverage === "number" ? msg.coverage : 0,
+          });
+          break;
+
         case "challenge":
+        case "occlusion_challenge":
           startChallenge(msg);
+          break;
+
+        case "occlusion_progress":
+          setChallenge(prev => (
+            prev && prev.challengeId === msg.challenge_id
+              ? { ...prev, progress: msg.status }
+              : prev
+          ));
+          break;
+
+        case "occlusion_result":
+          if (msg.state) {
+            setStatus(prev => ({ ...prev, state: msg.state, score: null, signals: null }));
+          }
+          showOcclusionResult(msg.status);
           break;
 
         case "error":
@@ -334,20 +437,14 @@ export default function CallRoomPage() {
           break;
 
         case "room_snapshot":
-          setMembers(Array.isArray(msg.members) ? msg.members : []);
+          setMembers(membersWithStableIds(msg.members));
+          if (typeof msg.self_member_id === "string") {
+            setSelfMemberId(msg.self_member_id);
+          }
           break;
 
         case "member_update": {
-          // Patched by phone_masked — the only stable per-member key the
-          // backend sends on both room_snapshot and member_update.
-          const key = msg.phone_masked;
-          setMembers(prev => {
-            const known = prev.some(m => m.phone_masked === key);
-            if (!known) {
-              return [...prev, { name: msg.name, phone_masked: key, state: msg.state, last_seen: Date.now() / 1000 }];
-            }
-            return prev.map(m => (m.phone_masked === key ? { ...m, name: msg.name ?? m.name, state: msg.state } : m));
-          });
+          setMembers(prev => upsertMemberById(prev, msg));
           break;
         }
 
@@ -451,17 +548,19 @@ export default function CallRoomPage() {
   const handleLeave = useCallback(() => {
     leavingRef.current = true;
 
-    fetch(`/call/rooms/${encodeURIComponent(roomId)}/leave`, {
+    const leaveRequest = fetch(`/call/rooms/${encodeURIComponent(roomId)}/leave`, {
       method: "POST",
       headers: callHeaders(),
     })
-      .catch(() => { /* leaving anyway */ })
-      .finally(() => {
+      .catch(() => { /* leaving anyway */ });
+    const disconnectRequest = liveKitRoomRef.current?.disconnect()
+      .catch((error) => console.warn("[call] LiveKit disconnect failed:", error));
+
+    Promise.all([leaveRequest, Promise.resolve(disconnectRequest)]).finally(() => {
         const ws = wsRef.current;
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           ws.close(1000, "left the call");
         }
-        if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
         navigate("/profile");
       });
   }, [roomId, navigate]);
@@ -499,14 +598,26 @@ export default function CallRoomPage() {
           {/* ── Left: own preview + traffic light ── */}
           <div>
             <div className="cr-cam">
-              <video ref={videoRef} playsInline muted autoPlay />
-              <div className="cr-camlabel"><div className="cr-livedot" />You</div>
+              <LiveKitCallMedia
+                roomId={roomId}
+                members={members}
+                onError={handleMediaError}
+                onRoomReady={handleRoomReady}
+                onMonitorVideoElement={setMonitorVideoElement}
+              />
               <div className="cr-badge">
                 <div className={`cr-light ${stateKey}`} />
                 <div>
                   <div className={`cr-badge-text ${stateKey}`}>{stateWord}</div>
                   <div className="cr-score">score {scoreText}</div>
                 </div>
+              </div>
+              <div className="cr-notice" role="status">
+                {behavioralRisk.status === "insufficient"
+                  ? "Behavioural data: collecting or insufficient — no conclusion"
+                  : behavioralRisk.status === "elevated_risk"
+                    ? "Behavioural risk indicator: elevated — this is not proof of a deepfake"
+                    : "Behavioural risk indicator: low"}
               </div>
             </div>
             {/* Hidden encoder canvas — 320px wide frames for the socket. */}
@@ -549,9 +660,9 @@ export default function CallRoomPage() {
               {members.length === 0 && <div className="cp-text">Waiting for the room…</div>}
               {members.map((member) => {
                 const inactive = member.state === "offline" || member.state === "stale";
-                const isSelf = !!ownMask && member.phone_masked === ownMask;
+                const isSelf = member.member_id === selfMemberId;
                 return (
-                  <div className={`cr-person ${inactive ? "inactive" : ""}`} key={member.phone_masked}>
+                  <div className={`cr-person ${inactive ? "inactive" : ""}`} key={member.member_id}>
                     <div className={`cr-dot ${memberDotClass(member.state)}`} />
                     <div className="cr-person-name">
                       {member.name || "Unknown"}{" "}
@@ -573,25 +684,60 @@ export default function CallRoomPage() {
           <div className="cr-modal">
             {challenge.phase === "recording" && (
               <>
-                <h2>Liveness check</h2>
+                <h2>{challenge.kind === "occlusion" ? "Occlusion liveness check" : "Liveness check"}</h2>
                 <div className="cr-prompt">{challenge.label}</div>
                 <div className="cr-countdown">{challenge.remaining}</div>
-                <p>Do it now, facing the camera.</p>
+                <p>
+                  {challenge.kind === "occlusion"
+                    ? ({
+                      waiting_for_action: "Waiting for action",
+                      hand_detected: "Hand detected",
+                      occlusion_verified: "Occlusion verified",
+                      challenge_failed: "Challenge failed",
+                      insufficient_camera_quality: "Insufficient camera quality",
+                    }[challenge.progress] || "Waiting for action")
+                    : "Do it now, facing the camera."}
+                </p>
               </>
             )}
             {challenge.phase === "sent" && (
               <>
-                <h2>Checking…</h2>
+                <h2>{challenge.kind === "occlusion" ? "Verifying hand movement…" : "Checking…"}</h2>
                 <div className="cp-spinner" style={{ marginTop: 18 }} />
               </>
             )}
             {challenge.phase === "result" && (
-              <>
-                <h2 style={{ color: challenge.result === "red" ? "var(--red)" : "var(--green)" }}>
-                  {challenge.result === "red" ? "Verification failed" : "Verified"}
-                </h2>
-                <p>{challenge.result === "red" ? MSG_REVOKED : "You're good — back to the call."}</p>
-              </>
+              challenge.kind === "occlusion" ? (
+                <>
+                  <h2 style={{
+                    color: challenge.result === "occlusion_verified"
+                      ? "var(--green)"
+                      : challenge.result === "challenge_failed"
+                        ? "var(--red)"
+                        : "var(--amber)",
+                  }}>
+                    {challenge.result === "occlusion_verified"
+                      ? "Occlusion verified"
+                      : challenge.result === "challenge_failed"
+                        ? "Challenge failed"
+                        : "Insufficient camera quality"}
+                  </h2>
+                  <p>
+                    {challenge.result === "occlusion_verified"
+                      ? "The requested hand movement was observed."
+                      : challenge.result === "challenge_failed"
+                        ? "The requested action was not verified. This result alone will not end the call."
+                        : "We could not verify the action because the camera evidence was insufficient."}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2 style={{ color: challenge.result === "red" ? "var(--red)" : "var(--green)" }}>
+                    {challenge.result === "red" ? "Verification failed" : "Verified"}
+                  </h2>
+                  <p>{challenge.result === "red" ? MSG_REVOKED : "You're good — back to the call."}</p>
+                </>
+              )
             )}
           </div>
         </div>

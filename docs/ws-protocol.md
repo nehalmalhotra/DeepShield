@@ -14,6 +14,13 @@ Contract for clients (browser app, browser extension). Version: matches backend 
 JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
 
 A call token is bound to one user and holds the live escalation state. It is revoked permanently when the escalation state reaches `red`. Recovery is a new `POST /call/join-verify`.
+WebSocket payloads are subject to `MAX_WS_MESSAGE_BYTES`, per-token message
+limits, and per-token frame limits. Image payloads must be valid JPEG or PNG,
+within `MAX_ENCODED_FRAME_BYTES`, `MAX_FRAME_WIDTH`, `MAX_FRAME_HEIGHT`, and
+`MAX_FRAME_PIXELS`. HTTP request bodies are capped by `MAX_HTTP_BODY_BYTES`.
+Frame processing has a bounded concurrency limit
+(`MAX_CONCURRENT_FRAME_WORK`); overload is rejected instead of queued without
+limit.
 
 ---
 
@@ -30,9 +37,9 @@ On accept, the server sends, in order:
 
 1. `room_snapshot` — only if the call token is currently in a room.
 2. `status` — always. State is `green` on a first connect, or the resumed state on a reconnect.
-3. `challenge` — only if a challenge was outstanding when the socket dropped.
+3. `challenge` or `occlusion_challenge` — if one was outstanding when the socket dropped.
 
-A challenge whose `timeout_seconds` elapsed while the socket was disconnected is resolved as failed *before* step 2, so the first `status` may be `red` (and is then immediately followed by a 4403 close).
+A legacy challenge whose `timeout_seconds` elapsed while the socket was disconnected is resolved as failed *before* step 2, so the first `status` may be `red` (and is then immediately followed by a 4403 close). An occlusion challenge times out to a separate `occlusion_result`; it does not independently revoke the call token.
 
 ### Close codes
 
@@ -64,8 +71,8 @@ All messages are JSON objects with a `type` field.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `type` | string | yes | `"frame"` |
-| `frame` | string | yes | JPEG data URL or bare base64. An undecodable value scores as a normal frame with no face. |
-| `debug_score` | number | no | 0..1. Overrides the computed score. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`. Ignored otherwise. |
+| `frame` | string | yes | JPEG data URL or bare base64 PNG/JPEG. Invalid or oversized images receive `error: invalid_frame` and are not scored. |
+| `debug_score` | number | no | 0..1. Overrides the computed score. Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, or when `APP_ENV=development` and `DEBUG_METRICS` is unset. Ignored otherwise. |
 
 Every `frame` produces exactly one `status` reply, and may be followed by a `challenge`.
 
@@ -83,13 +90,49 @@ Every `frame` produces exactly one `status` reply, and may be followed by a `cha
 |---|---|---|---|
 | `type` | string | yes | `"challenge_response"` |
 | `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. **This is what decides the result.** |
-| `passed` | boolean | no | Client-asserted result. Honoured **only** when `DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development` — the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
+| `passed` | boolean | no | Client-asserted result. Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, or when `APP_ENV=development` and `DEBUG_METRICS` is unset — the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
 
 Outside the debug gate the result is server-decided: `frames` are run through the CV engine against the active prompt, and a response whose `frames` are absent, empty, or contain no detectable face resolves as **failed** regardless of `passed`.
+
+Join gaze sessions must contain at least `GAZE_JOIN_DOT_COUNT` dots (currently
+2), reveal and verify each dot in order, and pass every dot using server-side
+gaze analysis. The join gate consumes a valid session once. A client-supplied
+`passed` field is not part of the gaze verification request and is rejected.
 
 A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403.
 
 Produces exactly one `status` reply.
+
+### `occlusion_frame`
+
+```json
+{
+  "type": "occlusion_frame",
+  "challenge_id": "server-issued-id",
+  "frame": "data:image/jpeg;base64,...",
+  "frame_id": "unique-client-frame-id",
+  "frame_sequence": 42,
+  "monotonic_timestamp_ms": 12345.6
+}
+```
+
+An `occlusion_frame` is accepted only for the currently pending server-issued challenge. Frame IDs and decoded image content must be unique; sequence numbers and monotonic timestamps must increase. Wall-clock time is not accepted as freshness evidence. Each accepted frame is independently analyzed by the server's Face Mesh and MediaPipe Hands pipelines. The client cannot assert a pass.
+
+### `occlusion_finish`
+
+```json
+{"type": "occlusion_finish", "challenge_id": "server-issued-id"}
+```
+
+`occlusion_finish` closes the active capture window for that challenge. A missing, stale, already completed, or mismatched challenge ID is rejected. Occlusion outcomes are informational and do not alone revoke a call token.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `challenge_id` | string | yes | The ID from the active `occlusion_challenge`; unique per challenge. |
+| `frame` | string | yes for `occlusion_frame` | JPEG data URL or bare base64. |
+| `frame_id` | string | yes for `occlusion_frame` | Unique ID per captured frame. |
+| `frame_sequence` | integer | yes for `occlusion_frame` | Must strictly increase within the challenge. |
+| `monotonic_timestamp_ms` | number | yes for `occlusion_frame` | Finite and strictly increasing; wall-clock time is not used. |
 
 ### Unknown types
 
@@ -143,6 +186,65 @@ Issued when: the state transitions into `yellow`, or the state is `green` and `C
 
 Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `duration_seconds` unchanged and `remaining_seconds` reduced by the time the socket was away. A client must count down from `remaining_seconds`, not `timeout_seconds`: the deadline runs from the original issue, so a resumed challenge has less time than the full window. `remaining_seconds: 0` means the deadline has already passed and the challenge is about to resolve as failed.
 
+### `occlusion_challenge`
+
+```json
+{
+  "type": "occlusion_challenge",
+  "challenge_id": "server-issued-id",
+  "prompt": "cover_left_eye",
+  "instruction": "Cover your LEFT eye with your hand.",
+  "timeout_seconds": 20.0,
+  "duration_seconds": 8.0,
+  "next_frame_sequence": 1,
+  "remaining_seconds": 20.0
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"occlusion_challenge"` |
+| `challenge_id` | string | no | Unique server-issued ID, reused only when re-issuing this pending challenge after reconnect. |
+| `prompt` | string | no | One of the six occlusion action keys. |
+| `instruction` | string | no | Human-readable instruction for the selected action. |
+| `timeout_seconds` | number | no | Server deadline from initial issue. |
+| `duration_seconds` | number | no | Client capture duration, capped by the server timeout. |
+| `next_frame_sequence` | integer | no | Minimum next sequence, allowing a full page reconnect to resume safely. |
+| `remaining_seconds` | number | no | Remaining server deadline, reduced across reconnects. |
+
+The server randomly selects from six hand/face occlusion actions, prevents immediate repetition of the same occlusion type when alternatives exist, and forces at least one occlusion action in every three issued live challenge opportunities. Challenge scheduling and the active evaluator live in the per-call-token record and resume on reconnect. No second challenge is issued while either challenge type is pending.
+
+### `occlusion_progress`
+
+During frame capture the server sends `occlusion_progress` with status `waiting_for_action`, `hand_detected`, `occlusion_verified`, or `insufficient_camera_quality`.
+
+```json
+{
+  "type": "occlusion_progress",
+  "challenge_id": "server-issued-id",
+  "status": "hand_detected",
+  "reason_code": "target_region_occluded"
+}
+```
+
+### `occlusion_result`
+
+The final status is `occlusion_verified`, `failed`, or `insufficient_camera_quality`, with a non-sensitive `reason_code` and the current call `state`.
+
+```json
+{
+  "type": "occlusion_result",
+  "challenge_id": "server-issued-id",
+  "status": "occlusion_verified",
+  "reason_code": "challenge_passed",
+  "state": "green"
+}
+```
+
+Neither message contains face or hand landmarks, raw frames, biometric baselines, or internal thresholds.
+
+Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious and one failed occlusion challenge does not disconnect the participant.
+
 ### `error`
 
 ```json
@@ -186,6 +288,10 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | `members[].last_seen` | number | no | Unix seconds, float. |
 
 Sent once on connect, only if the call token is in a room. `stale` is computed at read time: `now - last_seen > MEMBER_STALE_SECONDS` (default 30) overrides the stored state.
+
+`member_id` is the only participant identity key. `phone_masked` and `name`
+are display-only and must never be used to merge, reconcile, or authorize
+participants.
 
 ### `member_update`
 
@@ -345,21 +451,26 @@ A message sent while no other peer is connected is **not** buffered — it is dr
 ## 9. REST routes
 
 Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization: Bearer <call_token>`; **none** = unauthenticated.
+Enrollment monitor and prompt responses echo `X-Request-ID`; the backend logs that ID with the method, path, status, and duration. Clients should generate a fresh ID for each request so transport errors can be matched to backend records.
 
 | Method | Path | Auth | Request body | 200 response |
 |---|---|---|---|---|
 | POST | `/auth/send-otp` | none | `{"phone": str, "name": str}` | `{"ok": true, "dev_otp": str}` (`dev_otp` only when `APP_ENV=development`) |
 | POST | `/auth/verify-otp` | none | `{"phone": str, "otp": str}` | `{"ok": true, "token": str}` |
-| GET | `/enroll/challenge` | JWT | — | `{"session_id": str, "prompts": [{"id": int, "type": str, "instruction": str, "max_duration_ms": int}]}` |
-| GET | `/enroll/reveal?session_id&index` | JWT | — | `{"param": "left"\|"right"\|null, "revealed_at": float\|null, "error": str?}` — `revealed_at` is unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
-| POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {"continuity_ok": bool, "identity_consistent": bool, ...}?}` — `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved |
-| GET | `/enroll/gaze-challenge?dot_count` | JWT | — | `{"session_id": str, "dot_count": int}` |
+| GET | `/enroll/challenge` | JWT | — | `{"session_id": str, "prompts": [{"id": int, "type": str, "instruction": str, "max_duration_ms": int}], "evidence_retention_seconds": int}` — requires an existing authenticated user profile |
+| POST | `/enroll/consent` | JWT | `{"session_id": str, "consent": true}` | `{"ok": true, "consented_at": datetime}` — timestamp and consent version are server-controlled; only the session owner can consent |
+| POST | `/enroll/monitor` | JWT | `{"session_id": str, "frame": str}` | `{"ok": true, "face_present": bool, "continuity_ok": bool, "identity_consistent": bool}` — one bounded frame per heartbeat; continuity timestamps are server-generated |
+| GET | `/enroll/provisional-evidence` | JWT | optional `limit` (1..100) | `{"records": [...]}` — returns only the authenticated participant's sanitized, unexpired attempt metadata |
+| GET | `/enroll/reveal?session_id&index` | JWT | — | `{"param": "left"\|"right"\|null, "revealed_at": float\|null, "next_attempt_number": int?, "error": str?}` — attempt number is server-derived; `revealed_at` is unix **milliseconds** |
+| POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {"continuity_ok": bool, "identity_consistent": bool, ...}?}` — `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved; monitor fields remain for older clients |
+| GET | `/enroll/gaze-challenge?dot_count&enrollment_session_id?` | JWT | — | `{"session_id": str, "dot_count": int}` — when linked to enrollment, requires recorded owner consent |
 | GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
 | POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
 | GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
+| POST | `/call/rooms/{room_id}/livekit-token` | CALL | — | `{"server_url": str, "token": str, "expires_in": 300}` |
 | POST | `/call/rooms/{room_id}/leave` | CALL | — | `{"ok": true}` |
 | GET | `/call/rooms/{room_id}` | CALL | — | `{"room_id": str, "members": [member]}` |
 
@@ -374,9 +485,11 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 401 | `invalid_token` / `token_expired` | JWT routes |
 | 401 | `invalid_call_token` | CALL routes; includes revoked tokens **except** `/call/me` |
 | 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify` — session belongs to another phone |
-| 403 | `not_room_member` | `GET /call/rooms/{room_id}` |
+| 403 | `enrollment_consent_required` | Enrollment gaze/action verification without an owner-consented session |
+| 403 | `not_room_member` | `GET /call/rooms/{room_id}`, `POST /call/rooms/{room_id}/livekit-token` |
 | 404 | `not_enrolled` | `/call/join-verify` — no record, or a record with no `face_encoding` |
-| 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}` |
+| 404 | `room_not_found` | room routes including `/call/rooms/{room_id}/livekit-token` |
+| 503 | `livekit_not_configured` | `POST /call/rooms/{room_id}/livekit-token` when LiveKit is not configured |
 | 429 | `otp_cooldown` | `/auth/send-otp` within 30 s of the previous send |
 
 Non-error failures that return **200** with `ok: false`:
@@ -392,5 +505,43 @@ Non-error failures that return **200** with `ok: false`:
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
 - `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- Enrollment camera processing starts only after `POST /enroll/consent`; the server also checks consent before processing linked gaze and action frames. Failed or incomplete action attempts are isolated in `provisional_verification_evidence`, expire via the MongoDB TTL index, and contain no frames, encodings, landmarks, or feature vectors.
+- `GET /enroll/provisional-evidence` derives the participant from the JWT and only returns that participant's unexpired sanitized metadata. The shared dashboard does not receive these records.
+- Join verification requires at least two dots; a successfully used gaze session cannot be reused.
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
+- `POST /call/rooms/{room_id}/livekit-token` requires the caller's call token to be bound to that room and a current room member. The token uses the server-issued `member_id`, expires after 300 seconds, and grants room-scoped camera/microphone publishing and subscription only. It does not grant data publishing or room administration; the API secret is never returned.
 - `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.
+
+## Shared participant analysis contract (schema only)
+
+Phase 0 defines a versioned Pydantic contract in
+`backend/api/security_event.py`; it does not add an event WebSocket or
+dashboard fan-out. Client submissions omit `participant_id`, `source`, and
+`server_received_at`. The backend constructs those values from authenticated
+room context and sets `source` to `participant_reported`.
+
+```json
+{
+  "schema_version": "1.0",
+  "meeting_id": "meeting-opaque-id",
+  "participant_id": "server-member-id",
+  "assessment_sequence": 7,
+  "server_received_at": "2026-11-25T18:00:00Z",
+  "claimed_observation_time": "2026-11-25T17:59:58Z",
+  "source": "participant_reported",
+  "model_version": "local-worker-1",
+  "processing_status": "ready",
+  "evidence_sufficiency": "sufficient",
+  "risk_summary": {
+    "status": "low_risk",
+    "score": 0.18
+  },
+  "reason_codes": ["quality_ok"]
+}
+```
+
+Only the sanitized status/score summary and reason codes are in this contract.
+Raw face encodings, personal behavioral baselines, landmarks, biometric
+feature arrays, and video frames are forbidden fields. The provenance label
+does not attest that a client model actually ran; the summary remains
+participant-reported.

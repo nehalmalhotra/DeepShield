@@ -13,12 +13,16 @@ landmarks 468-477 yet). That's the right boundary for this test anyway: the
 CV pass/fail math itself is already covered in test_gaze.py; this test is
 about the join-verify GATING logic end to end through the real endpoint.
 """
+from datetime import datetime, timezone
+
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 import api.main as m
 import sessions
 from auth_jwt import issue_token
+from test_support import VALID_JPEG_DATA_URL
 
 
 @pytest.fixture()
@@ -29,21 +33,41 @@ def client():
 def _passed_gaze_session(phone, dot_count=2):
     session_id, session = sessions.create_gaze_session(phone=phone, dot_count=dot_count)
     for i in range(dot_count):
+        sessions.reveal_gaze(session_id, i)
         sessions.record_gaze_result(session, i, True)
     return session_id
 
 
-def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client):
+def _verified_user(phone, name):
+    now = datetime.now(timezone.utc)
+    return {
+        "phone": phone,
+        "name": name,
+        "face_encoding": [0.1] * 128,
+        "identity_verification": {
+            "status": "verified",
+            "checks_passed": 3,
+            "checks_required": 3,
+            "verified_at": now,
+        },
+        "enrollment_consent": {
+            "version": m.ENROLLMENT_CONSENT_VERSION,
+            "consented_at": now,
+        },
+    }
+
+
+def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client, monkeypatch):
     token = issue_token("1111222233")
     headers = {"Authorization": f"Bearer {token}"}
-    m.users_collection.insert_one({
-        "phone": "1111222233", "name": "Alice", "face_encoding": [0.1] * 128,
-    })
+    m.users_collection.insert_one(_verified_user("1111222233", "Alice"))
+    monkeypatch.setattr(m, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8))
+    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
 
     gaze_session_id = _passed_gaze_session("1111222233", dot_count=2)
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": ["fresh-frame-1", "fresh-frame-2", "fresh-frame-3"],
         "gaze_session_id": gaze_session_id,
     })
 
@@ -61,7 +85,7 @@ def test_join_verify_rejects_missing_enrollment(client):
     gaze_session_id = _passed_gaze_session("2222333344", dot_count=2)
 
     response = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": gaze_session_id,
     })
 
@@ -73,7 +97,9 @@ def test_join_verify_fails_with_no_gaze_session_id(client):
     token = issue_token("4444555566")
     headers = {"Authorization": f"Bearer {token}"}
 
-    r = client.post("/call/join-verify", headers=headers, json={"frames": []})
+    r = client.post("/call/join-verify", headers=headers, json={
+        "frames": [VALID_JPEG_DATA_URL],
+    })
 
     assert r.status_code == 200
     body = r.json()
@@ -87,7 +113,7 @@ def test_join_verify_fails_with_unknown_gaze_session_id(client):
     headers = {"Authorization": f"Bearer {token}"}
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": "does-not-exist",
     })
 
@@ -102,10 +128,11 @@ def test_join_verify_fails_with_incomplete_gaze_session(client):
     headers = {"Authorization": f"Bearer {token}"}
 
     session_id, session = sessions.create_gaze_session(phone="7777888899", dot_count=2)
+    sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, True)
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": session_id,
     })
 
@@ -119,17 +146,137 @@ def test_join_verify_fails_when_a_dot_failed(client):
     headers = {"Authorization": f"Bearer {token}"}
 
     session_id, session = sessions.create_gaze_session(phone="1010101010", dot_count=2)
+    sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, True)
+    sessions.reveal_gaze(session_id, 1)
     sessions.record_gaze_result(session, 1, False)
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": session_id,
     })
 
     body = r.json()
     assert body["ok"] is False
     assert body["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_rejects_a_passed_session_below_minimum_dot_count(client):
+    token = issue_token("1515151515")
+    headers = {"Authorization": f"Bearer {token}"}
+    gaze_session_id = _passed_gaze_session("1515151515", dot_count=1)
+
+    response = client.post("/call/join-verify", headers=headers, json={
+        "frames": [VALID_JPEG_DATA_URL],
+        "gaze_session_id": gaze_session_id,
+    })
+
+    assert response.json()["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_rejects_incomplete_or_invalid_challenge_state(client):
+    token = issue_token("1616161616")
+    headers = {"Authorization": f"Bearer {token}"}
+    gaze_session_id = _passed_gaze_session("1616161616", dot_count=2)
+    sessions.SESSIONS[gaze_session_id]["last_revealed_target"][1] = None
+
+    response = client.post("/call/join-verify", headers=headers, json={
+        "frames": [VALID_JPEG_DATA_URL],
+        "gaze_session_id": gaze_session_id,
+    })
+
+    assert response.json()["detail"] == "gaze_check_failed"
+
+
+def test_join_verify_consumes_a_valid_gaze_session_once(client, monkeypatch):
+    token = issue_token("1717171717")
+    headers = {"Authorization": f"Bearer {token}"}
+    m.users_collection.insert_one(_verified_user("1717171717", "Alice"))
+    monkeypatch.setattr(m, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8))
+    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    gaze_session_id = _passed_gaze_session("1717171717", dot_count=2)
+    request = {
+        "frames": ["fresh-frame"],
+        "gaze_session_id": gaze_session_id,
+    }
+
+    first = client.post("/call/join-verify", headers=headers, json=request)
+    second = client.post("/call/join-verify", headers=headers, json=request)
+
+    assert first.json()["ok"] is True
+    assert second.json() == {"ok": False, "detail": "gaze_check_failed"}
+
+
+def test_gaze_verification_rejects_client_pass_assertion(client):
+    token = issue_token("1818181818")
+    session_id, _ = sessions.create_gaze_session(
+        phone="1818181818",
+        dot_count=2,
+    )
+
+    response = client.post(
+        "/enroll/gaze-verify",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "session_id": session_id,
+            "index": 0,
+            "frames": [],
+            "passed": True,
+        },
+    )
+
+    assert response.status_code == 422
+    assert sessions.SESSIONS[session_id]["gaze_results"] == [None, None]
+
+
+def test_gaze_reveal_rejects_skipping_to_a_later_dot(client):
+    token = issue_token("1919191919")
+    session_id, _ = sessions.create_gaze_session(
+        phone="1919191919",
+        dot_count=2,
+    )
+
+    response = client.get(
+        "/enroll/gaze-reveal",
+        params={"session_id": session_id, "index": 1},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.json()["error"] == "challenge_order_required"
+
+
+def test_gaze_verify_rejects_mismatched_or_non_monotonic_timestamps(client):
+    token = issue_token("1919191912")
+    session_id, _ = sessions.create_gaze_session(
+        phone="1919191912",
+        dot_count=2,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mismatched = client.post(
+        "/enroll/gaze-verify",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "index": 0,
+            "frames": ["frame-a", "frame-b"],
+            "timestamps": [1.0],
+        },
+    )
+    non_monotonic = client.post(
+        "/enroll/gaze-verify",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "index": 0,
+            "frames": ["frame-a", "frame-b"],
+            "timestamps": [2.0, 1.0],
+        },
+    )
+
+    assert mismatched.status_code == 422
+    assert non_monotonic.status_code == 422
+    assert sessions.SESSIONS[session_id]["gaze_results"] == [None, None]
 
 
 def test_join_verify_fails_with_action_prompt_session_id(client):
@@ -140,7 +287,7 @@ def test_join_verify_fails_with_action_prompt_session_id(client):
     action_session_id, _ = sessions.create_session(phone="1313131313", prompt_count=3)
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": action_session_id,
     })
 
@@ -157,7 +304,7 @@ def test_join_verify_fails_with_expired_gaze_session(client):
     sessions.SESSIONS[gaze_session_id]["created"] -= sessions.SESSION_TIMEOUT_SECONDS + 1
 
     r = client.post("/call/join-verify", headers=headers, json={
-        "frames": [],
+        "frames": [VALID_JPEG_DATA_URL],
         "gaze_session_id": gaze_session_id,
     })
 

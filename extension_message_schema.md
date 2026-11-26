@@ -25,6 +25,7 @@ With rooms:
   "members": [
     {
       "name": "Alice",
+      "member_id": "9f2c1ab40e77",
       "phone_masked": "******3210",
       "state": "green|yellow|red|offline|stale",
       "last_seen": 1234567890
@@ -36,11 +37,16 @@ With rooms:
 ```json
 {
   "type": "member_update",
+  "member_id": "9f2c1ab40e77",
   "name": "Alice",
   "phone_masked": "******3210",
   "state": "green|yellow|red|offline"
 }
 ```
+
+`member_id` is the stable participant identity and the only key clients may
+use to reconcile roster entries. `name` and `phone_masked` are display-only;
+masked phone suffixes are not unique.
 
 Incoming messages remain:
 

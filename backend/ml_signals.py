@@ -1,23 +1,15 @@
-# STUB — owned by Section 3, returns placeholder data so the backend runs
-# standalone. Do not implement real CV/ML here.
-#
-# Real version (Section 3) will compute actual 128-d face-recognition
-# encodings for compute_encoding() and run the real anomaly-detection
-# ensemble (face match / GenConViT / geometry) for score_frame(). The
-# backend must import ONLY the two functions below — it never touches
-# face_recognition, dlib, or any model directly.
+"""ML/CV integration points used by the backend."""
 
-ENCODING_DIM = 128
-_FIXED_ENCODING_VALUE = 0.1
+from api.face_utils import ENCODING_DIM, get_face_encoding
 
 
 def compute_encoding(frame_bgr):
-    """STUB. Real version = 128-d face encoding.
+    """Return one real 128-dimensional encoding for an OpenCV BGR frame.
 
-    Returns a fixed 128-float vector so identity-consistency checks
-    (distance between encodings) always pass against themselves.
+    Raises FaceEncodingError when the frame is invalid or does not contain
+    exactly one face; callers must not substitute a fallback embedding.
     """
-    return [_FIXED_ENCODING_VALUE] * ENCODING_DIM
+    return get_face_encoding(frame_bgr)
 
 
 def score_frame(frame_bgr, baseline=None):

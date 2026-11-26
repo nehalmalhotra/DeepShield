@@ -4,7 +4,10 @@ Two accounts whose phones end in the same 4 digits mask identically, so the
 room protocol keys members by a stable per-account member_id instead, minted
 at verify-otp and backfilled at join-verify for older records.
 """
+from datetime import datetime, timezone
+
 import pytest
+import numpy as np
 from fastapi.testclient import TestClient
 
 import api.auth as auth
@@ -12,6 +15,22 @@ import api.main as main
 import rooms
 import sessions
 from auth_jwt import issue_token
+
+
+def _identity_fields():
+    now = datetime.now(timezone.utc)
+    return {
+        "identity_verification": {
+            "status": "verified",
+            "checks_passed": 3,
+            "checks_required": 3,
+            "verified_at": now,
+        },
+        "enrollment_consent": {
+            "version": main.ENROLLMENT_CONSENT_VERSION,
+            "consented_at": now,
+        },
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +46,15 @@ def clear_state():
     rooms._MEMBER_ROOMS.clear()
 
 
+@pytest.fixture(autouse=True)
+def mock_join_face_verification(monkeypatch):
+    monkeypatch.setattr(
+        main, "_decode_frame",
+        lambda _data: np.zeros((8, 8, 3), dtype=np.uint8),
+    )
+    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+
+
 @pytest.fixture()
 def client():
     return TestClient(main.app)
@@ -38,7 +66,8 @@ def _verified_user(client, phone, name):
     otp = sent.json()["dev_otp"]
     token = client.post("/auth/verify-otp", json={"phone": phone, "otp": otp}).json()["token"]
     main.users_collection.update_one(
-        {"phone": phone}, {"$set": {"face_encoding": [0.1] * 128}},
+        {"phone": phone},
+        {"$set": {"face_encoding": [0.1] * 128, **_identity_fields()}},
     )
     return token
 
@@ -46,11 +75,12 @@ def _verified_user(client, phone, name):
 def _call_token(client, jwt, phone):
     session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
     for i in range(2):
+        sessions.reveal_gaze(session_id, i)
         sessions.record_gaze_result(session, i, True)
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {jwt}"},
-        json={"frames": [], "gaze_session_id": session_id},
+        json={"frames": ["test-join-frame"], "gaze_session_id": session_id},
     )
     assert response.status_code == 200, response.json()
     return response.json()["call_token"]
@@ -82,6 +112,7 @@ def test_join_verify_backfills_a_missing_member_id(client):
     phone = "9111100013"
     main.users_collection.insert_one({
         "phone": phone, "name": "Legacy", "face_encoding": [0.1] * 128,
+        **_identity_fields(),
     })
     # No OTP round trip: this record predates member ids entirely.
     jwt = issue_token(phone, "Legacy")

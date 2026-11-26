@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api.main as main
+from test_support import VALID_JPEG_DATA_URL
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +47,7 @@ def test_reconnect_resumes_yellow_with_the_same_pending_challenge(client, monkey
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
         assert websocket.receive_json()["state"] == "yellow"
         challenge = websocket.receive_json()
         assert challenge["type"] == "challenge"
@@ -70,7 +71,7 @@ def test_challenge_deadline_lapsing_while_disconnected_resolves_red(client, monk
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
         assert websocket.receive_json()["state"] == "yellow"
         assert websocket.receive_json()["type"] == "challenge"
 

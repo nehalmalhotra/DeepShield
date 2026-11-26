@@ -1,0 +1,115 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import LiveKitCallMedia from "./LiveKitCallMedia";
+
+const mocks = vi.hoisted(() => ({
+  connectionState: "connected",
+  participants: [],
+  tracks: [],
+  room: { disconnect: vi.fn() },
+  localParticipant: {
+    setMicrophoneEnabled: vi.fn(),
+    setCameraEnabled: vi.fn(),
+  },
+}));
+
+vi.mock("@livekit/components-react", () => ({
+  LiveKitRoom: ({ children }) => <div data-testid="livekit-room">{children}</div>,
+  RoomAudioRenderer: () => <div data-testid="room-audio" />,
+  StartAudio: ({ label }) => <button type="button">{label}</button>,
+  VideoTrack: ({ trackRef }) => (
+    <video data-testid={`track-${trackRef.participant.identity}`} />
+  ),
+  useConnectionState: () => mocks.connectionState,
+  useLocalParticipant: () => ({
+    cameraTrack: undefined,
+    isCameraEnabled: true,
+    isMicrophoneEnabled: true,
+    localParticipant: mocks.localParticipant,
+  }),
+  useParticipants: () => mocks.participants,
+  useRoomContext: () => mocks.room,
+  useTracks: () => mocks.tracks,
+}));
+
+describe("LiveKitCallMedia", () => {
+  beforeEach(() => {
+    mocks.connectionState = "connected";
+    mocks.participants = [];
+    mocks.tracks = [];
+    mocks.localParticipant.setMicrophoneEnabled.mockReset();
+    mocks.localParticipant.setCameraEnabled.mockReset();
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ server_url: "wss://media.example.test", token: "short-lived-token" }),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("requests a room token, renders remote video, and exposes media controls", async () => {
+    const localParticipant = { identity: "member-local", isLocal: true, name: "Local" };
+    const remoteParticipant = { identity: "member-remote", isLocal: false, name: "Remote" };
+    mocks.participants = [localParticipant, remoteParticipant];
+    mocks.tracks = [
+      { participant: localParticipant, publication: {}, source: "camera" },
+      { participant: remoteParticipant, publication: {}, source: "camera" },
+    ];
+    const onRoomReady = vi.fn();
+
+    render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[
+          { member_id: "member-local", name: "Alice" },
+          { member_id: "member-remote", name: "Bob" },
+        ]}
+        onError={vi.fn()}
+        onRoomReady={onRoomReady}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Connected")).toBeTruthy();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "/call/rooms/AB12CD/livekit-token",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(screen.getByText("Alice (you)")).toBeTruthy();
+    expect(screen.getByText("Bob")).toBeTruthy();
+    expect(screen.getByTestId("track-member-local")).toBeTruthy();
+    expect(screen.getByTestId("track-member-remote")).toBeTruthy();
+    expect(screen.getByTestId("room-audio")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mute microphone" }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn camera off" }));
+    await waitFor(() => {
+      expect(mocks.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+      expect(mocks.localParticipant.setCameraEnabled).toHaveBeenCalledWith(false);
+      expect(onRoomReady).toHaveBeenCalledWith(mocks.room);
+    });
+  });
+
+  it("shows a disconnected state and releases its room reference on unmount", async () => {
+    mocks.connectionState = "disconnected";
+    const onRoomReady = vi.fn();
+    const { unmount } = render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[]}
+        onError={vi.fn()}
+        onRoomReady={onRoomReady}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Disconnected")).toBeTruthy();
+    await waitFor(() => expect(onRoomReady).toHaveBeenCalledWith(mocks.room));
+    unmount();
+    expect(onRoomReady).toHaveBeenLastCalledWith(null);
+  });
+});

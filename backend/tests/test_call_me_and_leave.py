@@ -5,6 +5,7 @@ from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
 import rooms
+from test_support import VALID_JPEG_DATA_URL
 
 PHONE = "9876543210"
 
@@ -72,7 +73,7 @@ def test_call_me_reports_room_state_score_and_pending_challenge(client):
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()  # room_snapshot
         websocket.receive_json()  # opening status
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
         assert websocket.receive_json()["state"] == "yellow"
         assert websocket.receive_json()["type"] == "challenge"
 
@@ -92,7 +93,7 @@ def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client):
     websocket.__enter__()
     try:
         assert websocket.receive_json()["state"] == "green"
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.3})
         assert websocket.receive_json()["state"] == "red"
         with pytest.raises(WebSocketDisconnect):
             websocket.receive_json()

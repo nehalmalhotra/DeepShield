@@ -3,6 +3,10 @@ import { useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import GazeChallenge from "../components/GazeChallenge";
 import { promptDuration } from "../utils/promptLabels";
+import {
+  getEnrollmentCaptureSize,
+  reusesAttemptAfterResponse,
+} from "../utils/enrollmentCapture";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
@@ -128,6 +132,9 @@ const styles = `
   .overlay-card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 40px 36px; max-width: 420px; text-align: center; }
   .overlay-card h2 { font-family: 'Cinzel', serif; font-size: 22px; color: #fff; margin-bottom: 16px; }
   .overlay-card p { font-size: 15px; color: var(--muted); line-height: 1.7; margin-bottom: 28px; font-weight: 300; }
+  .consent-check { display: flex; align-items: flex-start; gap: 10px; text-align: left; margin: 0 0 20px; color: var(--text); font-size: 14px; line-height: 1.5; }
+  .consent-check input { flex: 0 0 auto; margin-top: 4px; accent-color: var(--cyan); }
+  .consent-error { color: #ff8a80; font-size: 13px; margin: 0 0 16px; }
 
   .direction-reveal { font-family: 'Cinzel', serif; font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
 
@@ -157,9 +164,15 @@ const PHASE = {
   CAPTURING: "capturing", CHECKING: "checking", RESULT: "result", DONE: "done",
 };
 
+const createEnrollmentRequestId = () => (
+  globalThis.crypto?.randomUUID?.()
+  || `enrollment-${Date.now()}-${Math.random().toString(16).slice(2)}`
+);
+
 // Dots to follow before the action prompts. The gaze step itself lives in
 // <GazeChallenge>, which owns its own camera, gaze session and dot overlay.
 const GAZE_DOT_COUNT = 3;
+const MAX_ACTION_FRAMES_PER_REQUEST = 96;
 
 export default function VerificationPage() {
   const navigate = useNavigate();
@@ -168,6 +181,12 @@ export default function VerificationPage() {
   const [sessionId, setSessionId] = useState(null);
   const [prompts, setPrompts] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [evidenceRetentionSeconds, setEvidenceRetentionSeconds] = useState(null);
+  const [consentGiven, setConsentGiven] = useState(false);
+  const [consentBusy, setConsentBusy] = useState(false);
+  const [consentError, setConsentError] = useState(null);
+  const [challengeError, setChallengeError] = useState(null);
+  const [monitoring, setMonitoring] = useState(false);
   const [index, setIndex] = useState(0);
   const [phase, setPhase] = useState(PHASE.INTRO);
   const [countdownVal, setCountdownVal] = useState(0);
@@ -193,12 +212,17 @@ export default function VerificationPage() {
   // stage gates which card renders: the gaze dots run first, then the
   // existing random action prompts. Falls open to "actions" if the gaze
   // challenge never loads, so a backend hiccup here doesn't block enrollment.
-  const [stage, setStage] = useState("gaze");
+  const [stage, setStage] = useState("consent");
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const framesRef = useRef([]);
   const timestampsRef = useRef([]);
+  const monotonicTimestampsRef = useRef([]);
+  const frameSequenceIndicesRef = useRef([]);
+  const frameSequenceRef = useRef(0);
+  const attemptsByPromptRef = useRef({});
+  const currentAttemptRef = useRef(0);
   const lastCaptureRef = useRef(0);
   const animRef = useRef(null);
   const streamRef = useRef(null);
@@ -208,11 +232,8 @@ export default function VerificationPage() {
     Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
   });
 
-  // Monitor capture (1 low-res frame/sec, rolling buffer)
-  const monitorActive = useRef(false);
-  const monitorFramesRef = useRef([]);
-  const monitorTimestampsRef = useRef([]);
-  const monitorIntervalRef = useRef(null);
+  // Monitor capture streams one bounded frame at a time to the server.
+  const monitorUploadInFlightRef = useRef(false);
   const monitorCanvasRef = useRef(null);
 
   /* ── Fetch challenge ── */
@@ -223,16 +244,31 @@ export default function VerificationPage() {
     }
 
     fetch("/enroll/challenge", { headers: authHeaders() })
-      .then(r => r.json())
-      .then(d => {
+      .then(async response => {
+        const d = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          if (response.status === 401) {
+            navigate("/login", { replace: true });
+            return;
+          }
+          if (response.status === 404 && d.detail === "user_not_found") {
+            setChallengeError("Your account profile was not found. Sign in again to restore your account before enrolling.");
+            return;
+          }
+          throw new Error(d.detail || "Could not load the enrollment challenge.");
+        }
         if (d.detail === "missing_token" || d.detail === "invalid_token" || d.detail === "token_expired") {
           navigate("/login", { replace: true });
           return;
         }
         setSessionId(d.session_id || null);
         setPrompts(d.prompts || []);
+        setEvidenceRetentionSeconds(d.evidence_retention_seconds || null);
       })
-      .catch(() => setPrompts([]))
+      .catch(error => {
+        console.error("Enrollment challenge error:", error);
+        setChallengeError("Could not load the enrollment challenge. Please try again.");
+      })
       .finally(() => setLoading(false));
   }, [navigate, token]);
 
@@ -255,20 +291,30 @@ export default function VerificationPage() {
 
         // Create off-screen canvas for monitor captures
         const mCanvas = document.createElement("canvas");
-        mCanvas.width = 320; mCanvas.height = 240;
+        mCanvas.width = 480; mCanvas.height = 360;
         monitorCanvasRef.current = mCanvas;
 
         const loop = () => {
           if (!mounted) return;
-          canvas.width = video.videoWidth || 640;
-          canvas.height = video.videoHeight || 480;
+          const captureSize = getEnrollmentCaptureSize(
+            video.videoWidth,
+            video.videoHeight,
+          );
+          canvas.width = captureSize.width;
+          canvas.height = captureSize.height;
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           if (capturingRef.current) {
             const now = performance.now();
             if (now - lastCaptureRef.current > 140) {
               try {
-                framesRef.current.push(canvas.toDataURL("image/jpeg", 0.7));
-                timestampsRef.current.push(Date.now());
+                if (framesRef.current.length < MAX_ACTION_FRAMES_PER_REQUEST) {
+                  const frameIndex = frameSequenceRef.current;
+                  framesRef.current.push(canvas.toDataURL("image/jpeg", 0.65));
+                  timestampsRef.current.push(Date.now());
+                  monotonicTimestampsRef.current.push(now);
+                  frameSequenceIndicesRef.current.push(frameIndex);
+                  frameSequenceRef.current += 1;
+                }
               } catch { /* ignore */ }
               lastCaptureRef.current = now;
             }
@@ -285,33 +331,77 @@ export default function VerificationPage() {
     };
   }, [stage]);
 
-  /* ── Monitor capture interval (1/sec while active) ── */
+  /* ── Bounded server-side monitoring heartbeat (1 frame/sec) ── */
   useEffect(() => {
-    if (!monitorActive.current) return;
+    if (!monitoring || stage !== "actions" || !sessionId) return;
     const id = setInterval(() => {
       const video = videoRef.current;
       const mCanvas = monitorCanvasRef.current;
-      if (!video || !mCanvas || video.readyState < 2) return;
+      if (
+        monitorUploadInFlightRef.current ||
+        !video ||
+        !mCanvas ||
+        video.readyState < 2
+      ) return;
       const ctx = mCanvas.getContext("2d");
-      mCanvas.width = 320;
-      mCanvas.height = Math.round(320 * (video.videoHeight || 480) / (video.videoWidth || 640));
+      mCanvas.width = 480;
+      mCanvas.height = Math.round(480 * (video.videoHeight || 480) / (video.videoWidth || 640));
       ctx.drawImage(video, 0, 0, mCanvas.width, mCanvas.height);
       try {
-        monitorFramesRef.current.push(mCanvas.toDataURL("image/jpeg", 0.5));
-        monitorTimestampsRef.current.push(Date.now());
-      } catch { /* ignore */ }
+        const frame = mCanvas.toDataURL("image/jpeg", 0.6);
+        const requestId = createEnrollmentRequestId();
+        monitorUploadInFlightRef.current = true;
+        fetch("/enroll/monitor", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Request-ID": requestId,
+            ...authHeaders(),
+          },
+          body: JSON.stringify({ session_id: sessionId, frame }),
+        })
+          .then(async response => {
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+              const error = new Error(data.detail || "monitor_upload_failed");
+              error.status = response.status;
+              error.requestId = response.headers.get("X-Request-ID") || requestId;
+              throw error;
+            }
+          })
+          .catch(error => {
+            console.error("Enrollment monitor upload failed:", {
+              requestId: error.requestId || requestId,
+              status: error.status || null,
+              message: error.message,
+            });
+          })
+          .finally(() => {
+            monitorUploadInFlightRef.current = false;
+          });
+      } catch (error) {
+        console.error("Enrollment monitor frame capture failed:", error);
+      }
     }, 1000);
-    monitorIntervalRef.current = id;
     return () => clearInterval(id);
-  });
+  }, [monitoring, stage, sessionId]);
 
   /* ── 3-2-1 countdown ── */
   useEffect(() => {
     if (phase !== PHASE.COUNTDOWN) return;
     if (countdownVal <= 0) {
-      const startCapture = () => {
+      const startCapture = serverAttemptNumber => {
         framesRef.current = [];
         timestampsRef.current = [];
+        monotonicTimestampsRef.current = [];
+        frameSequenceIndicesRef.current = [];
+        frameSequenceRef.current = 0;
+        const attemptNumber = Number.isInteger(serverAttemptNumber)
+          && serverAttemptNumber > 0
+          ? serverAttemptNumber
+          : (attemptsByPromptRef.current[index] || 0) + 1;
+        attemptsByPromptRef.current[index] = attemptNumber;
+        currentAttemptRef.current = attemptNumber;
         lastCaptureRef.current = 0;
         capturingRef.current = true;
         setCaptureTimer(promptDuration(prompts[index]));
@@ -327,10 +417,10 @@ export default function VerificationPage() {
               setRevealDirection(d.param);
               setRevealShownAt(Date.now());
               setPhase(PHASE.REVEAL);
-              setTimeout(startCapture, 1500);
+              setTimeout(() => startCapture(d.next_attempt_number), 1500);
             } else {
               setRevealShownAt(d.revealed_at || Date.now());
-              startCapture();
+              startCapture(d.next_attempt_number);
             }
           })
           .catch(startCapture);
@@ -357,30 +447,55 @@ export default function VerificationPage() {
     const key = prompts[index]?.instruction || "Liveness challenge";
     const frames = [...framesRef.current];
     const timestamps = [...timestampsRef.current];
-    framesRef.current = []; timestampsRef.current = [];
-
-    // Gather monitor frames since last submit
-    const monFrames = [...monitorFramesRef.current];
-    const monTs = [...monitorTimestampsRef.current];
-    monitorFramesRef.current = []; monitorTimestampsRef.current = [];
+    const monotonicTimestamps = [...monotonicTimestampsRef.current];
+    const frameIndices = [...frameSequenceIndicesRef.current];
+    const attemptNumber = currentAttemptRef.current;
+    const frameIds = frameIndices.map(
+      frameIndex => `${sessionId}:${index}:${attemptNumber}:${frameIndex}`
+    );
+    const requestId = createEnrollmentRequestId();
+    framesRef.current = [];
+    timestampsRef.current = [];
+    monotonicTimestampsRef.current = [];
+    frameSequenceIndicesRef.current = [];
 
     setPhase(PHASE.CHECKING);
 
     const body = {
       frames, timestamps,
+      monotonic_timestamps: monotonicTimestamps,
+      frame_ids: frameIds,
+      frame_indices: frameIndices,
+      attempt_number: attemptNumber,
       session_id: sessionId,
       prompt_index: index,
-      monitor_frames: monFrames,
-      monitor_timestamps: monTs,
       reveal_shown_at: revealShownAt,
     };
 
     fetch("/enroll/verify-prompt", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Request-ID": requestId,
+        ...authHeaders(),
+      },
       body: JSON.stringify(body),
     })
-      .then(r => r.json())
+      .then(async response => {
+        let data;
+        try {
+          data = await response.json();
+        } catch {
+          data = {};
+        }
+        if (!response.ok) {
+          const error = new Error(data.detail || "verification_request_failed");
+          error.status = response.status;
+          error.requestId = response.headers.get("X-Request-ID") || requestId;
+          throw error;
+        }
+        return data;
+      })
       .then(data => {
         const ok = !!data.ok;
         setLastResult({ ok, detail: data.detail || "" });
@@ -394,9 +509,25 @@ export default function VerificationPage() {
         setPhase(PHASE.RESULT);
         if (ok) setTimeout(() => advanceOrFinish(), 1500);
       })
-      .catch(() => {
+      .catch(error => {
+        const failedRequestId = error.requestId || requestId;
+        console.error("Enrollment prompt verification request failed:", {
+          requestId: failedRequestId,
+          status: error.status || null,
+          message: error.message,
+        });
+        if (reusesAttemptAfterResponse(error.status)) {
+          attemptsByPromptRef.current[index] = Math.max(0, attemptNumber - 1);
+        }
+        const detail = error.status === 413
+          ? "The captured request exceeded the upload limit. This attempt was not counted; retry."
+          : error.status === 422
+            ? "The captured frame data was rejected. This attempt was not counted; retry."
+            : error.status
+              ? `Verification request failed (${error.status}): ${error.message}. Request ID: ${failedRequestId}`
+              : `Connection failed before a response. Retry this prompt; the server will resynchronize its attempt number. Request ID: ${failedRequestId}`;
         resultsRef.current = [...resultsRef.current, { prompt: key, ok: false }];
-        setLastResult({ ok: false, detail: "Network error" });
+        setLastResult({ ok: false, detail });
         setResults(resultsRef.current);
         setPhase(PHASE.RESULT);
       });
@@ -406,6 +537,7 @@ export default function VerificationPage() {
   const advanceOrFinish = useCallback(() => {
     const nextIndex = index + 1;
     if (nextIndex >= prompts.length) {
+      setMonitoring(false);
       setPhase(PHASE.DONE);
       setTimeout(() => {
         // Read from the ref, not the `results` state closure — see the
@@ -446,15 +578,31 @@ export default function VerificationPage() {
   };
   const handleSkip = () => { advanceOrFinish(); };
 
-  // Dismisses the intro overlay. The gaze stage is already mounted behind it
-  // (camera + gaze session open at page load, as before), so this only has to
-  // leave the INTRO phase; <GazeChallenge> hands over to the action prompts.
-  const handleStartVerification = () => {
-    monitorActive.current = true;
-    setPhase(PHASE.INSTRUCTIONS);
+  const handleStartVerification = async () => {
+    if (!consentGiven || !sessionId) return;
+    setConsentBusy(true);
+    setConsentError(null);
+    try {
+      const response = await fetch("/enroll/consent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ session_id: sessionId, consent: true }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not record enrollment consent.");
+      }
+      setStage("gaze");
+      setPhase(PHASE.INSTRUCTIONS);
+    } catch (error) {
+      setConsentError(error.message || "Could not record enrollment consent.");
+    } finally {
+      setConsentBusy(false);
+    }
   };
 
   const startActionPrompts = useCallback(() => {
+    setMonitoring(true);
     setStage("actions");
     setPhase(PHASE.INSTRUCTIONS);
   }, []);
@@ -473,6 +621,7 @@ export default function VerificationPage() {
 
   /* ─── Render ── */
   if (loading) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading">Preparing liveness check…</div></div>);
+  if (challengeError) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" role="alert" style={{ color: "#e53935" }}>{challengeError}</div></div>);
   if (!prompts.length) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" style={{ color: "#e53935" }}>No prompts available — is the backend running?</div></div>);
 
   const currentPrompt = prompts[index] || {};
@@ -488,9 +637,28 @@ export default function VerificationPage() {
       {phase === PHASE.INTRO && (
         <div className="overlay">
           <div className="overlay-card">
-            <h2>How verification works</h2>
-            <p>First, follow a dot around the screen with your eyes. Then you'll get 3 quick challenges — read each instruction and perform the actions clearly while facing the camera. Good lighting helps.</p>
-            <button className="start-btn" onClick={handleStartVerification}>Start</button>
+            <h2>Consent for verification</h2>
+            <p>Verification uses your camera for gaze and liveness checks. A successful enrollment stores a face template for future authentication. Failed or incomplete attempts retain limited check metadata for up to {evidenceRetentionSeconds
+              ? (evidenceRetentionSeconds % 86400 === 0
+                ? `${evidenceRetentionSeconds / 86400} days`
+                : `${Math.ceil(evidenceRetentionSeconds / 3600)} hours`)
+              : "the configured retention period"}; raw frames, landmarks, and failed-attempt face templates are not retained.</p>
+            <label className="consent-check">
+              <input
+                type="checkbox"
+                checked={consentGiven}
+                onChange={event => setConsentGiven(event.target.checked)}
+              />
+              <span>I consent to biometric processing for this enrollment.</span>
+            </label>
+            {consentError && <div className="consent-error" role="alert">{consentError}</div>}
+            <button
+              className="start-btn"
+              onClick={handleStartVerification}
+              disabled={!consentGiven || consentBusy || !sessionId}
+            >
+              {consentBusy ? "Recording consent…" : "Continue"}
+            </button>
           </div>
         </div>
       )}
@@ -502,9 +670,10 @@ export default function VerificationPage() {
         </div>
 
         <div className={`vp-grid ${stage === "gaze" ? "vp-grid--gaze" : ""}`}>
-          {stage === "gaze" ? (
+          {stage === "consent" ? null : stage === "gaze" ? (
             <GazeChallenge
               dotCount={GAZE_DOT_COUNT}
+              enrollmentSessionId={sessionId}
               onPass={handleGazePass}
               onFail={handleGazeFail}
             />
@@ -554,7 +723,13 @@ export default function VerificationPage() {
                   <div className="result-inline">
                     <div className="icon" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "✓" : "✗"}</div>
                     <div className="msg" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "Passed!" : "Not detected — try again"}</div>
-                    {lastResult.detail && !lastResult.ok && <div className="detail">{lastResult.detail}</div>}
+                    {lastResult.detail && !lastResult.ok && (
+                      <div className="detail">
+                        {lastResult.detail === "No face landmarks detected"
+                          ? "Face not detected. Move closer, face the camera, and use bright, even lighting before retrying."
+                          : lastResult.detail}
+                      </div>
+                    )}
                     {!lastResult.ok && (
                       <div style={{ marginTop: 12 }}>
                         <button className="retry-btn" onClick={handleRetry}>Retry</button>

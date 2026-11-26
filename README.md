@@ -92,8 +92,40 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env  # fill in your credentials
 $env:APP_ENV="development"   
-uvicorn api.main:app --reload
+uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+Development mode is explicit: it enables the development JWT fallback and
+prints the development OTP to the backend terminal (`[DEV ONLY] OTP: ...`) as
+well as returning it in the `dev_otp` response field. Production startup
+requires a strong `JWT_SECRET` and configured LiveKit URL, API key, and API
+secret; production requires a secure `wss://` LiveKit URL. The LiveKit API
+secret stays in the backend. The authenticated
+`/call/rooms/{room_id}/livekit-token` endpoint issues room-scoped participant
+tokens after checking room membership. It never allows room administration.
+Production startup never falls back to the development JWT secret or returns
+`dev_otp`. Do not deploy with `APP_ENV=development`.
+
+To use LiveKit during local development, set `LIVEKIT_URL`, `LIVEKIT_API_KEY`,
+and `LIVEKIT_API_SECRET` in `backend/.env` to match a running LiveKit server.
+The API can start without LiveKit credentials in development, but calls will
+not connect to the SFU until those values are configured.
+
+Enrollment requires explicit consent before the gaze or action camera flow
+starts. Incomplete and failed attempts are stored separately from trusted user
+profiles in MongoDB's `provisional_verification_evidence` collection. Records
+contain only server-derived participant/session identifiers, check outcomes,
+coarse frame-quality counts, an optional face-match distance, and sanitized
+failure codes; frames, face encodings, landmarks, and feature vectors are not
+stored there. `PROVISIONAL_EVIDENCE_TTL_SECONDS` defaults to 30 days (maximum
+365 days). MongoDB TTL cleanup is supplemented by expiry cleanup when records
+are written or read. A complete, consented enrollment is required to mark
+identity verification complete and update the behavioral profile. For local
+testing only, explicit `APP_ENV=development` permits call eligibility after
+one successful action prompt; that path stores a face template marked
+`development_only`, keeps identity status incomplete, and does not create or
+update a behavioral profile. Production ignores development-only eligibility
+and still requires all three prompts.
 
 Use the virtual environment inside `backend/` only. The top-level `venv/` folder is unrelated to the backend and should not be used for running the API.
 

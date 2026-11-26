@@ -1,9 +1,11 @@
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
 import rooms
+from test_support import VALID_JPEG_DATA_URL
 
 
 class _closing:
@@ -44,10 +46,10 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
             "type": "status", "state": "green", "score": None, "signals": None,
         }
 
-        websocket.send_json({"type": "frame", "frame": ""})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
         assert websocket.receive_json()["state"] == "green"
 
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
         assert websocket.receive_json()["state"] == "yellow"
         assert websocket.receive_json()["type"] == "challenge"
 
@@ -56,8 +58,62 @@ def test_monitor_websocket_challenges_and_uses_debug_scores(monkeypatch):
 
         # RED is terminal: the status arrives, then the socket is closed
         # (4403) and the call token is revoked -- see test_red_revokes_token.
-        websocket.send_json({"type": "frame", "frame": "", "debug_score": 0.3})
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.3})
         assert websocket.receive_json()["state"] == "red"
+
+
+def test_monitor_accepts_legacy_frame_without_behavioral_metadata(monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
+    token = _call_token()
+    client = TestClient(main.app)
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["type"] == "status"
+        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
+        assert websocket.receive_json()["type"] == "status"
+
+
+def test_monitor_rejects_duplicate_behavioral_frame_id(monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
+    monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8))
+    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: None)
+    token = _call_token()
+    client = TestClient(main.app)
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["type"] == "status"
+        payload = {
+            "type": "frame",
+            "frame": "first",
+            "frame_id": "frame-1",
+            "frame_sequence": 1,
+            "monotonic_timestamp_ms": 100.0,
+        }
+        websocket.send_json(payload)
+        assert websocket.receive_json()["type"] == "status"
+        websocket.send_json(payload)
+        assert websocket.receive_json()["type"] == "status"
+
+
+def test_monitor_rejects_invalid_behavioral_timestamp(monkeypatch):
+    monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
+    token = _call_token()
+    client = TestClient(main.app)
+
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        assert websocket.receive_json()["type"] == "status"
+        websocket.send_json({
+            "type": "frame",
+            "frame": VALID_JPEG_DATA_URL,
+            "frame_id": "frame-1",
+            "frame_sequence": 1,
+            "monotonic_timestamp_ms": "not-a-timestamp",
+        })
+        assert websocket.receive_json()["type"] == "status"
+        risk = websocket.receive_json()
+        assert risk["type"] == "behavioral_risk"
+        assert risk["status"] == "insufficient"
+        assert "invalid_monotonic_timestamp" in risk["reason_codes"]
 
 
 def test_monitor_websocket_rejects_invalid_call_token():
@@ -112,7 +168,7 @@ def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():
             "state": "green",
         }
 
-        websocket_a.send_json({"type": "frame", "frame": "", "debug_score": 0.7})
+        websocket_a.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
         assert websocket_a.receive_json()["state"] == "yellow"
         assert websocket_a.receive_json()["type"] == "challenge"
         assert websocket_b.receive_json() == {

@@ -111,7 +111,12 @@ const authHeaders = () => ({
   Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
 });
 
-export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
+export default function GazeChallenge({
+  onPass,
+  onFail,
+  dotCount = 3,
+  enrollmentSessionId = null,
+}) {
   const [phase, setPhase] = useState(PHASE.LOADING);
   const [sessionId, setSessionId] = useState(null);
   const [totalDots, setTotalDots] = useState(dotCount);
@@ -124,6 +129,8 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
   const framesRef = useRef([]);
   const timestampsRef = useRef([]);
   const lastCaptureRef = useRef(0);
+  const joinFramesRef = useRef([]);
+  const lastJoinCaptureRef = useRef(0);
   const capturingRef = useRef(false);
   const animRef = useRef(null);
   const streamRef = useRef(null);
@@ -138,7 +145,12 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
   useEffect(() => {
     let cancelled = false;
 
-    fetch(`/enroll/gaze-challenge?dot_count=${dotCount}`, { headers: authHeaders() })
+    const query = new URLSearchParams({ dot_count: String(dotCount) });
+    if (enrollmentSessionId) {
+      query.set("enrollment_session_id", enrollmentSessionId);
+    }
+
+    fetch(`/enroll/gaze-challenge?${query}`, { headers: authHeaders() })
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -153,7 +165,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
       .catch(() => { if (!cancelled) onFailRef.current?.("network"); });
 
     return () => { cancelled = true; };
-  }, [dotCount]);
+  }, [dotCount, enrollmentSessionId]);
 
   /* ── Camera + canvas loop ── */
   useEffect(() => {
@@ -181,8 +193,17 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
           canvas.width = video.videoWidth || 640;
           canvas.height = video.videoHeight || 480;
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const now = performance.now();
+          if (now - lastJoinCaptureRef.current >= 250) {
+            try {
+              joinFramesRef.current.push(canvas.toDataURL("image/jpeg", 0.7));
+              if (joinFramesRef.current.length > 5) joinFramesRef.current.shift();
+              lastJoinCaptureRef.current = now;
+            } catch (err) {
+              console.warn("Could not capture join-verification frame:", err);
+            }
+          }
           if (capturingRef.current) {
-            const now = performance.now();
             if (now - lastCaptureRef.current > 140) {
               try {
                 framesRef.current.push(canvas.toDataURL("image/jpeg", 0.7));
@@ -210,7 +231,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3 }) {
     const next = index + 1;
     if (next >= totalDots) {
       console.log(`[gaze] all ${totalDots} dots passed — gaze step complete`);
-      onPassRef.current?.(sessionId);
+      onPassRef.current?.(sessionId, [...joinFramesRef.current]);
     } else {
       console.log(`[gaze] dot ${index} passed — advancing index ${index} -> ${next}`);
       setIndex(next);
@@ -377,4 +398,5 @@ GazeChallenge.propTypes = {
   onPass: PropTypes.func.isRequired,
   onFail: PropTypes.func,
   dotCount: PropTypes.number,
+  enrollmentSessionId: PropTypes.string,
 };

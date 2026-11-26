@@ -15,9 +15,14 @@ It does not know about MediaPipe/face_recognition/HTTP — callers (api/main.py)
 decode frames and call cv_engine/ml_signals, then hand this module plain
 landmarks-present flags, timestamps, and encodings.
 """
+import math
 import random
+import threading
 import time
 from uuid import uuid4
+
+from validators.behavioralFeatures import BehavioralFeatureExtractor
+from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 
 SESSION_TIMEOUT_SECONDS = 600
 CONTINUITY_GAP_MS = 4000
@@ -57,6 +62,7 @@ SIMULTANEOUS_PROMPTS = {
 
 # session_id (uuid4 hex) -> session dict
 SESSIONS = {}
+_GAZE_SESSION_CLAIM_LOCK = threading.Lock()
 
 
 class SessionOwnershipError(Exception):
@@ -64,13 +70,14 @@ class SessionOwnershipError(Exception):
 
 
 def evict_expired_sessions():
-    now = time.time()
-    expired_ids = [
-        session_id for session_id, session in SESSIONS.items()
-        if now - session["created"] > SESSION_TIMEOUT_SECONDS
-    ]
-    for session_id in expired_ids:
-        del SESSIONS[session_id]
+    with _GAZE_SESSION_CLAIM_LOCK:
+        now = time.time()
+        expired_ids = [
+            session_id for session_id, session in SESSIONS.items()
+            if now - session["created"] > SESSION_TIMEOUT_SECONDS
+        ]
+        for session_id in expired_ids:
+            del SESSIONS[session_id]
 
 
 def assert_owner(session, phone):
@@ -106,18 +113,215 @@ def create_session(phone=None, prompt_count=3):
     session_id = uuid4().hex
 
     session = {
+        "session_id": session_id,
         "phone": phone,
         "prompts": selected,
         "created": time.time(),
         "monitor_encodings": [],
+        "candidate_encodings": [None] * prompt_count,
+        "behavioral_observations": [],
+        "behavioral_attempts": {},
+        "behavioral_seen_frame_ids": set(),
+        "behavioral_seen_frame_hashes": set(),
+        "behavioral_lock": threading.RLock(),
         "prompt_results": [],
+        "prompt_results_by_index": [None] * prompt_count,
         "reveal_params": [None] * prompt_count,
         "last_monitor_ts": None,
+        "monitor_consecutive_no_face": 0,
         "continuity_broken": False,
         "identity_inconsistent": False,
+        "profile_committed": False,
     }
-    SESSIONS[session_id] = session
+    with _GAZE_SESSION_CLAIM_LOCK:
+        SESSIONS[session_id] = session
     return session_id, session
+
+
+def begin_behavioral_attempt(session, session_id, prompt_index, attempt_number=None):
+    """Return a feature tracker and metrics scoped to one prompt attempt."""
+    with session["behavioral_lock"]:
+        attempts = session.setdefault("behavioral_attempts", {})
+        if any(
+            index == prompt_index and not attempt.get("closed")
+            for (index, _number), attempt in attempts.items()
+        ):
+            raise ValueError("attempt_in_progress")
+        existing_numbers = [
+            number for index, number in attempts if index == prompt_index
+        ]
+        latest_number = max(existing_numbers, default=0)
+
+        if attempt_number is None:
+            attempt_number = latest_number + 1
+        if type(attempt_number) is not int or attempt_number < 1:
+            raise ValueError("invalid_attempt_number")
+
+        key = (prompt_index, attempt_number)
+        if key in attempts:
+            raise ValueError("duplicate_attempt")
+        if attempt_number != latest_number + 1:
+            raise ValueError("invalid_attempt_number")
+
+        attempt = {
+            "session_id": session_id,
+            "prompt_index": prompt_index,
+            "prompt_id": session["prompts"][prompt_index],
+            "attempt_number": attempt_number,
+            "extractor": BehavioralFeatureExtractor(),
+            "observations": [],
+            "total_received_frames": 0,
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "duplicate_frames": 0,
+            "observation_duration_ms": 0.0,
+            "completed_blink_cycles": 0,
+            "frame_quality_rejection_reasons": {},
+            "last_valid_timestamp_ms": None,
+            "closed": False,
+        }
+        attempts[key] = attempt
+        return attempt
+
+
+def next_behavioral_attempt_number(session, prompt_index):
+    with session["behavioral_lock"]:
+        attempts = session.get("behavioral_attempts", {})
+        existing_numbers = [
+            number for index, number in attempts if index == prompt_index
+        ]
+        return max(existing_numbers, default=0) + 1
+
+
+def record_behavioral_frame(
+    session,
+    attempt,
+    frame_id,
+    frame_sequence_index,
+    frame_hash,
+    landmarks,
+    monotonic_timestamp_ms,
+):
+    """Record one frame under the session-local behavioral lock."""
+    with session["behavioral_lock"]:
+        attempt["total_received_frames"] += 1
+        seen_frame_ids = session["behavioral_seen_frame_ids"]
+        seen_frame_hashes = session["behavioral_seen_frame_hashes"]
+
+        duplicate_reason = None
+        if frame_id in seen_frame_ids:
+            duplicate_reason = "duplicate_frame_id"
+        elif frame_hash is not None and frame_hash in seen_frame_hashes:
+            duplicate_reason = "duplicate_frame_content"
+
+        if duplicate_reason is not None:
+            seen_frame_ids.add(frame_id)
+            attempt["duplicate_frames"] += 1
+            features = BehavioralFeatureExtractor._empty_observation(
+                monotonic_timestamp_ms,
+                {"valid": False, "reasons": (duplicate_reason,)},
+            )
+            frame_quality_status = "duplicate"
+        elif attempt["closed"]:
+            attempt["invalid_frames"] += 1
+            attempt["last_valid_timestamp_ms"] = None
+            features = BehavioralFeatureExtractor._empty_observation(
+                monotonic_timestamp_ms,
+                {"valid": False, "reasons": ("attempt_closed",)},
+            )
+            frame_quality_status = "invalid"
+        else:
+            seen_frame_ids.add(frame_id)
+            if frame_hash is not None:
+                seen_frame_hashes.add(frame_hash)
+
+            features = attempt["extractor"].process(
+                landmarks, monotonic_timestamp_ms
+            )
+            quality = features["quality"]
+            if quality["valid"]:
+                attempt["valid_frames"] += 1
+                timestamp = features["timestamp_ms"]
+                previous_timestamp = attempt["last_valid_timestamp_ms"]
+                if previous_timestamp is not None:
+                    delta = timestamp - previous_timestamp
+                    if 0 < delta <= attempt["extractor"].max_frame_gap_ms:
+                        attempt["observation_duration_ms"] += delta
+                attempt["last_valid_timestamp_ms"] = timestamp
+                if features["blink_event"] is not None:
+                    attempt["completed_blink_cycles"] += 1
+                frame_quality_status = "valid"
+            else:
+                attempt["invalid_frames"] += 1
+                attempt["last_valid_timestamp_ms"] = None
+                frame_quality_status = "invalid"
+
+        quality = features["quality"]
+        rejection_reasons = attempt["frame_quality_rejection_reasons"]
+        if not quality["valid"]:
+            for reason in quality["reasons"]:
+                rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
+
+        try:
+            timestamp = float(monotonic_timestamp_ms)
+            if not math.isfinite(timestamp):
+                timestamp = None
+        except (TypeError, ValueError, OverflowError):
+            timestamp = None
+
+        observation = {
+            **features,
+            "session_id": attempt["session_id"],
+            "prompt_index": attempt["prompt_index"],
+            "prompt_id": attempt["prompt_id"],
+            "attempt_number": attempt["attempt_number"],
+            "frame_sequence_index": frame_sequence_index,
+            "monotonic_timestamp_ms": timestamp,
+            "frame_quality_status": frame_quality_status,
+        }
+        attempt["observations"].append(observation)
+        session.setdefault("behavioral_observations", []).append(observation)
+        return observation
+
+
+def close_behavioral_attempt(session, attempt):
+    with session["behavioral_lock"]:
+        attempt["closed"] = True
+
+
+def ensure_live_behavioral_accumulator(call_session):
+    """Return the one in-memory accumulator owned by this call session."""
+    with call_session.setdefault("_live_behavioral_lock", threading.RLock()):
+        accumulator = call_session.get("live_behavioral_accumulator")
+        if accumulator is None:
+            accumulator = LiveBehavioralAccumulator()
+            call_session["live_behavioral_accumulator"] = accumulator
+        return accumulator
+
+
+def process_live_behavioral_frame(
+    call_session,
+    landmarks,
+    monotonic_timestamp_ms,
+    frame_id=None,
+    frame_sequence_index=None,
+    frame_hash=None,
+):
+    """Process a live frame without storing it or changing call state."""
+    accumulator = ensure_live_behavioral_accumulator(call_session)
+    return accumulator.process(
+        landmarks,
+        monotonic_timestamp_ms,
+        frame_id=frame_id,
+        frame_sequence_index=frame_sequence_index,
+        frame_hash=frame_hash,
+    )
+
+
+def snapshot_live_behavioral(call_session):
+    """Return Phase 2F.1 live_features and quality snapshot data."""
+    accumulator = ensure_live_behavioral_accumulator(call_session)
+    return accumulator.snapshot()
 
 
 def get_session(session_id):
@@ -161,7 +365,7 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
     timestamps: list of ms (float) or None, one per monitor frame.
     face_present_flags: list of bool, one per monitor frame (landmarks found).
     """
-    consecutive_no_face = 0
+    consecutive_no_face = session.setdefault("monitor_consecutive_no_face", 0)
 
     for i, present in enumerate(face_present_flags):
         ts = timestamps[i] if i < len(timestamps) else None
@@ -182,6 +386,8 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
         if consecutive_no_face >= CONTINUITY_MAX_CONSECUTIVE_NO_FACE:
             session["continuity_broken"] = True
 
+    session["monitor_consecutive_no_face"] = consecutive_no_face
+
 
 def l2_distance(a, b):
     """Simple L2 distance between two equal-length encoding vectors."""
@@ -190,8 +396,11 @@ def l2_distance(a, b):
 
 def check_identity_consistency(session):
     """Update session identity flag from max pairwise distance across
-    all stored monitor_encodings (from ml_signals.compute_encoding)."""
-    encs = session["monitor_encodings"]
+    monitor and staged prompt encodings."""
+    encs = session.get("monitor_encodings", []) + [
+        encoding for encoding in session.get("candidate_encodings", [])
+        if encoding is not None
+    ]
     if len(encs) < 2:
         return
 
@@ -206,14 +415,66 @@ def check_identity_consistency(session):
         session["identity_inconsistent"] = True
 
 
-def record_prompt_result(session, prompt, ok, reaction_ms=None):
+def begin_prompt_attempt(session, prompt_index):
     if session is None:
         return
-    session["prompt_results"].append({
+    if not 0 <= prompt_index < len(session["prompts"]):
+        return
+
+    session["prompt_results_by_index"][prompt_index] = None
+    session["candidate_encodings"][prompt_index] = None
+
+
+def stage_candidate_encoding(session, prompt_index, encoding):
+    if session is None:
+        return
+    if not 0 <= prompt_index < len(session["prompts"]):
+        return
+
+    session["candidate_encodings"][prompt_index] = encoding
+
+
+def get_candidate_encodings(session):
+    encodings = session.get("candidate_encodings", [])
+    if len(encodings) != len(session["prompts"]):
+        return None
+    if not encodings or any(encoding is None for encoding in encodings):
+        return None
+    return list(encodings)
+
+
+def record_prompt_result(
+    session,
+    prompt,
+    ok,
+    reaction_ms=None,
+    prompt_index=None,
+    attempt_number=None,
+):
+    if session is None:
+        return
+    result = {
         "prompt": prompt,
         "ok": ok,
         "reaction_ms": reaction_ms,
-    })
+        "attempt_number": attempt_number,
+    }
+    session["prompt_results"].append(result)
+
+    if (
+        prompt_index is not None
+        and 0 <= prompt_index < len(session["prompt_results_by_index"])
+    ):
+        session["prompt_results_by_index"][prompt_index] = result
+
+
+def all_prompt_results_passed(session):
+    results = session.get("prompt_results_by_index", [])
+    return (
+        bool(results)
+        and len(results) == len(session["prompts"])
+        and all(result is not None and result["ok"] for result in results)
+    )
 
 
 def is_last_prompt(session, prompt_index):
@@ -263,6 +524,8 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     returned to the client up front.
     """
     evict_expired_sessions()
+    if type(dot_count) is not int or dot_count < 1:
+        raise ValueError("dot_count must be a positive integer")
     dot_count = min(dot_count, len(GAZE_TARGET_POOL))
 
     session_id = uuid4().hex
@@ -273,9 +536,11 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
         "dot_count": dot_count,
         "last_revealed_target": [None] * dot_count,
         "gaze_revealed_at": [None] * dot_count,
+        "gaze_verified_at": [None] * dot_count,
         "gaze_results": [None] * dot_count,
     }
-    SESSIONS[session_id] = session
+    with _GAZE_SESSION_CLAIM_LOCK:
+        SESSIONS[session_id] = session
     return session_id, session
 
 
@@ -308,6 +573,13 @@ def reveal_gaze(session_id, index):
         return {"x": None, "y": None, "revealed_at": None, "error": "invalid_index"}
 
     results = session["gaze_results"]
+    if any(result is not True for result in results[:index]):
+        return {
+            "x": None,
+            "y": None,
+            "revealed_at": None,
+            "error": "challenge_order_required",
+        }
     if results[index]:
         # Already passed — position is fixed in history, don't re-roll it.
         target_x, target_y = last_targets[index]
@@ -325,9 +597,17 @@ def reveal_gaze(session_id, index):
 
 def record_gaze_result(session, index, passed):
     """Store the pass/fail outcome for one dot."""
-    results = session.get("gaze_results")
-    if results is not None and 0 <= index < len(results):
-        results[index] = bool(passed)
+    with _GAZE_SESSION_CLAIM_LOCK:
+        results = session.get("gaze_results")
+        if results is not None and 0 <= index < len(results):
+            result = bool(passed)
+            results[index] = result
+            verified_at = session.setdefault(
+                "gaze_verified_at",
+                [None] * len(results),
+            )
+            if len(verified_at) == len(results):
+                verified_at[index] = time.time() * 1000 if result else None
 
 
 def gaze_step_passed(session):
@@ -337,3 +617,73 @@ def gaze_step_passed(session):
     if not results or any(r is None for r in results):
         return False
     return all(results)
+
+
+def gaze_session_passed_for_join(session):
+    """Validate the complete server-recorded minimum gaze challenge for joining."""
+    if not is_gaze_session(session):
+        return False
+    dot_count = session.get("dot_count")
+    if (
+        type(dot_count) is not int
+        or dot_count < GAZE_JOIN_DOT_COUNT
+        or dot_count > len(GAZE_TARGET_POOL)
+    ):
+        return False
+
+    targets = session.get("last_revealed_target")
+    revealed_at = session.get("gaze_revealed_at")
+    verified_at = session.get("gaze_verified_at")
+    results = session.get("gaze_results")
+    if any(
+        not isinstance(values, list) or len(values) != dot_count
+        for values in (targets, revealed_at, verified_at, results)
+    ):
+        return False
+    if not all(result is True for result in results):
+        return False
+
+    created = session.get("created")
+    if (
+        not isinstance(created, (int, float))
+        or isinstance(created, bool)
+        or not math.isfinite(created)
+    ):
+        return False
+    created_ms = created * 1000
+    now_ms = time.time() * 1000
+    for target, reveal_time, verify_time in zip(targets, revealed_at, verified_at):
+        if not isinstance(target, (tuple, list)) or tuple(target) not in GAZE_TARGET_POOL:
+            return False
+        if (
+            not isinstance(reveal_time, (int, float))
+            or isinstance(reveal_time, bool)
+            or not isinstance(verify_time, (int, float))
+            or isinstance(verify_time, bool)
+            or not math.isfinite(reveal_time)
+            or not math.isfinite(verify_time)
+            or reveal_time < created_ms
+            or verify_time < reveal_time
+            or verify_time > now_ms
+        ):
+            return False
+    return True
+
+
+def claim_gaze_session_for_join(session_id, phone):
+    """Atomically consume a passed gaze session for one join attempt."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        session = SESSIONS.get(session_id) if session_id else None
+        if session is not None:
+            assert_owner(session, phone)
+
+        if (
+            not is_gaze_session(session)
+            or is_expired(session)
+            or not gaze_session_passed_for_join(session)
+            or session.get("join_consumed")
+        ):
+            return False
+
+        session["join_consumed"] = True
+        return True

@@ -98,11 +98,28 @@ def test_every_route_in_the_app_is_documented():
 def test_documented_message_types_are_the_ones_implemented():
     text = _doc_text()
 
-    for message_type in ("status", "challenge", "error", "room_snapshot", "member_update"):
+    for message_type in (
+        "status", "challenge", "occlusion_challenge", "occlusion_progress",
+        "occlusion_result", "error", "room_snapshot", "member_update",
+    ):
         assert re.search(rf"^### `{message_type}`$", text, re.MULTILINE), message_type
 
-    for message_type in ("frame", "challenge_response"):
+    for message_type in (
+        "frame", "challenge_response", "occlusion_frame", "occlusion_finish",
+    ):
         assert re.search(rf"^### `{message_type}`$", text, re.MULTILINE), message_type
+
+
+def test_occlusion_challenge_wire_fields_are_documented():
+    text = _doc_text()
+
+    for field in (
+        "challenge_id", "prompt", "instruction", "timeout_seconds",
+        "duration_seconds", "next_frame_sequence", "remaining_seconds",
+    ):
+        assert f"| `{field}` |" in text
+    for message_type in ("occlusion_frame", "occlusion_finish"):
+        assert f"`{message_type}`" in text
 
 
 def test_every_field_the_server_puts_in_a_challenge_is_documented():
@@ -124,7 +141,10 @@ def test_doc_records_that_passed_is_debug_gated():
     the same terms as debug_score, or an extension author will trust it."""
     text = _doc_text()
 
-    gate = "`DEBUG_METRICS=1`, or when `DEBUG_METRICS` is unset and `APP_ENV=development`"
+    gate = (
+        "Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, "
+        "or when `APP_ENV=development` and `DEBUG_METRICS` is unset"
+    )
     # Stated for BOTH the frame debug_score and the challenge_response passed.
     assert text.count(gate) >= 2
     assert "the same gate as `debug_score`" in text

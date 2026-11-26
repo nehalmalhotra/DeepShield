@@ -67,8 +67,14 @@ def test_enroll_challenge_rejects_garbage_token(client):
     assert r.json()["detail"] == "invalid_token"
 
 
-def test_enroll_challenge_accepts_valid_token(client):
+def test_enroll_challenge_accepts_valid_token(client, monkeypatch):
+    import api.main as m
+    import database.mongo as mongo
+
     token = issue_token("9998887776")
+    users = mongo._InMemoryCollection()
+    users.insert_one({"phone": "9998887776", "member_id": "member-test"})
+    monkeypatch.setattr(m, "users_collection", users)
     r = client.get("/enroll/challenge", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200
     assert "session_id" in r.json()
