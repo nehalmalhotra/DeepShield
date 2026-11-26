@@ -7,6 +7,7 @@ import random
 import secrets
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 from uuid import uuid4
 
@@ -18,7 +19,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 
-load_dotenv()
+# backend/.env, wherever the process was started from. Loaded before config
+# so its values are what load_settings() validates.
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+# Validates APP_ENV, JWT_SECRET and LiveKit settings at import: a production
+# start with a missing/placeholder secret fails here (see config.py).
+from config import APP_ENV, settings  # noqa: E402
 
 import calibration_log
 import cv_engine
@@ -36,11 +43,15 @@ from validators.landmarkUtils import (
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
 from validators.thresholds import THRESHOLDS
 
-DEFAULT_JWT_SECRET = "dev-jwt-secret-change-me"
-if os.getenv("APP_ENV", "development") != "development":
-    jwt_secret = os.getenv("JWT_SECRET")
-    if not jwt_secret or jwt_secret == DEFAULT_JWT_SECRET:
-        raise RuntimeError("JWT_SECRET must be configured outside development")
+def _development_explicit():
+    """True only when development was selected explicitly: the validated
+    setting AND the live environment both say so (APP_ENV defaults to
+    production when unset)."""
+    return (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+    )
+
 
 logger = logging.getLogger("deepshield")
 
@@ -242,11 +253,12 @@ def _prompt_meta(prompt_key, index):
 # ── Calibration logging (Section 2) ─────────────────────────────────────────
 # Purely diagnostic: never affects validation behavior (cv_engine.validate_prompt
 # is called separately and its result is what actually decides ok/liveness_ok).
-# OFF unless DEBUG_METRICS=1 is set explicitly, in every environment. The same
-# gate also lets a monitor client override its score (debug_score) and assert
-# its own challenge result (passed), so it must never be on by default.
+# OFF unless DEBUG_METRICS=1 is set explicitly, and never outside an explicit
+# APP_ENV=development. The same gate also lets a monitor client override its
+# score (debug_score) and assert its own challenge result (passed), so it must
+# never be on by default.
 def _debug_metrics_enabled():
-    return os.getenv("DEBUG_METRICS") == "1"
+    return _development_explicit() and os.getenv("DEBUG_METRICS") == "1"
 
 
 def _log_debug_metrics(prompt, landmarks_sequence, ts_sequence):
@@ -337,7 +349,8 @@ def _do_send_otp(phone, name):
     otp = generate_otp(phone, name)
 
     response = {"ok": True}
-    if os.getenv("APP_ENV", "development") == "development":
+    if _development_explicit():
+        print(f"[DEV ONLY] OTP: {otp}", flush=True)
         response["dev_otp"] = otp
 
     return response
