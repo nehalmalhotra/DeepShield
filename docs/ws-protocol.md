@@ -475,6 +475,7 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
 | POST | `/call/rooms/{room_id}/leave` | CALL | — | `{"ok": true}` |
 | GET | `/call/rooms/{room_id}` | CALL | — | `{"room_id": str, "members": [member]}` |
+| POST | `/call/rooms/{room_id}/livekit-token` | CALL | — | `{"server_url": str, "token": str, "expires_in": 300}` — LiveKit access token for this room; identity = your `member_id` (so a video tile maps to `member_update`); camera + microphone publish, subscribe; no data, no admin |
 | POST | `/call/rooms/{room_id}/members/{member_id}/recheck` | CALL | — | `{"ok": true}` — asks the server to challenge `member_id` now (see below) |
 
 `member` objects are shaped exactly as `room_snapshot.members[]` (§4).
@@ -502,6 +503,7 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 503 | `frame_processing_busy` | image routes — every CV worker slot (`MAX_CONCURRENT_FRAME_WORK`) is busy; retry after 1 s |
 | 404 | `not_enrolled` | `/call/join-verify` — no record, or a record with no `face_encoding` |
 | 404 | `room_not_found` | `POST /call/rooms/{room_id}/join`, `GET /call/rooms/{room_id}`, `.../recheck` |
+| 503 | `livekit_not_configured` | `/call/rooms/{room_id}/livekit-token` — `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` not set |
 | 429 | `otp_cooldown` | `/auth/send-otp` within 30 s of the previous send |
 
 Non-error failures that return **200** with `ok: false`:
@@ -522,5 +524,6 @@ Non-error failures that return **200** with `ok: false`:
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
 - `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
 - `POST /call/rooms/{room_id}/members/{member_id}/recheck` (the tile's Re-check button): the target's monitor socket picks the request up within `MONITOR_POLL_SECONDS` (1 s). A `green` target goes `yellow` (not counted as a yellow episode); a `yellow` target with nothing outstanding (after a `yellow_flag` occlusion failure) keeps `yellow`. Either way the server then issues a `challenge` with `reason: "recheck"` **to the target only**, chosen as in §4 (so after a failed occlusion it is a regular prompt). The presser gets only `{"ok": true}` and then the target's `member_update`s: never the prompt, the frames or the `detail`.
+- LiveKit carries media only. Verification never depends on it: `/call/monitor` scoring, escalation and challenges run the same with or without a media connection. When a call token goes `red` the server also removes that `member_id` from the LiveKit room, if `LIVEKIT_API_URL` (server-to-server, e.g. `http://127.0.0.1:7880`) is set; this is best-effort and never delays the verdict.
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
 - `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.

@@ -10,7 +10,7 @@ import random
 import secrets
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, List, Optional
 from uuid import uuid4
@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from livekit import api as livekit_api
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 # backend/.env, wherever the process was started from. Loaded before config
@@ -1485,6 +1486,99 @@ def leave_call_room(room_id: str, call_session: dict = Depends(require_call_toke
     return {"ok": True}
 
 
+# ── LiveKit: media only ──────────────────────────────────────────────────────
+# LiveKit carries audio/video between the participants. Verification never
+# depends on it: the monitor socket, scoring and escalation run exactly as
+# without it. The participant identity in LiveKit is the DeepShield member_id,
+# so each video tile maps to that member's state from member_update.
+LIVEKIT_TOKEN_TTL_SECONDS = 300
+# Server-to-server URL of the LiveKit API (e.g. http://127.0.0.1:7880), used
+# only to remove a member whose call token went red. Optional: without it a
+# revoked member's client is told to leave, but the server cannot force it.
+LIVEKIT_API_URL = os.getenv("LIVEKIT_API_URL", "").strip() or None
+_LIVEKIT_TASKS = set()
+
+
+async def _remove_from_livekit(room_id, member_id):
+    if not (room_id and LIVEKIT_API_URL and settings.livekit_api_key
+            and settings.livekit_api_secret):
+        return
+    client = None
+    try:
+        client = livekit_api.LiveKitAPI(
+            LIVEKIT_API_URL, settings.livekit_api_key, settings.livekit_api_secret,
+        )
+        await client.room.remove_participant(
+            livekit_api.RoomParticipantIdentity(room=room_id, identity=member_id)
+        )
+        logger.info("Removed revoked member %s from LiveKit room %s.", member_id, room_id)
+    except Exception as exc:
+        logger.warning("LiveKit removal failed for %s (%s).", member_id, type(exc).__name__)
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+
+def _schedule_livekit_removal(room_id, member_id):
+    """Fire-and-forget: a red verdict never waits on the media server."""
+    try:
+        task = asyncio.get_running_loop().create_task(_remove_from_livekit(room_id, member_id))
+    except RuntimeError:
+        return
+    _LIVEKIT_TASKS.add(task)
+    task.add_done_callback(_LIVEKIT_TASKS.discard)
+
+
+@app.post("/call/rooms/{room_id}/livekit-token")
+def create_livekit_room_token(room_id: str, call_session: dict = Depends(require_call_token)):
+    """A short-lived LiveKit access token for this room (from
+    deepshield-updates). Identity = the caller's DeepShield member_id; may
+    publish camera + microphone and subscribe; no data channel, no admin."""
+    room = rooms.get_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail="room_not_found")
+
+    member_id = _member_id(call_session)
+    if call_session.get("room_id") != room_id or member_id not in room["members"]:
+        raise HTTPException(status_code=403, detail="not_room_member")
+
+    if not (settings.livekit_url and settings.livekit_api_key and settings.livekit_api_secret):
+        raise HTTPException(status_code=503, detail="livekit_not_configured")
+
+    member = room["members"][member_id]
+    token = (
+        livekit_api.AccessToken(settings.livekit_api_key, settings.livekit_api_secret)
+        .with_identity(member_id)
+        .with_name(member.get("name") or call_session.get("name") or member_id)
+        .with_ttl(timedelta(seconds=LIVEKIT_TOKEN_TTL_SECONDS))
+        .with_grants(
+            livekit_api.VideoGrants(
+                room=room_id,
+                room_join=True,
+                room_create=False,
+                room_list=False,
+                room_record=False,
+                room_admin=False,
+                ingress_admin=False,
+                can_publish=True,
+                can_publish_sources=["camera", "microphone"],
+                can_subscribe=True,
+                can_publish_data=False,
+                can_update_own_metadata=False,
+            )
+        )
+        .to_jwt()
+    )
+    return {
+        "server_url": settings.livekit_url,
+        "token": token,
+        "expires_in": LIVEKIT_TOKEN_TTL_SECONDS,
+    }
+
+
 # ── Re-check: one member asks the server to challenge another ────────────────
 # The challenge goes privately to the target over their own monitor socket;
 # the presser learns nothing but the target's resulting state (member_update).
@@ -1725,6 +1819,7 @@ async def _revoke_call_session(call_session, websocket, score=None, signals=None
     await websocket.send_json(message)
     await _broadcast_member_state(call_session, escalation.RED)
     call_session["revoked"] = True
+    _schedule_livekit_removal(call_session.get("room_id"), _member_id(call_session))
     await websocket.close(code=4403)
 
 
