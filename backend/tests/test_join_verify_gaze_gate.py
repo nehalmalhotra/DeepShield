@@ -168,3 +168,83 @@ def test_join_verify_fails_with_expired_gaze_session(client):
     body = r.json()
     assert body["ok"] is False
     assert body["detail"] == "gaze_check_failed"
+
+
+# ── One-time claim (ported from deepshield-updates) ──────────────────────────
+
+def test_a_passed_gaze_session_admits_exactly_one_join(client, monkeypatch):
+    token = issue_token("1212343456")
+    headers = {"Authorization": f"Bearer {token}"}
+    m.users_collection.insert_one({
+        "phone": "1212343456", "name": "Una", "face_encoding": [0.1] * 128,
+    })
+    patch_encoder(monkeypatch)
+    gaze_session_id = _passed_gaze_session("1212343456")
+    body = {"frames": [FRAME] * 3, "gaze_session_id": gaze_session_id}
+
+    first = client.post("/call/join-verify", headers=headers, json=body)
+    assert first.json()["ok"] is True
+
+    second = client.post("/call/join-verify", headers=headers, json=body)
+    assert second.status_code == 200
+    assert second.json()["ok"] is False
+    assert "call_token" not in second.json()
+
+
+def test_a_failed_join_still_consumes_the_gaze_session(client, monkeypatch):
+    token = issue_token("1313454567")
+    headers = {"Authorization": f"Bearer {token}"}
+    m.users_collection.insert_one({
+        "phone": "1313454567", "name": "Vic", "face_encoding": [0.1] * 128,
+    })
+    gaze_session_id = _passed_gaze_session("1313454567")
+
+    # First use: no face in the frames, so the face match fails.
+    patch_encoder(monkeypatch, face_count=0)
+    first = client.post("/call/join-verify", headers=headers, json={
+        "frames": [FRAME] * 3, "gaze_session_id": gaze_session_id,
+    })
+    assert first.json()["ok"] is False
+
+    # Second use with a now-matching face: still refused, the claim was spent.
+    patch_encoder(monkeypatch)
+    second = client.post("/call/join-verify", headers=headers, json={
+        "frames": [FRAME] * 3, "gaze_session_id": gaze_session_id,
+    })
+    assert second.json()["ok"] is False
+    assert sessions.SESSIONS[gaze_session_id]["join_consumed"] is True
+
+
+def test_another_users_gaze_session_is_refused_and_not_consumed(client):
+    owner_session = _passed_gaze_session("1414565678")
+    token = issue_token("1515676789")
+    r = client.post("/call/join-verify", headers={"Authorization": f"Bearer {token}"},
+                    json={"frames": [], "gaze_session_id": owner_session})
+    assert r.status_code == 403
+    assert not sessions.SESSIONS[owner_session].get("join_consumed")
+
+
+def test_claim_is_atomic_under_concurrency():
+    import threading
+
+    session_id = _passed_gaze_session("1616787890")
+    results = []
+    barrier = threading.Barrier(8)
+
+    def claim():
+        barrier.wait()
+        results.append(sessions.claim_gaze_session_for_join(session_id, "1616787890"))
+
+    threads = [threading.Thread(target=claim) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == 1
+
+
+def test_an_unpassed_session_is_not_claimed():
+    session_id, session = sessions.create_gaze_session(phone="1717898901", dot_count=2)
+    sessions.record_gaze_result(session, 0, True)
+    assert sessions.claim_gaze_session_for_join(session_id, "1717898901") is False
+    assert not session.get("join_consumed")

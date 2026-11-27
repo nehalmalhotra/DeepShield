@@ -542,3 +542,34 @@ def gaze_step_passed(session):
     if not results or any(r is None for r in results):
         return False
     return all(results)
+
+
+# Serialises claim_gaze_session_for_join(): two concurrent join-verify
+# requests naming the same gaze session must not both succeed.
+_GAZE_CLAIM_LOCK = threading.Lock()
+
+
+def claim_gaze_session_for_join(session_id, phone):
+    """Atomically consume a passed gaze session for ONE /call/join-verify
+    (ported from deepshield-updates). Returns True if this call claimed it.
+
+    False when the session is missing, not a gaze session, expired, has not
+    passed every dot, or was already claimed. A claim is final whatever the
+    rest of that join attempt does: a second join-verify with the same
+    session id is rejected even if the first one failed its face match.
+    Raises SessionOwnershipError (without consuming it) when the session
+    belongs to another phone.
+    """
+    with _GAZE_CLAIM_LOCK:
+        session = SESSIONS.get(session_id) if session_id else None
+        if session is not None:
+            assert_owner(session, phone)
+        if (
+            not is_gaze_session(session)
+            or is_expired(session)
+            or not gaze_step_passed(session)
+            or session.get("join_consumed")
+        ):
+            return False
+        session["join_consumed"] = True
+        return True

@@ -1155,20 +1155,14 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     Gated FIRST on a gaze-following check: gaze_session_id must name a gaze
     session (created via /enroll/gaze-challenge, then fully revealed +
     verified via /enroll/gaze-reveal + /enroll/gaze-verify) that has already
-    passed every dot. Then the caller must be enrolled (404 otherwise), and
-    then `frames` must match the enrolled face (_join_face_check). Runs in
-    the threadpool (the route is a plain `def`), so dlib here does not block
-    the event loop.
+    passed every dot, and that no earlier join-verify has used: the session
+    is claimed here, once, whatever the outcome
+    (sessions.claim_gaze_session_for_join). Then the caller must be enrolled
+    (404 otherwise), and then `frames` must match the enrolled face
+    (_join_face_check). Runs in the threadpool (the route is a plain `def`),
+    so dlib here does not block the event loop.
     """
-    gaze_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
-
-    if gaze_session is not None:
-        sessions.assert_owner(gaze_session, phone)
-
-    if not sessions.is_gaze_session(gaze_session) or sessions.is_expired(gaze_session):
-        return {"ok": False, "detail": "gaze_check_failed"}
-
-    if not sessions.gaze_step_passed(gaze_session):
+    if not sessions.claim_gaze_session_for_join(gaze_session_id, phone):
         return {"ok": False, "detail": "gaze_check_failed"}
 
     # A user who verified an OTP but never enrolled has a record with no

@@ -515,7 +515,7 @@ Non-error failures that return **200** with `ok: false`:
 
 | Route | `detail` | Meaning |
 |---|---|---|
-| `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, or containing a failed dot |
+| `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, containing a failed dot, or already used by an earlier join-verify |
 | `/call/join-verify` | `no_frames` | `frames` missing or empty |
 | `/call/join-verify` | `no_face` | No examined frame contained exactly one comparable face |
 | `/call/join-verify` | `multiple_faces` | An examined frame showed more than one face |
@@ -527,7 +527,7 @@ Non-error failures that return **200** with `ok: false`:
 
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
-- `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s). A passed gaze session admits **exactly one** join-verify: the first request that names it claims it atomically, whatever that request's outcome, and every later use is refused with `gaze_check_failed`. Run a new gaze test for each attempt.
 - `POST /call/rooms/{room_id}/members/{member_id}/recheck` (the tile's Re-check button): the target's monitor socket picks the request up within `MONITOR_POLL_SECONDS` (1 s). A `green` target goes `yellow` (not counted as a yellow episode); a `yellow` target with nothing outstanding (after a `yellow_flag` occlusion failure) keeps `yellow`. Either way the server then issues a `challenge` with `reason: "recheck"` **to the target only**, chosen as in §4 (so after a failed occlusion it is a regular prompt). The presser gets only `{"ok": true}` and then the target's `member_update`s: never the prompt, the frames or the `detail`.
 - LiveKit carries media only. Verification never depends on it: `/call/monitor` scoring, escalation and challenges run the same with or without a media connection. When a call token goes `red` the server also removes that `member_id` from the LiveKit room, if `LIVEKIT_API_URL` (server-to-server, e.g. `http://127.0.0.1:7880`) is set; this is best-effort and never delays the verdict.
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
