@@ -39,7 +39,7 @@ Never paste the secret into `.env.example`, `livekit\livekit.yaml.example`, docs
 | Internet access | Not needed (LAN only) | Needed on both laptops |
 | `LIVEKIT_API_URL` | `http://127.0.0.1:7880` (optional) | Unset (derived) |
 
-Everything else (sections 0, 1, 2, 4, 5, 7) is unchanged. Section 6 needs only its first rule:
+Everything else (sections 0, 1, 2, 4, 5, 7, 8) is unchanged. Section 6 needs only its first rule:
 
 ```powershell
 New-NetFirewallRule -DisplayName "DeepShield frontend 5173" -Direction Inbound -Protocol TCP -LocalPort 5173 -Action Allow -Profile Private
@@ -215,9 +215,37 @@ Get-NetFirewallRule -DisplayName "DeepShield*" | Remove-NetFirewallRule
 | Open | `https://<LAN-IP>:5173` (or `https://localhost:5173`) | `https://<LAN-IP>:5173` |
 | Log in | Phone number + name; the OTP is printed in A's backend window as `[DEV ONLY] OTP: ...` | Same; the OTP still appears in **A's** backend window |
 | Enroll (once per person) | Tick the consent box, follow the dot, do the 3 prompts | Same |
-| Call | *Join call* → gaze check → create a room → read out the 6-character code | *Join call* → gaze check → enter the code |
+| Call | *Join call* → join check (below) → create a room → read out the 6-character code | *Join call* → join check → enter the code |
 
-Each video tile shows a badge for that person: green **Verified**, yellow **Being checked**, red **Failed**, grey **Unverified**. **Re-check** on the other person's tile asks the server to challenge them now. You only see their badge change.
+**The join check** has three parts, run one after another:
+
+1. **Gaze:** follow the dot with your eyes (3 dots). The page does not show whether each dot passed.
+2. **Face match:** hold still for a moment while frames are matched to your enrolled face.
+3. **Hand check:** one random occlusion prompt, for example "Cover your LEFT eye with your hand." Press **Start** within the 20-second countdown, then for 8 seconds face the camera, do it, and take your hand away again.
+
+If any part fails, the page only says **"Couldn't verify, try again"**. It never says which part. With the default `OCCLUSION_FAILURE_ACTION = "yellow_flag"`, a failed hand check still lets you in: your badge starts yellow and the other person sees **Re-check failed** on your tile. After 3 join attempts within 10 minutes, the page says "Too many attempts" and joining is blocked for 10 minutes. A join that passes all three parts resets the count.
+
+Each video tile shows a badge for that person: green **Verified**, yellow **Being checked**, red **Failed**, grey **Unverified**. **Re-check** on the other person's tile asks the server to challenge them now, with a hand-check prompt whenever occlusion prompts are on. You only see their badge change.
+
+---
+
+## 8. Hand test (two laptops)
+
+Run these after any change to verification. A = the person on laptop A, B = on laptop B. Watch A's backend window: refusal reasons are logged there as `Join refused for member <id>: <reason>` (the browser never shows them). To log evaluation data at the same time, set `CALIBRATION_LOG=1` and `CALIBRATION_TRIAL=<label>` in `backend\.env` and restart the backend before each labelled run (`docs/calibration-log.md`).
+
+| # | Who / what | Do | Expect |
+|---|---|---|---|
+| 1 | A, genuine | *Join call*; follow the dots; hold still; do the hand prompt properly | Join screen ("Create room"). In the room A's badge is green |
+| 2 | B, genuine | Same, then enter A's code | Both tiles green on both laptops |
+| 3 | B, hand check skipped | Leave the call; join again, but do **not** press Start and let the countdown run out | B still gets in (default `yellow_flag`). B's own badge is yellow. On A, B's tile is yellow with **Re-check failed**. B's page shows no reason |
+| 4 | A presses Re-check on B | Click **Re-check** on B's tile | B gets a **hand check** (an occlusion prompt, a different one from B's join prompt). B does it properly: both laptops show B green, flag gone |
+| 5 | Wrong action | A re-checks B again (after 30 s); B does a different action (for example covers the mouth instead of the eye) | B stays yellow with **Re-check failed** (default). Nothing tells B why |
+| 6 | Someone else (impostor) | Log in on B as A's phone number (A's OTP), and let person B do A's join check | "Couldn't verify, try again". A's backend logs `face_mismatch`, or `occlusion:face_mismatch` / `occlusion:no_face` under `"red"` |
+| 7 | Attempt limit | Fail the join 3 times in a row (for example look away during the face match) | 4th attempt: "Too many attempts. Try again in 10 minutes." without starting the gaze check again. Clear it by restarting the backend |
+| 8 | `"red"` mode | Set `OCCLUSION_FAILURE_ACTION = OCCLUSION_FAILURE_RED` in `backend\escalation.py`, restart, repeat step 3 | B is **not** let in: "Couldn't verify, try again". Set it back afterwards |
+| 9 | Frame watchdog | In a call, switch B's tab to another tab for about 6 s, then back | Within ~4-5 s A sees B turn yellow. When B returns, a hand-check card is waiting; doing it returns B to green. **Note:** this counts as a yellow episode (3 in 5 minutes go red) |
+| 10 | Close reasons | Leave B's call page open; restart the backend (all call tokens are lost) | B's page shows **Session expired** (close code 4401 with reason `session_expired`), not an endless "reconnecting" |
+| 11 | Red | With `DEBUG_METRICS=1` in `backend\.env` (development only), tick *Send debug_score* in B's **Dev** panel and drag the slider below 0.6 | B's page shows **Verification failed** (4403 `verification_failed`); B is removed from the video |
 
 ---
 

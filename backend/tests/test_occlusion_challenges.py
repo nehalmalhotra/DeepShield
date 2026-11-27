@@ -241,26 +241,30 @@ def no_debug(monkeypatch):
 
 def test_selection_prefers_occlusion_and_never_repeats_it_back_to_back(monkeypatch):
     monkeypatch.setattr(main, "OCCLUSION_CHALLENGES_ENABLED", True)
-    session, tracker = {}, escalation.EscalationTracker()
+    session = {}
     previous = None
     for _ in range(30):
-        prompt = main._select_challenge_prompt(session, tracker)
+        prompt = main._select_challenge_prompt(session)
         assert prompt in OCCLUSION_PROMPTS
         assert prompt != previous
         previous = prompt
 
 
-def test_selection_is_regular_once_occlusion_failed_this_episode(monkeypatch):
+def test_selection_stays_occlusion_after_an_occlusion_failure(monkeypatch):
+    """A failed occlusion challenge does not downgrade the next one (raised
+    by a peer's re-check) to a regular prompt: still occlusion, a different
+    one."""
     monkeypatch.setattr(main, "OCCLUSION_CHALLENGES_ENABLED", True)
-    tracker = escalation.EscalationTracker()
-    tracker.occlusion_failed_this_episode = True
-    assert main._select_challenge_prompt({}, tracker) in main.sessions.PROMPTS
+    session = {"last_occlusion_prompt": "cover_mouth"}
+    for _ in range(20):
+        prompt = main._select_challenge_prompt(dict(session))
+        assert prompt in OCCLUSION_PROMPTS
+        assert prompt != "cover_mouth"
 
 
 def test_selection_is_regular_when_occlusion_is_disabled(monkeypatch):
     monkeypatch.setattr(main, "OCCLUSION_CHALLENGES_ENABLED", False)
-    tracker = escalation.EscalationTracker()
-    assert main._select_challenge_prompt({}, tracker) in main.sessions.PROMPTS
+    assert main._select_challenge_prompt({}) in main.sessions.PROMPTS
 
 
 def test_occlusion_challenge_message_fields():
@@ -389,7 +393,6 @@ def test_occlusion_failure_with_yellow_flag_stays_yellow_and_flags(monkeypatch):
     assert state == escalation.YELLOW
     assert tracker.flag() == escalation.FLAG_RECHECK_FAILED
     assert tracker.challenge_pending is False
-    assert tracker.occlusion_failed_this_episode is True
 
 
 def test_occlusion_failure_with_red_goes_red(monkeypatch):

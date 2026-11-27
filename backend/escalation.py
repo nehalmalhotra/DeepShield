@@ -26,6 +26,8 @@ green / yellow / red state. It never acts on a single frame:
                     OCCLUSION_FAILURE_ACTION is "yellow_flag" (else red)
   green  -> yellow  by a peer's re-check (request_recheck); not counted
                     toward the yellow-episode cap
+  (start)-> yellow  a call token whose join-time occlusion check failed under
+                    "yellow_flag" starts flagged yellow (join_check_failed)
   green  -> red     instead of yellow, when this would be more than
                     MAX_YELLOW_EPISODES yellow entries within
                     YELLOW_EPISODE_WINDOW_SECONDS
@@ -85,6 +87,16 @@ FRAME_WATCHDOG_SECONDS = 4.0
 JOIN_MAX_FRAMES = 5
 JOIN_MIN_MATCHING_FRAMES = 2
 
+# Join attempts per user (phone). Every /call/join-verify that names a gaze
+# session the caller owns is an attempt, whatever its outcome. The attempt
+# that brings the count within JOIN_ATTEMPT_WINDOW_SECONDS to
+# JOIN_MAX_ATTEMPTS still runs; after it, further join-verify calls are
+# refused (429 join_cooldown) for JOIN_COOLDOWN_SECONDS. A join that passes
+# every check (gaze, face match and the occlusion prompt) clears the count.
+JOIN_MAX_ATTEMPTS = 3
+JOIN_ATTEMPT_WINDOW_SECONDS = 600.0
+JOIN_COOLDOWN_SECONDS = 600.0
+
 # Repeated doubt: a third entry into yellow within five minutes goes to red,
 # so a look-alike cannot cycle yellow -> challenge -> green indefinitely.
 MAX_YELLOW_EPISODES = 2
@@ -96,15 +108,19 @@ YELLOW_EPISODE_WINDOW_SECONDS = 300.0
 CHALLENGE_REGULAR = "regular"
 CHALLENGE_OCCLUSION = "occlusion"
 
-# What a FAILED (or timed-out) OCCLUSION challenge does. Regular challenges
-# always go to red on failure; this only governs occlusion ones.
+# What a FAILED (or timed-out) OCCLUSION challenge does, in-call and at join.
+# Regular challenges always go to red on failure; this only governs
+# occlusion ones.
 #
 #   "yellow_flag"  stay yellow, no challenge outstanding, and flag the member
-#                  to the room as "re-check failed". The next challenge in this
-#                  yellow episode is a regular one (raised by a peer's re-check);
-#                  passing it clears the flag and returns to green, failing it
-#                  goes red. Bad frames still go red as usual.
-#   "red"          treat it like a failed regular challenge: red, token revoked.
+#                  to the room as "re-check failed". The next challenge comes
+#                  from a peer's re-check (again an occlusion prompt, a
+#                  different one, when occlusion prompts are enabled); passing
+#                  it clears the flag and returns to green. Bad frames still
+#                  go red as usual. At join: the member joins, badge yellow
+#                  and flagged.
+#   "red"          treat it like a failed regular challenge: red, token
+#                  revoked. At join: the join is refused.
 #
 # OPEN DECISION (see docs): occlusion detection has never been measured on
 # real hands/faces, so a miss may be the detector rather than an impostor.
@@ -166,9 +182,6 @@ class EscalationTracker:
         self._yellow_entries = []
         # Set by a yellow_flag occlusion failure; cleared by a passed challenge.
         self.recheck_failed = False
-        # An occlusion challenge already failed in the current yellow episode,
-        # so the next challenge must be a regular one.
-        self.occlusion_failed_this_episode = False
 
     def flag(self):
         """The room-visible flag for this member, or None."""
@@ -228,7 +241,6 @@ class EscalationTracker:
         else:
             self.state = YELLOW
             self.challenge_pending = True
-            self.occlusion_failed_this_episode = False
 
     def frames_stalled(self, now=None):
         """No frame has arrived for FRAME_WATCHDOG_SECONDS (the caller's
@@ -259,11 +271,9 @@ class EscalationTracker:
             self._window.clear()
             self._no_face_since = None
             self.recheck_failed = False
-            self.occlusion_failed_this_episode = False
         elif (kind == CHALLENGE_OCCLUSION and
               OCCLUSION_FAILURE_ACTION == OCCLUSION_FAILURE_YELLOW_FLAG):
             self.recheck_failed = True
-            self.occlusion_failed_this_episode = True
         else:
             self.state = RED
         self.challenge_pending = False
@@ -284,6 +294,17 @@ class EscalationTracker:
             return False
         if self.state == GREEN:
             self.state = YELLOW
-            self.occlusion_failed_this_episode = False
         self.challenge_pending = True
         return True
+
+    def join_check_failed(self, now=None):
+        """The join-time occlusion check failed under "yellow_flag": the call
+        token starts yellow, flagged "re-check failed" to the room, with no
+        challenge outstanding (the next one comes from a peer's re-check).
+        Counts as a yellow episode. Returns the new state."""
+        now = self._clock() if now is None else now
+        self._yellow_entries = self.yellow_episodes(now) + [now]
+        self.state = YELLOW
+        self.challenge_pending = False
+        self.recheck_failed = True
+        return self.state

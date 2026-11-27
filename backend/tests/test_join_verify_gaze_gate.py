@@ -2,7 +2,8 @@
 
 Guards the behavior change introduced with the gaze-following feature:
 join-verify must succeed once a referenced gaze session has passed every
-dot, and must fail with "gaze_check_failed" for any session that hasn't
+dot, and must fail (the neutral refusal; reason gaze_check_failed in the
+server log) for any session that hasn't
 (missing, unknown, incomplete, or containing a failed dot).
 
 The gaze sessions here are seeded directly via sessions.create_gaze_session()
@@ -23,7 +24,7 @@ from _helpers import FRAME, patch_encoder
 
 
 @pytest.fixture()
-def client():
+def client(join_without_occlusion):
     return TestClient(m.app)
 
 
@@ -82,7 +83,7 @@ def test_join_verify_fails_with_no_gaze_session_id(client):
     assert r.status_code == 200
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
     assert "call_token" not in body
 
 
@@ -97,7 +98,7 @@ def test_join_verify_fails_with_unknown_gaze_session_id(client):
 
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
 
 
 def test_join_verify_fails_with_incomplete_gaze_session(client):
@@ -115,7 +116,7 @@ def test_join_verify_fails_with_incomplete_gaze_session(client):
 
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
 
 
 def test_join_verify_fails_when_a_dot_failed(client):
@@ -133,7 +134,7 @@ def test_join_verify_fails_when_a_dot_failed(client):
 
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
 
 
 def test_join_verify_fails_with_action_prompt_session_id(client):
@@ -150,7 +151,7 @@ def test_join_verify_fails_with_action_prompt_session_id(client):
 
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
 
 
 def test_join_verify_fails_with_expired_gaze_session(client):
@@ -167,7 +168,7 @@ def test_join_verify_fails_with_expired_gaze_session(client):
 
     body = r.json()
     assert body["ok"] is False
-    assert body["detail"] == "gaze_check_failed"
+    assert body == m._join_refused("gaze_check_failed")
 
 
 # ── One-time claim (ported from deepshield-updates) ──────────────────────────

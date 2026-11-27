@@ -15,6 +15,11 @@ from _helpers import FRAME, patch_encoder
 from auth_jwt import issue_token
 
 
+# Join-verify straight to a call token: the join occlusion step is
+# covered in test_join_occlusion.py.
+pytestmark = pytest.mark.usefixtures("join_without_occlusion")
+
+
 @pytest.fixture(autouse=True)
 def clear_state():
     auth.otp_store.clear()

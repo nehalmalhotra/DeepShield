@@ -44,6 +44,9 @@ def test_documented_constants_match_the_code():
         ("WINDOW_SIZE", "{}"), ("TRIGGER_COUNT", "{}"),
         ("NO_FACE_YELLOW_SECONDS", "{}"),
         ("JOIN_MAX_FRAMES", "{}"), ("JOIN_MIN_MATCHING_FRAMES", "{}"),
+        ("FRAME_WATCHDOG_SECONDS", "{}"),
+        ("JOIN_MAX_ATTEMPTS", "{}"), ("JOIN_ATTEMPT_WINDOW_SECONDS", "{}"),
+        ("JOIN_COOLDOWN_SECONDS", "{}"),
     ]:
         value = fmt.format(getattr(escalation, name))
         assert f"| `{name}` | {value} | `escalation.py` |" in text, name
@@ -104,10 +107,15 @@ def test_every_signals_reason_is_documented():
         assert f"| `{reason}` |" in text, reason
 
 
-def test_every_join_verify_face_failure_is_documented():
+def test_every_join_refusal_reason_is_documented():
+    """The client only ever sees verification_failed; the reasons the server
+    logs are listed in the join section."""
     text = _doc_text()
-    for detail in ("no_frames", "no_face", "multiple_faces", "face_mismatch"):
-        assert f"| `/call/join-verify` | `{detail}` |" in text, detail
+    assert "| `/call/join-verify`, `/call/join-occlusion` | `verification_failed` |" in text
+    assert main.JOIN_REFUSED_MESSAGE in text
+    for reason in ("gaze_check_failed", "no_frames", "no_face", "multiple_faces",
+                   "face_mismatch", "occlusion:<detail>", "unknown_join_check"):
+        assert f"| `{reason}` |" in text, reason
     assert "No face landmarks detected" not in text
 
 

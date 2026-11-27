@@ -175,22 +175,38 @@ def test_recheck_cooldown_per_presser_and_target(client, monkeypatch):
         _close(b_cm, a_cm)
 
 
-def test_recheck_after_a_yellow_flag_occlusion_failure_reissues_a_regular_challenge(client, monkeypatch):
+def test_recheck_after_a_yellow_flag_occlusion_failure_issues_another_occlusion_prompt(client, monkeypatch):
     """yellow_flag leaves the member yellow with nothing outstanding; a peer's
-    re-check is what issues the next (regular) challenge."""
+    re-check issues the next challenge, and it is an occlusion prompt (a
+    different one) whenever occlusion prompts are available."""
     room_id = _room()
     (a_cm, ws_a), (b_cm, ws_b) = _connect_both(client)
     try:
         tracker = main.CALL_TOKENS["tok-a"]["tracker"]
         tracker.state = escalation.YELLOW
         tracker.recheck_failed = True
-        tracker.occlusion_failed_this_episode = True
+        main.CALL_TOKENS["tok-a"]["last_occlusion_prompt"] = "cover_left_eye"
         monkeypatch.setattr(main, "OCCLUSION_CHALLENGES_ENABLED", True)
 
         assert _recheck(client, room_id, "mid-ra").status_code == 200
         assert ws_a.receive_json()["state"] == "yellow"
         challenge = ws_a.receive_json()
-        assert challenge["kind"] == "regular"
+        assert challenge["kind"] == "occlusion"
+        assert challenge["prompt"] != "cover_left_eye"
+        assert challenge["reason"] == "recheck"
+    finally:
+        _close(b_cm, a_cm)
+
+
+def test_recheck_of_a_green_member_is_an_occlusion_prompt(client, monkeypatch):
+    room_id = _room()
+    (a_cm, ws_a), (b_cm, ws_b) = _connect_both(client)
+    try:
+        monkeypatch.setattr(main, "OCCLUSION_CHALLENGES_ENABLED", True)
+        assert _recheck(client, room_id, "mid-ra").status_code == 200
+        assert ws_a.receive_json()["state"] == "yellow"
+        challenge = ws_a.receive_json()
+        assert challenge["kind"] == "occlusion"
         assert challenge["reason"] == "recheck"
     finally:
         _close(b_cm, a_cm)

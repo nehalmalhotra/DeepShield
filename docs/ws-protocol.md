@@ -9,11 +9,11 @@ Contract for clients (browser app, browser extension). Version: matches the back
 | Token | Issued by | Sent as | Lifetime |
 |---|---|---|---|
 | JWT | `POST /auth/verify-otp` | `Authorization: Bearer <jwt>` | `ACCESS_TOKEN_EXPIRE_MINUTES` (default 60 min) |
-| call token | `POST /call/join-verify` | `Authorization: Bearer <call_token>`, or `?token=` on the WebSocket | `CALL_TOKEN_TTL_SECONDS` = 3600 s, or until revoked |
+| call token | `POST /call/join-occlusion` (or `POST /call/join-verify` when occlusion prompts are off), §10 | `Authorization: Bearer <call_token>`, or `?token=` on the WebSocket | `CALL_TOKEN_TTL_SECONDS` = 3600 s, or until revoked |
 
 JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
 
-A call token is bound to one user and holds the live escalation state. It is revoked permanently when the escalation state reaches `red`. Recovery is a new `POST /call/join-verify`.
+A call token is bound to one user and holds the live escalation state. It is revoked permanently when the escalation state reaches `red`. Recovery is a new join (§10). A token from a join whose occlusion prompt failed under `OCCLUSION_FAILURE_ACTION = "yellow_flag"` starts `yellow` with `flag: "recheck_failed"` and no challenge outstanding.
 
 ---
 
@@ -29,7 +29,7 @@ wss://<host>/call/monitor?token=<call_token>      # when the page is https
 On accept, the server sends, in order:
 
 1. `room_snapshot` — only if the call token is currently in a room.
-2. `status` — always. State is `green` on a first connect, or the resumed state on a reconnect.
+2. `status` — always. State is `green` on a first connect (`yellow` for a token from a flagged join, §10), or the resumed state on a reconnect.
 3. `challenge` — only if a challenge was outstanding when the socket dropped.
 
 A challenge whose `timeout_seconds` elapsed while the socket was disconnected is resolved as failed *before* step 2, so the first `status` may be `red` (and is then immediately followed by a 4403 close).
@@ -172,14 +172,14 @@ Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once
 | `prompt` | string | no | Prompt key, one of §7. |
 | `kind` | string | no | `"occlusion"` for an occlusion prompt (§7), else `"regular"`. |
 | `instruction` | string | no | Text to show the user. |
-| `reason` | string | no | `"yellow"` (the member's own state entered `yellow`) or `"recheck"` (another member pressed re-check, §9). Shown to this member only. |
+| `reason` | string | no | `"yellow"` (the member's own state entered `yellow`) or `"recheck"` (another member pressed re-check, §9). Shown to this member only. (`"join"` appears only in the `challenge` object of the `/call/join-verify` response, §10.) |
 | `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
 | `duration_seconds` | number | no | Seconds of video the client should record for this prompt. `OCCLUSION_CAPTURE_SECONDS` (8.0) for occlusion prompts; otherwise the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
 Issued only when the state enters `yellow`. The one other trigger is a peer's re-check (§9), which first moves the member into `yellow`. There is no periodic challenge: a call that stays `green` and is never re-checked is never challenged.
 
-Which prompt: an **occlusion** prompt if one is available (occlusion challenges enabled, `OCCLUSION_CHALLENGES` not `0`, and no occlusion challenge has already failed in this `yellow` episode), never the same occlusion prompt twice in a row; otherwise a random regular prompt. The challenge is sent to the challenged member only.
+Which prompt: an **occlusion** prompt whenever one is available (occlusion challenges enabled, `OCCLUSION_CHALLENGES` not `0`), on entering `yellow` and for a re-check alike, including the re-check of a member flagged `recheck_failed`. It is never the same occlusion prompt as the member's previous one (the join's included). With occlusion prompts disabled, a random regular prompt. The challenge is sent to the challenged member only.
 
 The deadline runs from when the challenge is **issued**, not from when the client starts recording. A client may show the prompt and wait for the user to start (the web client has a Start button), but time spent waiting counts against `remaining_seconds`; a client that never sends a `challenge_response` gets `detail: "timeout"`.
 
@@ -302,6 +302,9 @@ yellow -> red      regular challenge failed, or timed out
 yellow -> yellow   occlusion challenge failed or timed out, when
                    OCCLUSION_FAILURE_ACTION = "yellow_flag" (flag set; else red)
 green  -> yellow   a peer's re-check (section 9); not counted as a yellow episode
+(join) -> yellow   the join's occlusion prompt failed under "yellow_flag" (§10):
+                   the token starts yellow, flag "recheck_failed", no challenge
+                   outstanding; counted as a yellow episode
 green  -> red      instead of yellow, on the (MAX_YELLOW_EPISODES + 1)th
                    yellow entry within YELLOW_EPISODE_WINDOW_SECONDS
 red                terminal
@@ -321,6 +324,9 @@ red                terminal
 | `FRAME_WATCHDOG_SECONDS` | 4.0 | `escalation.py` |
 | `JOIN_MAX_FRAMES` | 5 | `escalation.py` |
 | `JOIN_MIN_MATCHING_FRAMES` | 2 | `escalation.py` |
+| `JOIN_MAX_ATTEMPTS` | 3 | `escalation.py` |
+| `JOIN_ATTEMPT_WINDOW_SECONDS` | 600.0 | `escalation.py` |
+| `JOIN_COOLDOWN_SECONDS` | 600.0 | `escalation.py` |
 | `MAX_YELLOW_EPISODES` | 2 | `escalation.py` |
 | `YELLOW_EPISODE_WINDOW_SECONDS` | 300.0 | `escalation.py` |
 | `OCCLUSION_FAILURE_ACTION` | yellow_flag | `escalation.py` |
@@ -476,7 +482,8 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | GET | `/enroll/gaze-challenge?dot_count` | JWT | — | `{"session_id": str, "dot_count": int}` |
 | GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
-| POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}`; `frames` are a few webcam frames of the caller taken right after the gaze check, of which at most `JOIN_MAX_FRAMES` are examined | `{"ok": true, "call_token": str}` |
+| POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}`; `frames` are a few webcam frames of the caller taken right after the gaze check, of which at most `JOIN_MAX_FRAMES` are examined | `{"ok": true, "step": "occlusion", "join_id": str, "challenge": {challenge}}`; with `OCCLUSION_CHALLENGES=0`, `{"ok": true, "call_token": str}`. Refused: the neutral `{"ok": false, "detail": "verification_failed", "message": "Couldn't verify, try again"}`. See §10 |
+| POST | `/call/join-occlusion` | JWT | `{"join_id": str, "frames": [str]}`; ~10 fps for `challenge.duration_seconds`, at most `MAX_FRAMES_PER_REQUEST` | `{"ok": true, "call_token": str}`, or the neutral refusal. See §10 |
 | GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "flag": str\|null, "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
@@ -495,7 +502,8 @@ Auth column: **JWT** = `Authorization: Bearer <jwt>`; **CALL** = `Authorization:
 | 401 | `missing_token` | any JWT or CALL route with no/malformed header |
 | 401 | `invalid_token` / `token_expired` | JWT routes |
 | 401 | `invalid_call_token` | CALL routes; includes revoked tokens **except** `/call/me` |
-| 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify` — session belongs to another phone |
+| 403 | `session_not_owned` | `/enroll/*`, `/call/join-verify`, `/call/join-occlusion` — session or `join_id` belongs to another phone (not consumed, not counted as a join attempt) |
+| 429 | `join_cooldown` | `/call/join-verify` — `JOIN_MAX_ATTEMPTS` join attempts within `JOIN_ATTEMPT_WINDOW_SECONDS`; refused for `JOIN_COOLDOWN_SECONDS` after the last one. `Retry-After` gives the seconds left |
 | 403 | `not_room_member` | `GET /call/rooms/{room_id}`, `.../recheck` (presser not in the room) |
 | 400 | `cannot_recheck_self` | `.../recheck` on your own `member_id` |
 | 404 | `member_not_found` | `.../recheck` — `member_id` is not in the room |
@@ -517,11 +525,7 @@ Non-error failures that return **200** with `ok: false`:
 
 | Route | `detail` | Meaning |
 |---|---|---|
-| `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, containing a failed dot, or already used by an earlier join-verify |
-| `/call/join-verify` | `no_frames` | `frames` missing or empty |
-| `/call/join-verify` | `no_face` | No examined frame contained exactly one comparable face |
-| `/call/join-verify` | `multiple_faces` | An examined frame showed more than one face |
-| `/call/join-verify` | `face_mismatch` | A frame scored below `LOW_THRESHOLD`, or fewer than `JOIN_MIN_MATCHING_FRAMES` scored `>= HIGH_THRESHOLD` |
+| `/call/join-verify`, `/call/join-occlusion` | `verification_failed` | Any join check failed. Always with `"message": "Couldn't verify, try again"`. The client is never told which check; the reason is in the server log (§10) |
 | `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
 | `/enroll/verify-prompt` | `enrollment_consent_required` | The session has no consent yet (`POST /enroll/consent`) |
 
@@ -529,8 +533,44 @@ Non-error failures that return **200** with `ok: false`:
 
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
-- `POST /call/join-verify` checks, in order: the gaze session, enrollment (404), then the face match. It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s). A passed gaze session admits **exactly one** join-verify: the first request that names it claims it atomically, whatever that request's outcome, and every later use is refused with `gaze_check_failed`. Run a new gaze test for each attempt.
-- `POST /call/rooms/{room_id}/members/{member_id}/recheck` (the tile's Re-check button): the target's monitor socket picks the request up within `MONITOR_POLL_SECONDS` (1 s). A `green` target goes `yellow` (not counted as a yellow episode); a `yellow` target with nothing outstanding (after a `yellow_flag` occlusion failure) keeps `yellow`. Either way the server then issues a `challenge` with `reason: "recheck"` **to the target only**, chosen as in §4 (so after a failed occlusion it is a regular prompt). The presser gets only `{"ok": true}` and then the target's `member_update`s: never the prompt, the frames or the `detail`.
+- `POST /call/join-verify` checks, in order: the attempt limit (429), the gaze session, enrollment (404), then the face match, and then issues the occlusion prompt (§10). It requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s). A passed gaze session admits **exactly one** join-verify: the first request that names it claims it atomically, whatever that request's outcome, and every later use is refused with `gaze_check_failed`. Run a new gaze test for each attempt.
+- `POST /call/rooms/{room_id}/members/{member_id}/recheck` (the tile's Re-check button): the target's monitor socket picks the request up within `MONITOR_POLL_SECONDS` (1 s). A `green` target goes `yellow` (not counted as a yellow episode); a `yellow` target with nothing outstanding (after a `yellow_flag` occlusion failure) keeps `yellow`. Either way the server then issues a `challenge` with `reason: "recheck"` **to the target only**, chosen as in §4: an occlusion prompt whenever occlusion prompts are enabled, a different one from the target's previous occlusion prompt, also after a failed one. The presser gets only `{"ok": true}` and then the target's `member_update`s: never the prompt, the frames or the `detail`.
 - LiveKit carries media only. Verification never depends on it: `/call/monitor` scoring, escalation and challenges run the same with or without a media connection. When a call token goes `red` the server also removes that `member_id` from the LiveKit room, if `LIVEKIT_API_URL` (server-to-server, e.g. `http://127.0.0.1:7880`) is set; this is best-effort and never delays the verdict.
 - Joining a room you are already in replaces your entry in place and resets your state to `offline` until your monitor socket connects.
 - `name` is write-once, set from the first OTP that creates the user record. Later logins with a different name do not change it, and the JWT carries the stored name.
+
+---
+
+## 10. Joining a call
+
+```
+gaze test (/enroll/gaze-*) -> POST /call/join-verify -> occlusion prompt -> POST /call/join-occlusion -> call token
+```
+
+1. **Gaze.** A gaze session that passed every dot, used once (§9).
+2. **Face match.** `frames` against the enrolled face: at least `JOIN_MIN_MATCHING_FRAMES` of the first `JOIN_MAX_FRAMES` score `>= HIGH_THRESHOLD`, none below `LOW_THRESHOLD`, none with two faces.
+3. **Occlusion prompt.** One random occlusion prompt (§7), returned as `challenge` with `kind: "occlusion"`, `reason: "join"`, `timeout_seconds` (`CHALLENGE_TIMEOUT_SECONDS`, 20 s) and `duration_seconds` (8 s). The client shows it with a Start button, records `duration_seconds` of ~10 fps frames after Start, and posts them with `join_id` to `/call/join-occlusion`. The deadline runs from when join-verify answered; an answer that arrives later is a `timeout`. `join_id` is single-use. It is evaluated exactly like an in-call occlusion challenge (§3): the evaluator must see the region covered and released (or the hand sweep), and the face match uses only frames with **no hand detected**.
+
+| Occlusion result | `OCCLUSION_FAILURE_ACTION` | Response |
+|---|---|---|
+| passed | any | `{"ok": true, "call_token"}`; badge starts `green` |
+| failed or timed out | `"yellow_flag"` (default) | `{"ok": true, "call_token"}` too; the badge starts `yellow` and other members see `flag: "recheck_failed"` ("re-check failed") as soon as the member's monitor socket connects. No challenge is outstanding; a peer's Re-check issues the next one (an occlusion prompt, a different one) |
+| failed or timed out | `"red"` | the neutral refusal |
+
+With `OCCLUSION_CHALLENGES=0` step 3 is skipped and join-verify returns the call token directly.
+
+**Never which check.** Every refusal from either route is the same body: `{"ok": false, "detail": "verification_failed", "message": "Couldn't verify, try again"}`. A passed and a `yellow_flag`-failed occlusion prompt get the same response. The server logs the actual reason (`deepshield` logger, WARNING, so it shows in the backend console: `Join refused for member <member_id>: <reason>`):
+
+| Reason | Meaning |
+|---|---|
+| `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, containing a failed dot, or already used |
+| `no_frames` | `frames` missing or empty |
+| `no_face` | No examined frame contained exactly one comparable face |
+| `multiple_faces` | An examined frame showed more than one face |
+| `face_mismatch` | A frame scored below `LOW_THRESHOLD`, or fewer than `JOIN_MIN_MATCHING_FRAMES` scored `>= HIGH_THRESHOLD` |
+| `occlusion:<detail>` | The occlusion prompt failed under `"red"`; `<detail>` as in §4 (`action_failed`, `face_mismatch`, `no_face`, `timeout`, ...) |
+| `unknown_join_check` | `join_id` unknown, already used, or long expired |
+
+The occlusion prompt's outcome is also one calibration row (`source` `join`, `docs/calibration-log.md`).
+
+**Attempt limit.** Each `/call/join-verify` that names a gaze session the caller owns counts as one attempt, whatever its outcome. At most `JOIN_MAX_ATTEMPTS` (3) within `JOIN_ATTEMPT_WINDOW_SECONDS` (600 s): the third still runs, and after it join-verify answers `429 join_cooldown` (with `Retry-After`) for `JOIN_COOLDOWN_SECONDS` (600 s). A join that passes every check, the occlusion prompt included, clears the count. The cooldown does not say which check failed either.

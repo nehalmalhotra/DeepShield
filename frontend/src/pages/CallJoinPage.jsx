@@ -2,16 +2,21 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import GazeChallenge from "../components/GazeChallenge";
+import JoinOcclusionPrompt from "../components/JoinOcclusionPrompt";
 import { callTheme } from "../utils/callTheme";
 import { callHeaders, clearCallToken, getJwt, jwtHeaders, setCallToken } from "../utils/callApi";
+import { joinOutcome } from "../utils/joinFlow";
 
 /*
  * Two screens before a call:
  *
- *   1. VERIFY — a 3-dot gaze check, then JOIN_FACE_FRAMES frames of the
- *      user. POST /call/join-verify gates on the passed gaze session id and
- *      matches the frames against the enrolled face; it returns the
- *      short-lived call token.
+ *   1. VERIFY — a 3-dot gaze check (silent: no per-dot result), then
+ *      JOIN_FACE_FRAMES frames of the user. POST /call/join-verify gates on
+ *      the gaze session and matches the frames against the enrolled face;
+ *      it answers with one occlusion prompt, shown with a Start button
+ *      (<JoinOcclusionPrompt>), whose frames go to POST /call/join-occlusion
+ *      for the short-lived call token (docs/ws-protocol.md §10). Any failure
+ *      shows only "Couldn't verify, try again": never which check failed.
  *   2. ROOM   — create a room (POST /call/rooms) or enter a code
  *      (POST /call/rooms/{code}/join), both with the CALL token, then on to
  *      /call/room/:roomId.
@@ -41,14 +46,6 @@ const SCREEN = { VERIFY: "verify", ROOM: "room", CREATED: "created" };
 // JOIN_MAX_FRAMES (5) and needs JOIN_MIN_MATCHING_FRAMES (2) to match.
 const JOIN_FACE_FRAMES = 3;
 
-const JOIN_FAILURE_MESSAGES = {
-  gaze_check_failed: "The gaze check didn't pass. Please try again.",
-  no_frames: "No camera frames reached the server. Please try again.",
-  no_face: "We couldn't see your face clearly. Face the camera in good light and try again.",
-  multiple_faces: "More than one face was in view. Make sure only you are on camera.",
-  face_mismatch: "Your face didn't match the one you enrolled with.",
-};
-
 export default function CallJoinPage() {
   const navigate = useNavigate();
   const [screen, setScreen] = useState(SCREEN.VERIFY);
@@ -58,6 +55,8 @@ export default function CallJoinPage() {
   const [createdRoom, setCreatedRoom] = useState(null);
   const [copied, setCopied] = useState(false);
   const [code, setCode] = useState("");
+  // The join's occlusion prompt: { joinId, challenge, receivedAt } or null.
+  const [joinCheck, setJoinCheck] = useState(null);
   // Remounting <GazeChallenge> with a new key restarts it from a brand-new
   // gaze session — a used/failed one can never be replayed.
   const [gazeAttempt, setGazeAttempt] = useState(0);
@@ -68,7 +67,34 @@ export default function CallJoinPage() {
     if (!hasJwt) navigate("/login", { replace: true });
   }, [hasJwt, navigate]);
 
-  /* ── Screen 1: gaze passed + face frames -> exchange for a call token ── */
+  /* ── Screen 1: one join-verify / join-occlusion response -> next step.
+        Every refusal is the same neutral text (utils/joinFlow.js). ── */
+  const handleJoinResponse = useCallback((response) => {
+    return response.json().catch(() => ({})).then((data) => {
+      const outcome = joinOutcome(response.status, data, response.headers.get("Retry-After"));
+      switch (outcome.kind) {
+        case "login":
+          navigate("/login", { replace: true });
+          break;
+        case "not_enrolled":
+          setNotEnrolled(true);
+          break;
+        case "occlusion":
+          setJoinCheck({ joinId: outcome.joinId, challenge: outcome.challenge, receivedAt: Date.now() });
+          break;
+        case "token":
+          setJoinCheck(null);
+          setCallToken(outcome.token);
+          setScreen(SCREEN.ROOM);
+          break;
+        default:
+          setJoinCheck(null);
+          setError(outcome.message);
+      }
+    });
+  }, [navigate]);
+
+  /* ── Gaze done + face frames -> /call/join-verify ── */
   const handleGazePass = useCallback((gazeSessionId, faceFrames = []) => {
     setBusy(true);
     setError(null);
@@ -76,31 +102,28 @@ export default function CallJoinPage() {
     fetch("/call/join-verify", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...jwtHeaders() },
-      // The server rejects the join unless these frames match the enrolled face.
       body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: faceFrames }),
     })
-      .then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
-      .then(({ status, data }) => {
-        if (status === 404 || data.detail === "not_enrolled") {
-          setNotEnrolled(true);
-          return;
-        }
-        if (status === 401) {
-          navigate("/login", { replace: true });
-          return;
-        }
-        if (!data.ok || !data.call_token) {
-          setError(
-            JOIN_FAILURE_MESSAGES[data.detail] || data.detail || "Verification failed. Please try again."
-          );
-          return;
-        }
-        setCallToken(data.call_token);
-        setScreen(SCREEN.ROOM);
-      })
+      .then(handleJoinResponse)
       .catch(() => setError("Network error — could not reach the verification service."))
       .finally(() => setBusy(false));
-  }, [navigate]);
+  }, [handleJoinResponse]);
+
+  /* ── Occlusion prompt recorded -> /call/join-occlusion ── */
+  const handleOcclusionDone = useCallback((frames) => {
+    const check = joinCheck;
+    if (!check) return;
+    fetch("/call/join-occlusion", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...jwtHeaders() },
+      body: JSON.stringify({ join_id: check.joinId, frames }),
+    })
+      .then(handleJoinResponse)
+      .catch(() => {
+        setJoinCheck(null);
+        setError("Network error — could not reach the verification service.");
+      });
+  }, [joinCheck, handleJoinResponse]);
 
   const handleGazeFail = useCallback((reason) => {
     console.warn(`[call-join] gaze step unavailable (${reason})`);
@@ -114,6 +137,7 @@ export default function CallJoinPage() {
   const retryGaze = () => {
     setError(null);
     setNotEnrolled(false);
+    setJoinCheck(null);
     setGazeAttempt((n) => n + 1);
     setScreen(SCREEN.VERIFY);
   };
@@ -199,7 +223,7 @@ export default function CallJoinPage() {
           <h1>{screen === SCREEN.VERIFY ? "Quick re-verification" : "Join a call"}</h1>
           <p>
             {screen === SCREEN.VERIFY
-              ? "Follow the dot with your eyes, then hold still while we match your face."
+              ? "Follow the dot with your eyes, hold still while we match your face, then do a quick hand check."
               : "Create a new call, or enter the code someone shared with you."}
           </p>
         </div>
@@ -229,6 +253,13 @@ export default function CallJoinPage() {
                   <button className="cp-btn-ghost" onClick={() => navigate("/profile")}>Back to profile</button>
                 </div>
               </div>
+            ) : joinCheck ? (
+              <JoinOcclusionPrompt
+                key={joinCheck.joinId}
+                challenge={joinCheck.challenge}
+                receivedAt={joinCheck.receivedAt}
+                onDone={handleOcclusionDone}
+              />
             ) : busy ? (
               <div className="cp-card" style={{ textAlign: "center" }}>
                 <div className="cp-spinner" />
@@ -240,6 +271,7 @@ export default function CallJoinPage() {
                   key={gazeAttempt}
                   dotCount={3}
                   faceFrames={JOIN_FACE_FRAMES}
+                  silent
                   onPass={handleGazePass}
                   onFail={handleGazeFail}
                 />

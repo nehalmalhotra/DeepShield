@@ -17,6 +17,11 @@ import PropTypes from "prop-types";
  * onFail(reason) if the check can't run at all (no session / reveal unusable
  * / network) so the caller can decide whether to fail open or hard.
  *
+ * With silent, no per-dot result is shown and a missed dot is not retried:
+ * every dot is attempted once, then onPass is called and the server decides
+ * (the call join uses this, so it never reveals which check failed; a gaze
+ * session with a failed dot is refused by /call/join-verify).
+ *
  * With faceFrames > 0, after the last dot passes it also captures that many
  * JPEG frames of the user (FACE_FRAME_INTERVAL_MS apart, same live camera)
  * and passes them as onPass's second argument -- the call join sends them
@@ -117,7 +122,7 @@ const authHeaders = () => ({
   Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
 });
 
-export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames = 0 }) {
+export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames = 0, silent = false }) {
   const [phase, setPhase] = useState(PHASE.LOADING);
   const [sessionId, setSessionId] = useState(null);
   const [totalDots, setTotalDots] = useState(dotCount);
@@ -232,7 +237,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames
   const advanceOrFinish = useCallback(() => {
     const next = index + 1;
     if (next >= totalDots) {
-      console.log(`[gaze] all ${totalDots} dots passed — gaze step complete`);
+      console.log(`[gaze] all ${totalDots} dots done — gaze step complete`);
       if (faceFrames > 0) {
         setPhase(PHASE.FACE);
         captureFaceFrames(faceFrames).then((frames) => {
@@ -243,7 +248,7 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames
         onPassRef.current?.(sessionId, []);
       }
     } else {
-      console.log(`[gaze] dot ${index} passed — advancing index ${index} -> ${next}`);
+      console.log(`[gaze] dot ${index} done — advancing index ${index} -> ${next}`);
       setIndex(next);
       setDot(null);
       setResult(null);
@@ -276,16 +281,25 @@ export default function GazeChallenge({ onPass, onFail, dotCount = 3, faceFrames
       .then(r => r.json())
       .then(data => {
         const ok = !!data.ok;
+        if (silent) {
+          // Never shown, never retried: the server decides at join-verify.
+          advanceOrFinish();
+          return;
+        }
         console.log(`[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""}`);
         setResult({ ok, detail: data.detail || "" });
         setPhase(PHASE.RESULT);
         if (ok) setTimeout(() => advanceOrFinish(), 1200);
       })
       .catch(() => {
+        if (silent) {
+          onFailRef.current?.("network");
+          return;
+        }
         setResult({ ok: false, detail: "Network error" });
         setPhase(PHASE.RESULT);
       });
-  }, [sessionId, index, advanceOrFinish]);
+  }, [sessionId, index, advanceOrFinish, silent]);
 
   // The dot's visibility window ends in a setTimeout, which would otherwise
   // capture whichever submitFrames existed when Ready was pressed.
@@ -416,4 +430,5 @@ GazeChallenge.propTypes = {
   onFail: PropTypes.func,
   dotCount: PropTypes.number,
   faceFrames: PropTypes.number,
+  silent: PropTypes.bool,
 };

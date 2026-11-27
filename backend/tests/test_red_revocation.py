@@ -17,6 +17,11 @@ import sessions
 from auth_jwt import issue_token
 from _helpers import FRAME, drive_to_red, patch_encoder
 
+# Join-verify straight to a call token: the join occlusion step is
+# covered in test_join_occlusion.py.
+pytestmark = pytest.mark.usefixtures("join_without_occlusion")
+
+
 PHONE = "9876543210"
 
 

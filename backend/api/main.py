@@ -8,6 +8,7 @@ import math
 import os
 import random
 import secrets
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -288,6 +289,13 @@ class JoinVerifyRequest(BaseModel):
     # can't itself run a live multi-round dot reveal inside one POST, so it
     # gates on a gaze session completed just beforehand via those endpoints.
     gaze_session_id: Optional[str] = None
+
+
+class JoinOcclusionRequest(BaseModel):
+    # The join_id from /call/join-verify's occlusion step.
+    join_id: str
+    # ~10 fps x duration_seconds of the user performing the prompt.
+    frames: List[FramePayload] = Field(default_factory=list, max_length=MAX_FRAMES_PER_REQUEST)
 
 
 class GazeVerifyRequest(BaseModel):
@@ -1149,34 +1157,71 @@ def _join_face_check(frames, baseline, source="join", user_id=None, prompt=None)
     return None
 
 
-def _do_join_verify(phone, frames, gaze_session_id=None):
-    """Verify the caller's face against their enrolled baseline once more,
-    then issue a short-lived call_token for /call/monitor and /call/signal.
+# ── Join: one neutral refusal, attempt limit, occlusion step ─────────────────
+# The person joining is never told WHICH check failed (gaze, face match or the
+# occlusion prompt): every refusal is this one response. The reason goes to
+# the server log and, for the occlusion prompt, to the calibration log.
+JOIN_REFUSED_DETAIL = "verification_failed"
+JOIN_REFUSED_MESSAGE = "Couldn't verify, try again"
 
-    Gated FIRST on a gaze-following check: gaze_session_id must name a gaze
-    session (created via /enroll/gaze-challenge, then fully revealed +
-    verified via /enroll/gaze-reveal + /enroll/gaze-verify) that has already
-    passed every dot, and that no earlier join-verify has used: the session
-    is claimed here, once, whatever the outcome
-    (sessions.claim_gaze_session_for_join). Then the caller must be enrolled
-    (404 otherwise), and then `frames` must match the enrolled face
-    (_join_face_check). Runs in the threadpool (the route is a plain `def`),
-    so dlib here does not block the event loop.
-    """
-    if not sessions.claim_gaze_session_for_join(gaze_session_id, phone):
-        return {"ok": False, "detail": "gaze_check_failed"}
 
-    # A user who verified an OTP but never enrolled has a record with no
-    # face_encoding — that is "not enrolled" just as much as no record.
-    user = users_collection.find_one({"phone": phone})
-    if user is None or not user.get("face_encoding"):
-        raise HTTPException(status_code=404, detail="not_enrolled")
+def _join_refused(reason, member_id=None):
+    logger.warning("Join refused for member %s: %s", member_id or "?", reason)
+    return {"ok": False, "detail": JOIN_REFUSED_DETAIL, "message": JOIN_REFUSED_MESSAGE}
 
-    member_id = ensure_member_id(user, phone)
-    face_failure = _join_face_check(frames, user["face_encoding"], "join", member_id)
-    if face_failure is not None:
-        return {"ok": False, "detail": face_failure}
 
+# phone -> {"attempts": [unix s], "cooldown_until": unix s}. In memory, like
+# the call tokens; limits in escalation.py.
+JOIN_ATTEMPTS = {}
+_JOIN_ATTEMPTS_LOCK = threading.Lock()
+
+
+def _check_join_cooldown(phone):
+    """429 join_cooldown while this user is cooling down."""
+    with _JOIN_ATTEMPTS_LOCK:
+        record = JOIN_ATTEMPTS.get(phone)
+        remaining = (record["cooldown_until"] - time.time()) if record else 0
+    if remaining > 0:
+        raise HTTPException(status_code=429, detail="join_cooldown",
+                            headers={"Retry-After": str(math.ceil(remaining))})
+
+
+def _record_join_attempt(phone):
+    """Count one join attempt. The JOIN_MAX_ATTEMPTS-th within the window
+    still runs, and starts the cooldown for the next one."""
+    now = time.time()
+    with _JOIN_ATTEMPTS_LOCK:
+        record = JOIN_ATTEMPTS.setdefault(phone, {"attempts": [], "cooldown_until": 0.0})
+        record["attempts"] = [t for t in record["attempts"]
+                              if now - t < escalation.JOIN_ATTEMPT_WINDOW_SECONDS] + [now]
+        if len(record["attempts"]) >= escalation.JOIN_MAX_ATTEMPTS:
+            record["attempts"] = []
+            record["cooldown_until"] = now + escalation.JOIN_COOLDOWN_SECONDS
+
+
+def _clear_join_attempts(phone):
+    """A fully passed join wipes the count (and any armed cooldown)."""
+    with _JOIN_ATTEMPTS_LOCK:
+        JOIN_ATTEMPTS.pop(phone, None)
+
+
+# join_id -> the occlusion prompt issued after a passed gaze + face match,
+# waiting for /call/join-occlusion. One-time: popped by the first answer.
+JOIN_CHECKS = {}
+_JOIN_CHECKS_LOCK = threading.Lock()
+# Kept this long past the challenge deadline so a late answer is reported as
+# a timeout rather than as an unknown id.
+JOIN_CHECK_RETENTION_SECONDS = 60.0
+
+
+def _evict_expired_join_checks():
+    cutoff = time.time() - CHALLENGE_TIMEOUT_SECONDS - JOIN_CHECK_RETENTION_SECONDS
+    with _JOIN_CHECKS_LOCK:
+        for join_id in [j for j, c in JOIN_CHECKS.items() if c["issued_at"] < cutoff]:
+            del JOIN_CHECKS[join_id]
+
+
+def _issue_call_token(phone, user, member_id, tracker=None, last_occlusion_prompt=None):
     _evict_expired_call_tokens()
     call_token = uuid4().hex
     CALL_TOKENS[call_token] = {
@@ -1191,14 +1236,138 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         # Escalation state lives on the call session, not on the monitor
         # socket, so a dropped/re-opened socket resumes where it left off
         # instead of silently restarting at green.
-        "tracker": EscalationTracker(),
+        "tracker": tracker or EscalationTracker(),
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
+        # The join's occlusion prompt, so the first in-call one differs.
+        "last_occlusion_prompt": last_occlusion_prompt,
         # Advisory only (behavioural risk indicator); never a verdict input.
         "behavioral_baseline": _load_behavioral_baseline(phone),
     }
-    return {"ok": True, "call_token": call_token}
+    return call_token
+
+
+def _do_join_verify(phone, frames, gaze_session_id=None):
+    """Step 1 of joining a call: gaze, then face match, then (step 2,
+    /call/join-occlusion) one occlusion prompt.
+
+    Refused with 429 join_cooldown while the caller is cooling down
+    (escalation.JOIN_MAX_ATTEMPTS per JOIN_ATTEMPT_WINDOW_SECONDS). Then
+    gated on a gaze-following check: gaze_session_id must name a gaze session
+    (created via /enroll/gaze-challenge, then fully revealed + verified via
+    /enroll/gaze-reveal + /enroll/gaze-verify) that has already passed every
+    dot, and that no earlier join-verify has used: the session is claimed
+    here, once, whatever the outcome (sessions.claim_gaze_session_for_join).
+    Using another user's session is 403 and does not count as an attempt;
+    anything past that does. Then the caller must be enrolled (404
+    otherwise), and then `frames` must match the enrolled face
+    (_join_face_check).
+
+    Passed: one random occlusion prompt is issued ({"step": "occlusion",
+    "join_id", "challenge"}), answered at /call/join-occlusion. With
+    occlusion prompts disabled (OCCLUSION_CHALLENGES=0) the call token is
+    issued straight away. Any failure is the one neutral refusal.
+
+    Runs in the threadpool (the route is a plain `def`), so dlib here does
+    not block the event loop.
+    """
+    _check_join_cooldown(phone)
+    claimed = sessions.claim_gaze_session_for_join(gaze_session_id, phone)
+    _record_join_attempt(phone)
+    if not claimed:
+        return _join_refused("gaze_check_failed")
+
+    # A user who verified an OTP but never enrolled has a record with no
+    # face_encoding — that is "not enrolled" just as much as no record.
+    user = users_collection.find_one({"phone": phone})
+    if user is None or not user.get("face_encoding"):
+        raise HTTPException(status_code=404, detail="not_enrolled")
+
+    member_id = ensure_member_id(user, phone)
+    face_failure = _join_face_check(frames, user["face_encoding"], "join", member_id)
+    if face_failure is not None:
+        return _join_refused(face_failure, member_id)
+
+    if not OCCLUSION_CHALLENGES_ENABLED:
+        _clear_join_attempts(phone)
+        return {"ok": True, "call_token": _issue_call_token(phone, user, member_id)}
+
+    _evict_expired_join_checks()
+    prompt = random.choice(list(OCCLUSION_PROMPTS))
+    join_id = uuid4().hex
+    with _JOIN_CHECKS_LOCK:
+        JOIN_CHECKS[join_id] = {
+            "phone": phone,
+            "member_id": member_id,
+            "prompt": prompt,
+            "issued_at": time.time(),
+            "baseline": list(user["face_encoding"]),
+        }
+    return {
+        "ok": True,
+        "step": "occlusion",
+        "join_id": join_id,
+        "challenge": challenge_message(prompt, reason="join"),
+    }
+
+
+def _do_join_occlusion(phone, join_id, frames):
+    """Step 2 of joining: the answer to the join's occlusion prompt.
+
+    Evaluated exactly like an in-call occlusion challenge
+    (_evaluate_occlusion_challenge: the evaluator must see the region
+    covered and released, and only frames with NO hand in view are
+    face-matched). The deadline is CHALLENGE_TIMEOUT_SECONDS from when
+    join-verify issued the prompt; a later answer is a timeout. One row goes
+    to the calibration log (source "join").
+
+      passed                    call token, green; attempt count cleared
+      failed, "yellow_flag"     call token whose badge starts yellow and
+                                flagged "re-check failed" to the room
+      failed, "red"             the neutral refusal
+
+    The response never says which of these happened beyond "you're in" or
+    the refusal. A join_id belonging to another user raises
+    SessionOwnershipError (403) without consuming it.
+    """
+    with _JOIN_CHECKS_LOCK:
+        check = JOIN_CHECKS.get(join_id)
+        if check is not None and check["phone"] != phone:
+            raise sessions.SessionOwnershipError()
+        JOIN_CHECKS.pop(join_id, None)
+    if check is None:
+        return _join_refused("unknown_join_check")
+
+    prompt, member_id = check["prompt"], check["member_id"]
+    if time.time() - check["issued_at"] > CHALLENGE_TIMEOUT_SECONDS:
+        detail = "timeout"
+    else:
+        detail = _evaluate_occlusion_challenge(
+            prompt, list(frames or [])[:CHALLENGE_MAX_FRAMES], check["baseline"],
+            member_id, source="join",
+        )
+    calibration_log.log_challenge_result("join", member_id, prompt, detail)
+
+    user = users_collection.find_one({"phone": phone})
+    if user is None or not user.get("face_encoding"):
+        return _join_refused("not_enrolled", member_id)
+
+    if detail == CHALLENGE_PASSED:
+        _clear_join_attempts(phone)
+        token = _issue_call_token(phone, user, member_id, last_occlusion_prompt=prompt)
+        return {"ok": True, "call_token": token}
+
+    if escalation.OCCLUSION_FAILURE_ACTION == escalation.OCCLUSION_FAILURE_YELLOW_FLAG:
+        logger.warning("Join occlusion check failed for member %s (%s): joining yellow, flagged",
+                    member_id, detail)
+        tracker = EscalationTracker()
+        tracker.join_check_failed()
+        token = _issue_call_token(phone, user, member_id, tracker=tracker,
+                                  last_occlusion_prompt=prompt)
+        return {"ok": True, "call_token": token}
+
+    return _join_refused(f"occlusion:{detail}", member_id)
 
 
 def _do_gaze_challenge(phone, dot_count):
@@ -1419,6 +1588,16 @@ def call_join_verify(request: JoinVerifyRequest, payload: dict = Depends(require
     try:
         with _http_frame_processing_slot():
             return _do_join_verify(payload["phone"], request.frames, request.gaze_session_id)
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
+
+
+@app.post("/call/join-occlusion")
+def call_join_occlusion(request: JoinOcclusionRequest, payload: dict = Depends(require_auth)):
+    _consume_http_frame_budget(f"jwt:{payload['phone']}", len(request.frames))
+    try:
+        with _http_frame_processing_slot():
+            return _do_join_occlusion(payload["phone"], request.join_id, request.frames)
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
 
@@ -1770,14 +1949,16 @@ def _clear_challenge(call_session):
     call_session["challenge_reason"] = None
 
 
-def _select_challenge_prompt(call_session, tracker):
-    """The prompt for a challenge about to be issued.
+def _select_challenge_prompt(call_session):
+    """The prompt for a challenge about to be issued, on entering yellow or
+    for a peer's re-check (including the re-check of a member flagged
+    "re-check failed").
 
-    An occlusion prompt when one is available -- occlusion challenges are
-    enabled and none has already failed in this yellow episode -- avoiding
-    the member's previous occlusion prompt; otherwise a random regular one.
+    An occlusion prompt whenever one is available -- occlusion challenges
+    are enabled (OCCLUSION_CHALLENGES) -- never the member's previous
+    occlusion prompt (the join's included); otherwise a random regular one.
     """
-    if OCCLUSION_CHALLENGES_ENABLED and not tracker.occlusion_failed_this_episode:
+    if OCCLUSION_CHALLENGES_ENABLED:
         choices = [p for p in OCCLUSION_PROMPTS
                    if p != call_session.get("last_occlusion_prompt")] or list(OCCLUSION_PROMPTS)
         prompt = random.choice(choices)
@@ -1789,7 +1970,7 @@ def _select_challenge_prompt(call_session, tracker):
 def _issue_challenge(call_session, tracker, reason="yellow"):
     """Record a new outstanding challenge on the call session and return the
     `challenge` message to send to (only) this member."""
-    prompt = _select_challenge_prompt(call_session, tracker)
+    prompt = _select_challenge_prompt(call_session)
     call_session["challenge_prompt"] = prompt
     call_session["challenge_started_at"] = time.time()
     call_session["challenge_reason"] = reason
@@ -2159,6 +2340,8 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         if member is not None:
             member["ws"] = websocket
             member["state"] = tracker.state
+            # e.g. "recheck_failed" from a yellow_flag join check.
+            member["flag"] = tracker.flag()
             member["last_seen"] = time.time()
             room["last_activity"] = member["last_seen"]
             await websocket.send_json({
