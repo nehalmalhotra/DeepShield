@@ -38,6 +38,8 @@ pymongo==4.13.0
 
 # Utilities
 python-dotenv==1.0.1
+# Charts for scripts/evaluate.py (also pulled in by mediapipe).
+matplotlib
 pydantic==2.7.1
 pydantic-settings==2.2.1
 

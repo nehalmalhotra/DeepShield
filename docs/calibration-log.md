@@ -1,6 +1,6 @@
 # Calibration log
 
-Evaluation data for the face-match thresholds (`MATCH_DISTANCE`, `MISMATCH_DISTANCE` in `backend/escalation.py`) and for the challenges. The log is a CSV with one row per frame passed to `ml_signals.score_frame()`, plus one row per resolved challenge.
+Evaluation data for the face-match thresholds (`MATCH_DISTANCE`, `MISMATCH_DISTANCE` in `backend/escalation.py`) and for the challenges. The log is a CSV with one row per frame passed to `ml_signals.score_frame()`, plus one row per resolved challenge. `backend/scripts/evaluate.py` turns it into `docs/results/` (see [Evaluating it](#evaluating-it)).
 
 ## Turning it on
 
@@ -49,7 +49,16 @@ Frame rows record face *comparisons*, not verdicts. Result rows record each chal
 
 ## Labelling trials
 
-Set `CALIBRATION_TRIAL` per session, for example:
+`evaluate.py` reads the `trial` column:
+
+| `trial` | Treated as |
+|---|---|
+| `genuine` | The enrolled person was on camera: genuine pairs |
+| `impostor` or `impostor:<name>` | Someone else was on camera for an enrolled account: impostor pairs (`<name>` is who) |
+| anything else (e.g. `occlusion`, `lighting:dim`) | Reported in the challenge tables under its own label; not used for FAR/FRR |
+| empty | Unlabelled: counted, but not used for FAR/FRR |
+
+Set it per session, for example:
 
 ```powershell
 # backend\.env
@@ -57,4 +66,14 @@ CALIBRATION_LOG=1
 CALIBRATION_TRIAL=impostor:ananya
 ```
 
-Restart the backend, run the session, then change the label and restart before the next one. Suggested labels: `genuine` (the enrolled person on camera), `impostor:<name>` (someone else in front of an enrolled account), or a condition such as `occlusion` or `lighting:dim`. The log does not know who was actually on camera: the label is your statement of it.
+Restart the backend, run the session, then change the label and restart before the next one. The log does not know who was actually on camera: the label is your statement of it.
+
+## Evaluating it
+
+```powershell
+cd backend
+.venv\Scripts\python.exe scripts\evaluate.py                      # default CSV -> ..\docs\results\
+.venv\Scripts\python.exe scripts\evaluate.py path\to\log.csv --out some\dir
+```
+
+The script writes `results.md` (every number, each with the count of rows it came from) and two PNG charts. It only reports what is in the CSV: a metric with no rows behind it is reported as "no data", never estimated.
