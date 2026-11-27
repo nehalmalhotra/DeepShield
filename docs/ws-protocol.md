@@ -70,6 +70,8 @@ All messages are JSON objects with a `type` field.
 | `monotonic_timestamp_ms` | number | no | Behavioural indicator only. Client monotonic clock (`performance.now()`), ms. |
 | `debug_score` | number | no | 0..1. Replaces the computed score (the frame is not scored; `signals.reason: "debug"`). It still goes through the smoothing window. Honoured **only** when `DEBUG_METRICS=1` is set explicitly; unset, `0` or any other value means off, in every `APP_ENV`. Ignored otherwise. |
 
+**Frame watchdog.** A call token whose monitor socket receives no `frame` for `FRAME_WATCHDOG_SECONDS` (4.0) while `green` is treated exactly like no face: it goes `yellow` (status `signals.reason: "frame_timeout"`) and gets the usual challenge, or `red` past the yellow-episode cap (§5). The server checks this on its own timer, not only when a message arrives, and other message types do not count. A `challenge_response` counts as frames, and the window restarts when a challenge resolves. The clock belongs to the call token and starts at its first monitor connection, so reconnecting does not reset it. A client therefore cannot keep a `green` badge by going silent, or by reconnecting repeatedly.
+
 Frames are scored one at a time, off the server's event loop. A `frame` that arrives while another is being scored waits in a single slot; a newer `frame` replaces it and the replaced one is **dropped without a reply**. So every *scored* frame produces exactly one `status` (possibly followed by a `challenge`), and a client sending faster than the server scores gets fewer replies than frames. Nothing is queued beyond one waiting frame.
 
 ### `challenge_response`
@@ -145,7 +147,7 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 For an occlusion challenge every failure above resolves per `OCCLUSION_FAILURE_ACTION`: `"yellow_flag"` (default) leaves the state `yellow` and sets the member's `flag` to `"recheck_failed"`; `"red"` sends it to `red` like a regular failure.
 | `debug_passed` / `debug_failed` | `passed` honoured under the debug gate | `green` / `red` |
 
-Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
+Sent: once on connect, once per scored `frame` (see §3 on dropped frames), once per `challenge_response`, once per challenge timeout, once when the frame watchdog fires. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
 
 ### `challenge`
 
@@ -290,7 +292,8 @@ GOOD/DOUBT/BAD frames go into a sliding window of the last `WINDOW_SIZE` frames.
 ```
 green  -> red      >= TRIGGER_COUNT of the window are BAD
 green  -> yellow   >= TRIGGER_COUNT of the window are DOUBT or BAD,
-                   or no face for NO_FACE_YELLOW_SECONDS          (challenge issued)
+                   or no face for NO_FACE_YELLOW_SECONDS,
+                   or no frame received for FRAME_WATCHDOG_SECONDS (challenge issued)
 yellow -> red      >= TRIGGER_COUNT of the window are BAD
 yellow -> green    challenge_response passed   (window cleared)
 yellow -> red      regular challenge failed, or timed out
@@ -302,7 +305,7 @@ green  -> red      instead of yellow, on the (MAX_YELLOW_EPISODES + 1)th
 red                terminal
 ```
 
-`yellow` does not return to `green` on good scores alone: it is resolved by its challenge, which needs the action **and** a face match (§3). Repeated doubt is capped: a third entry into `yellow` within five minutes goes to `red` instead, for any cause including no face. No face, however long, never goes straight to `red`; it goes `yellow`, and an unanswered challenge then goes `red` after `CHALLENGE_TIMEOUT_SECONDS`.
+`yellow` does not return to `green` on good scores alone: it is resolved by its challenge, which needs the action **and** a face match (§3). Repeated doubt is capped: a third entry into `yellow` within five minutes goes to `red` instead, for any cause including no face and the frame watchdog. No face, however long, never goes straight to `red`; it goes `yellow`, and an unanswered challenge then goes `red` after `CHALLENGE_TIMEOUT_SECONDS`.
 
 | Constant | Value | Source |
 |---|---|---|
@@ -313,6 +316,7 @@ red                terminal
 | `WINDOW_SIZE` | 5 | `escalation.py` |
 | `TRIGGER_COUNT` | 3 | `escalation.py` |
 | `NO_FACE_YELLOW_SECONDS` | 3.0 | `escalation.py` |
+| `FRAME_WATCHDOG_SECONDS` | 4.0 | `escalation.py` |
 | `JOIN_MAX_FRAMES` | 5 | `escalation.py` |
 | `JOIN_MIN_MATCHING_FRAMES` | 2 | `escalation.py` |
 | `MAX_YELLOW_EPISODES` | 2 | `escalation.py` |
@@ -353,6 +357,7 @@ The distance values are not yet calibrated against real cameras.
 | `bad_frame` | The frame could not be decoded as an image. | `null` |
 | `no_baseline` | The call has no enrolled encoding to compare against (fails closed). | `null` |
 | `debug` | `debug_score` replaced the score (debug gate on only). | number |
+| `frame_timeout` | Not a scored frame: the frame watchdog fired (no `frame` for `FRAME_WATCHDOG_SECONDS`, §3). `face_count` is `null`. | `null` |
 
 Face match is the only signal. There is no deepfake detector: a face swap that reproduces the enrolled face's embedding scores as a match.
 

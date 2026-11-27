@@ -329,8 +329,9 @@ export default function CallRoomPage() {
     const sendFrame = () => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      // Step 6: nothing goes out while the tab is hidden; the server's stale
-      // detection covers the gap and we resume on return.
+      // Step 6: nothing goes out while the tab is hidden. The server's frame
+      // watchdog (FRAME_WATCHDOG_SECONDS, 4 s) then treats this member like
+      // no face: yellow and a challenge, waiting here when the tab returns.
       if (document.hidden) return;
       // Step 4: during a challenge the frames belong to the response instead.
       if (challengeActiveRef.current) return;
@@ -676,6 +677,7 @@ export default function CallRoomPage() {
     bad_frame: "no face",
     multiple_faces: "2+ faces",
     no_baseline: "not enrolled",
+    frame_timeout: "no video",
   }[status.signals?.reason];
   const scoreText = typeof status.score === "number"
     ? status.score.toFixed(2)

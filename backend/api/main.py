@@ -111,8 +111,8 @@ CHALLENGE_TIMEOUT_SECONDS = float(os.getenv("CHALLENGE_TIMEOUT_SECONDS", "20"))
 # past this many is ignored rather than run through the CV engine.
 CHALLENGE_MAX_FRAMES = 150
 # Longest the monitor socket waits for a message before re-checking an
-# outstanding challenge's deadline (a challenge can be raised by the scorer
-# while the reader is already waiting).
+# outstanding challenge's deadline and the frame watchdog (a challenge can be
+# raised by the scorer while the reader is already waiting).
 MONITOR_POLL_SECONDS = 1.0
 
 
@@ -2061,6 +2061,15 @@ def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None):
     return CHALLENGE_PASSED
 
 
+def _frame_timeout_result():
+    """The score_frame()-shaped result the frame watchdog reports."""
+    return {
+        "score": None,
+        "signals": {"face_match": None, "face_distance": None, "face_count": None,
+                    "reason": escalation.REASON_FRAME_TIMEOUT},
+    }
+
+
 def _status_message(state, result=None, detail=None):
     message = {
         "type": "status",
@@ -2096,6 +2105,13 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     resumes the existing state, any pending challenge, and its deadline -- a
     deadline that lapsed while disconnected is resolved as a failed challenge
     before the first status message goes out.
+
+    Frame watchdog: the reader also checks, on its own timer, when this call
+    token last received a `frame` (or a challenge_response). After
+    escalation.FRAME_WATCHDOG_SECONDS with none, green is treated exactly like
+    no face: yellow and the usual challenge. The clock belongs to the call
+    token and starts at its first monitor connection, so reconnecting does not
+    reset it.
     """
     call_session = get_call_session(token)
     if call_session is None:
@@ -2106,6 +2122,8 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     await websocket.accept()
     rate_principal = f"call:{_member_id(call_session)}"
     tracker = _call_tracker(call_session)
+    # The watchdog clock starts at the token's first monitor connection.
+    call_session.setdefault("last_frame_at", time.time())
     _expire_stale_challenge(call_session, tracker)
     room_id = call_session.get("room_id")
     baseline = call_session.get("baseline")
@@ -2249,6 +2267,9 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         kind = challenge_kind(call_session.get("challenge_prompt"))
         new_state = tracker.challenge_response(bool(passed), kind)
         _clear_challenge(call_session)
+        # The client pauses its frames during a challenge; give it a full
+        # watchdog window to resume after the result.
+        call_session["last_frame_at"] = time.time()
         if new_state == escalation.RED:
             await end_red(detail=detail)
             return True
@@ -2270,6 +2291,31 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
         await websocket.send_json(_status_message(tracker.state))
         await websocket.send_json(_issue_challenge(call_session, tracker, reason="recheck"))
 
+    def watchdog_remaining():
+        """Seconds until the frame watchdog fires; None outside green."""
+        if tracker.state != escalation.GREEN:
+            return None
+        return escalation.FRAME_WATCHDOG_SECONDS - (time.time() - call_session["last_frame_at"])
+
+    async def check_frame_watchdog():
+        """Caller holds the lock. No frame for FRAME_WATCHDOG_SECONDS while
+        green: treated like no face (yellow + challenge, or red past the
+        episode cap). Returns True if the socket is finished."""
+        remaining = watchdog_remaining()
+        if remaining is None or remaining > 0:
+            return False
+        state = tracker.frames_stalled()
+        result = _frame_timeout_result()
+        if state == escalation.RED:
+            await end_red(result)
+            return True
+        await _update_room_member(call_session, websocket, state)
+        await websocket.send_json(_status_message(state, result))
+        if (state == escalation.YELLOW and tracker.challenge_pending and
+                call_session.get("challenge_prompt") is None):
+            await websocket.send_json(_issue_challenge(call_session, tracker))
+        return False
+
     scorer = asyncio.create_task(score_loop())
 
     try:
@@ -2283,12 +2329,21 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     if ended["value"]:
                         return
                     await start_recheck()
+            # Evaluated every pass, not only on a receive timeout, so a
+            # stream of non-frame messages cannot hold the watchdog off.
+            async with lock:
+                if ended["value"]:
+                    return
+                if await check_frame_watchdog():
+                    return
+            waits = [MONITOR_POLL_SECONDS]
             started_at = call_session.get("challenge_started_at")
-            if started_at is None:
-                wait = MONITOR_POLL_SECONDS
-            else:
-                wait = min(MONITOR_POLL_SECONDS,
-                           CHALLENGE_TIMEOUT_SECONDS - (time.time() - started_at))
+            if started_at is not None:
+                waits.append(CHALLENGE_TIMEOUT_SECONDS - (time.time() - started_at))
+            watchdog_left = watchdog_remaining()
+            if watchdog_left is not None:
+                waits.append(watchdog_left)
+            wait = min(waits)
 
             try:
                 if wait <= 0:
@@ -2314,6 +2369,9 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 continue
 
             mtype = msg.get("type")
+
+            if mtype in ("frame", "challenge_response"):
+                call_session["last_frame_at"] = time.time()
 
             if mtype == "frame":
                 if pending["msg"] is not None:

@@ -10,10 +10,14 @@ green / yellow / red state. It never acts on a single frame:
     goes into a sliding window of the last WINDOW_SIZE such frames.
   * A frame with no face (or an undecodable one) is ABSENT. It does not enter
     the window; instead the tracker times how long faces have been absent.
+  * No frame at all for FRAME_WATCHDOG_SECONDS (the monitor socket's own
+    timer, frames_stalled()) is treated exactly like no face: a client cannot
+    keep a green badge by going silent.
 
   green  -> red     when >= TRIGGER_COUNT of the window are BAD
   green  -> yellow  when >= TRIGGER_COUNT of the window are DOUBT or BAD,
-                    or no face has been seen for NO_FACE_YELLOW_SECONDS
+                    or no face has been seen for NO_FACE_YELLOW_SECONDS,
+                    or no frame has arrived for FRAME_WATCHDOG_SECONDS
                     (a challenge is requested on entry)
   yellow -> red     when >= TRIGGER_COUNT of the window are BAD
   yellow -> green   ONLY by a passed challenge (the window is then cleared)
@@ -67,6 +71,14 @@ TRIGGER_COUNT = 3
 # Never straight to red: the challenge raised on entering yellow decides.
 NO_FACE_YELLOW_SECONDS = 3.0
 
+# Frame watchdog: seconds a monitor socket may go without receiving any
+# `frame` before it is treated exactly like no face (green -> yellow, the
+# usual challenge; red instead past the yellow-episode cap). Checked on the
+# server's own timer, not only when a frame arrives, so a client that simply
+# stops sending cannot keep its badge. The clock belongs to the call token,
+# so reconnecting does not reset it.
+FRAME_WATCHDOG_SECONDS = 4.0
+
 # Join-time face match (/call/join-verify). At most JOIN_MAX_FRAMES frames
 # are examined; at least JOIN_MIN_MATCHING_FRAMES must score GOOD, none may
 # score BAD, and none may show more than one face.
@@ -114,6 +126,9 @@ REASON_NO_FACE = "no_face"
 REASON_BAD_FRAME = "bad_frame"
 REASON_MULTIPLE_FACES = "multiple_faces"
 REASON_NO_BASELINE = "no_baseline"
+# Not a score_frame() reason: the status the watchdog reports when no frame
+# arrived for FRAME_WATCHDOG_SECONDS.
+REASON_FRAME_TIMEOUT = "frame_timeout"
 
 
 def result_reason(result):
@@ -199,15 +214,31 @@ class EscalationTracker:
             self.state = RED
             self.challenge_pending = False
         elif self.state == GREEN and (doubtful >= TRIGGER_COUNT or face_gone):
-            self._yellow_entries = self.yellow_episodes(now) + [now]
-            if len(self._yellow_entries) > MAX_YELLOW_EPISODES:
-                self.state = RED
-                self.challenge_pending = False
-            else:
-                self.state = YELLOW
-                self.challenge_pending = True
-                self.occlusion_failed_this_episode = False
+            self._enter_yellow(now)
 
+        return self.state
+
+    def _enter_yellow(self, now):
+        """green -> yellow with a challenge owed, or -> red when this entry
+        would exceed MAX_YELLOW_EPISODES within the episode window."""
+        self._yellow_entries = self.yellow_episodes(now) + [now]
+        if len(self._yellow_entries) > MAX_YELLOW_EPISODES:
+            self.state = RED
+            self.challenge_pending = False
+        else:
+            self.state = YELLOW
+            self.challenge_pending = True
+            self.occlusion_failed_this_episode = False
+
+    def frames_stalled(self, now=None):
+        """No frame has arrived for FRAME_WATCHDOG_SECONDS (the caller's
+        timer decides that). Treated exactly like a face absent for
+        NO_FACE_YELLOW_SECONDS: green -> yellow with a challenge owed, or red
+        past the episode cap. Outside green it changes nothing. Returns the
+        new state."""
+        if self.state != GREEN:
+            return self.state
+        self._enter_yellow(self._clock() if now is None else now)
         return self.state
 
     def challenge_response(self, passed, kind=CHALLENGE_REGULAR):
