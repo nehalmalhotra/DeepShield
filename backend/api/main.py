@@ -1106,12 +1106,13 @@ def _finalize_response(ok, detail, session, prompt_index, phone, extra=None):
     return resp
 
 
-def _join_face_check(frames, baseline, source="join", user_id=None):
+def _join_face_check(frames, baseline, source="join", user_id=None, prompt=None):
     """Compare frames to the enrolled baseline. Used at join and, on a sample
     of the response frames, for every challenge -- same thresholds for both.
 
-    `source` / `user_id` label the calibration-log rows (one per frame
-    scored; written only when CALIBRATION_LOG=1).
+    `source` / `user_id` / `prompt` label the calibration-log rows (one per
+    frame scored; written only when CALIBRATION_LOG=1). `prompt` is the
+    challenge the frames answer, if any.
 
     Returns None when the face matches, else the failure detail:
       no_frames       no frames supplied
@@ -1128,7 +1129,7 @@ def _join_face_check(frames, baseline, source="join", user_id=None):
     matched = mismatched = compared = multiple = 0
     for data in frames:
         result = ml_signals.score_frame(_decode_frame(data), baseline)
-        calibration_log.log_score(source, user_id, result)
+        calibration_log.log_score(source, user_id, result, prompt=prompt)
         if escalation.result_reason(result) == escalation.REASON_MULTIPLE_FACES:
             multiple += 1
         kind = escalation.classify(result) if result.get("score") is not None else None
@@ -2016,6 +2017,7 @@ def _evaluate_challenge(prompt, frames, baseline, user_id=None):
 
     face_failure = _join_face_check(
         _sample_evenly(frames, escalation.JOIN_MAX_FRAMES), baseline, "challenge", user_id,
+        prompt,
     )
 
     landmarks_seq = []
@@ -2033,7 +2035,7 @@ def _evaluate_challenge(prompt, frames, baseline, user_id=None):
     return CHALLENGE_PASSED
 
 
-def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None):
+def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None, source="challenge"):
     """Blocking: an occlusion challenge passes only if BOTH:
 
       * the action: OcclusionChallengeEvaluator, fed the response frames in
@@ -2046,6 +2048,8 @@ def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None):
         never compared, so the occlusion itself cannot cause a mismatch.
 
     Same failure reasons, in the same order, as _evaluate_challenge.
+    `source` labels the calibration rows: "challenge" in-call, "join" for
+    the join check.
     """
     if not frames:
         return "no_frames"
@@ -2072,7 +2076,8 @@ def _evaluate_occlusion_challenge(prompt, frames, baseline, user_id=None):
     if not clear_frames:
         return "no_face"
     face_failure = _join_face_check(
-        _sample_evenly(clear_frames, escalation.JOIN_MAX_FRAMES), baseline, "challenge", user_id,
+        _sample_evenly(clear_frames, escalation.JOIN_MAX_FRAMES), baseline, source, user_id,
+        prompt,
     )
     if face_failure is not None:
         return face_failure
@@ -2283,8 +2288,14 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     async def resolve_challenge(passed, detail):
         """Caller holds the lock. Returns True if the socket is finished.
-        `detail` (why it passed/failed) goes out on the resulting status."""
-        kind = challenge_kind(call_session.get("challenge_prompt"))
+        `detail` (why it passed/failed) goes out on the resulting status,
+        and into the calibration log as one challenge_result row."""
+        prompt = call_session.get("challenge_prompt")
+        await run_in_threadpool(
+            calibration_log.log_challenge_result,
+            "challenge_result", _member_id(call_session), prompt, detail,
+        )
+        kind = challenge_kind(prompt)
         new_state = tracker.challenge_response(bool(passed), kind)
         _clear_challenge(call_session)
         # The client pauses its frames during a challenge; give it a full
