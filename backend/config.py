@@ -1,4 +1,15 @@
-"""Validated application settings shared by backend entry points."""
+"""Validated application settings shared by backend entry points.
+
+LiveKit runs in one of two modes, chosen by LIVEKIT_URL alone:
+
+  * local / LAN server   e.g. wss://<LAN-IP>:5173/livekit (proxied by Vite)
+  * LiveKit Cloud        wss://<project>.livekit.cloud, with the project's
+                         API key and secret. The server-to-server API URL is
+                         then derived (https://<project>.livekit.cloud) unless
+                         LIVEKIT_API_URL is set.
+
+The key and secret come from backend/.env (gitignored) in both modes.
+"""
 
 from dataclasses import dataclass
 import os
@@ -26,11 +37,48 @@ class Settings:
     livekit_url: Optional[str]
     livekit_api_key: Optional[str]
     livekit_api_secret: Optional[str]
+    # Server-to-server LiveKit API (only used to remove a member who went
+    # red). Explicit LIVEKIT_API_URL, else derived for LiveKit Cloud, else None.
+    livekit_api_url: Optional[str] = None
+    # True when LIVEKIT_URL points at a LiveKit Cloud project.
+    livekit_cloud: bool = False
+
+
+LIVEKIT_CLOUD_DOMAIN = ".livekit.cloud"
 
 
 def _is_placeholder(value):
     lowered = value.lower()
+    if "<" in lowered and ">" in lowered:
+        # An unfilled template value such as <LAN-IP> or <project>.
+        return True
     return any(marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS)
+
+
+def is_livekit_cloud_url(url):
+    """True for wss://<project>.livekit.cloud (any path)."""
+    try:
+        host = urlsplit(url or "").hostname or ""
+    except ValueError:
+        return False
+    return host.endswith(LIVEKIT_CLOUD_DOMAIN) and len(host) > len(LIVEKIT_CLOUD_DOMAIN)
+
+
+def _livekit_api_url(environ, livekit_url):
+    """The server-to-server LiveKit API URL, or None."""
+    explicit = str(environ.get("LIVEKIT_API_URL", "")).strip()
+    if explicit:
+        try:
+            parsed = urlsplit(explicit)
+            _ = parsed.port
+        except ValueError as exc:
+            raise RuntimeError("LIVEKIT_API_URL must be a valid http(s):// URL") from exc
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise RuntimeError("LIVEKIT_API_URL must be a valid http(s):// URL")
+        return explicit
+    if livekit_url and is_livekit_cloud_url(livekit_url):
+        return "https://" + urlsplit(livekit_url).hostname
+    return None
 
 
 def load_settings(environ=None):
@@ -77,8 +125,10 @@ def load_settings(environ=None):
     livekit_configured = all(livekit_values) and not any(
         _is_placeholder(value) for value in livekit_values
     )
-    livekit_values_are_placeholders = all(
-        not value or _is_placeholder(value) for value in livekit_values
+    # Any unfilled template value (an unedited .env.example) means "not
+    # configured": development starts without video instead of failing.
+    livekit_has_placeholder = any(
+        value and _is_placeholder(value) for value in livekit_values
     )
 
     if app_env == "production" and not livekit_configured:
@@ -86,7 +136,7 @@ def load_settings(environ=None):
             "LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET are required "
             "in production"
         )
-    if any(livekit_values) and not livekit_configured and not livekit_values_are_placeholders:
+    if any(livekit_values) and not livekit_configured and not livekit_has_placeholder:
         raise RuntimeError(
             "LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET must be "
             "configured together"
@@ -108,10 +158,16 @@ def load_settings(environ=None):
             raise RuntimeError("LIVEKIT_URL must be a valid ws:// or wss:// URL")
         if app_env == "production" and parsed_livekit_url.scheme != "wss":
             raise RuntimeError("LIVEKIT_URL must use wss:// in production")
+        livekit_cloud = is_livekit_cloud_url(livekit_url)
+        if livekit_cloud and parsed_livekit_url.scheme != "wss":
+            raise RuntimeError("A LiveKit Cloud LIVEKIT_URL must use wss://")
+        livekit_api_url = _livekit_api_url(environ, livekit_url)
     else:
         livekit_url = None
         livekit_api_key = None
         livekit_api_secret = None
+        livekit_cloud = False
+        livekit_api_url = None
 
     return Settings(
         app_env=app_env,
@@ -121,6 +177,8 @@ def load_settings(environ=None):
         livekit_url=livekit_url,
         livekit_api_key=livekit_api_key,
         livekit_api_secret=livekit_api_secret,
+        livekit_api_url=livekit_api_url,
+        livekit_cloud=livekit_cloud,
     )
 
 

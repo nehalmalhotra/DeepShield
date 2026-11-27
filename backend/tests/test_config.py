@@ -112,3 +112,128 @@ def test_invalid_access_token_expiry_is_rejected(expiry):
             "JWT_SECRET": "A1b2C3d4E5f6G7h8J9k0LmN1o2P3q4R5",
             "ACCESS_TOKEN_EXPIRE_MINUTES": expiry,
         })
+
+
+# ── LiveKit Cloud ────────────────────────────────────────────────────────────
+
+_CLOUD = {
+    "APP_ENV": "development",
+    "LIVEKIT_URL": "wss://deepshield-abc123.livekit.cloud",
+    "LIVEKIT_API_KEY": "APIabc123XYZ",
+    "LIVEKIT_API_SECRET": "s3cr3tValueFromTheCloudConsole0123456789",
+}
+
+
+def test_livekit_cloud_url_is_accepted_and_derives_the_api_url():
+    settings = load_settings(dict(_CLOUD))
+    assert settings.livekit_url == "wss://deepshield-abc123.livekit.cloud"
+    assert settings.livekit_cloud is True
+    assert settings.livekit_api_url == "https://deepshield-abc123.livekit.cloud"
+
+
+def test_livekit_cloud_is_accepted_in_production():
+    settings = load_settings({
+        **_CLOUD,
+        "APP_ENV": "production",
+        "JWT_SECRET": "A1b2C3d4E5f6G7h8J9k0LmN1o2P3q4R5",
+    })
+    assert settings.livekit_cloud is True
+
+
+def test_explicit_livekit_api_url_wins_over_the_derived_one():
+    settings = load_settings({**_CLOUD, "LIVEKIT_API_URL": "https://api.example.test"})
+    assert settings.livekit_api_url == "https://api.example.test"
+
+
+def test_a_livekit_cloud_url_must_be_wss():
+    with pytest.raises(RuntimeError, match="LiveKit Cloud"):
+        load_settings({**_CLOUD, "LIVEKIT_URL": "ws://deepshield-abc123.livekit.cloud"})
+
+
+def test_invalid_livekit_api_url_is_rejected():
+    with pytest.raises(RuntimeError, match="LIVEKIT_API_URL"):
+        load_settings({**_CLOUD, "LIVEKIT_API_URL": "ftp://nope"})
+
+
+_LOCAL = {
+    "APP_ENV": "development",
+    "LIVEKIT_URL": "wss://192.168.1.20:5173/livekit",
+    "LIVEKIT_API_KEY": "deepshield",
+    "LIVEKIT_API_SECRET": "a-real-random-secret-0123456789abcdef",
+}
+
+
+def test_local_server_keeps_working_and_has_no_derived_api_url():
+    settings = load_settings(dict(_LOCAL))
+    assert settings.livekit_url == "wss://192.168.1.20:5173/livekit"
+    assert settings.livekit_cloud is False
+    assert settings.livekit_api_url is None
+
+
+def test_local_server_with_explicit_api_url():
+    settings = load_settings({**_LOCAL, "LIVEKIT_API_URL": "http://127.0.0.1:7880"})
+    assert settings.livekit_api_url == "http://127.0.0.1:7880"
+
+
+@pytest.mark.parametrize("url", [
+    "wss://<project>.livekit.cloud",
+    "wss://<LAN-IP>:5173/livekit",
+])
+def test_unfilled_template_values_count_as_not_configured(url):
+    settings = load_settings({
+        "APP_ENV": "development",
+        "LIVEKIT_URL": url,
+        "LIVEKIT_API_KEY": "<your API key>",
+        "LIVEKIT_API_SECRET": "<your API secret>",
+    })
+    assert settings.livekit_url is None
+    assert settings.livekit_api_url is None
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("wss://proj.livekit.cloud", True),
+    ("wss://proj.livekit.cloud/", True),
+    ("wss://livekit.cloud", False),
+    ("wss://proj.livekit.cloud.evil.test", False),
+    ("wss://192.168.1.20:5173/livekit", False),
+    ("", False),
+])
+def test_is_livekit_cloud_url(url, expected):
+    from config import is_livekit_cloud_url
+    assert is_livekit_cloud_url(url) is expected
+
+
+def test_env_files_are_gitignored():
+    """Keys live in backend/.env: it must never be committable."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    repo = Path(__file__).resolve().parents[2]
+    for path in ("backend/.env", ".env"):
+        result = subprocess.run(["git", "check-ignore", "-q", path], cwd=repo, capture_output=True)
+        if result.returncode == 128:
+            pytest.skip("not a git checkout")
+        assert result.returncode == 0, f"{path} is not gitignored"
+    result = subprocess.run(["git", "check-ignore", "-q", "backend/.env.example"],
+                            cwd=repo, capture_output=True)
+    assert result.returncode == 1, "backend/.env.example should stay tracked"
+
+
+def test_an_unedited_env_example_starts_in_development_without_video():
+    from pathlib import Path
+    from dotenv import dotenv_values
+
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    values = {k: v for k, v in dotenv_values(example).items() if v is not None}
+    settings = load_settings(values)
+    assert settings.app_env == "development"
+    assert settings.livekit_url is None
+    assert settings.livekit_api_url is None
+
+
+def test_a_real_value_missing_its_partners_is_still_an_error():
+    with pytest.raises(RuntimeError, match="configured together"):
+        load_settings({"APP_ENV": "development", "LIVEKIT_URL": "wss://proj.livekit.cloud"})

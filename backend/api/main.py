@@ -1486,10 +1486,12 @@ def leave_call_room(room_id: str, call_session: dict = Depends(require_call_toke
 # without it. The participant identity in LiveKit is the DeepShield member_id,
 # so each video tile maps to that member's state from member_update.
 LIVEKIT_TOKEN_TTL_SECONDS = 300
-# Server-to-server URL of the LiveKit API (e.g. http://127.0.0.1:7880), used
-# only to remove a member whose call token went red. Optional: without it a
-# revoked member's client is told to leave, but the server cannot force it.
-LIVEKIT_API_URL = os.getenv("LIVEKIT_API_URL", "").strip() or None
+# Server-to-server URL of the LiveKit API, used only to remove a member whose
+# call token went red: LIVEKIT_API_URL (e.g. http://127.0.0.1:7880 for a
+# local server), or https://<project>.livekit.cloud derived from a LiveKit
+# Cloud LIVEKIT_URL (config.py). Without one a revoked member's client is
+# told to leave, but the server cannot force it.
+LIVEKIT_API_URL = settings.livekit_api_url
 _LIVEKIT_TASKS = set()
 
 

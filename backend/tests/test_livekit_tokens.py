@@ -230,3 +230,50 @@ def test_livekit_identity_is_the_deepshield_member_id(client):
     response = client.post(f"/call/rooms/{room_id}/livekit-token", headers=headers)
     assert response.status_code == 200
     assert _claims(response)["sub"] == "mid-lkid"
+
+
+# ── LiveKit Cloud ────────────────────────────────────────────────────────────
+
+def test_livekit_cloud_token_points_the_browser_at_the_cloud_project(client, monkeypatch):
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings,
+        livekit_url="wss://proj-x.livekit.cloud",
+        livekit_cloud=True,
+        livekit_api_url="https://proj-x.livekit.cloud",
+    ))
+    room_id = rooms.create_room()
+    headers = _add_member(room_id, "lk-cloud", "mid-cloud", "9555500199", "Cleo")
+    response = client.post(f"/call/rooms/{room_id}/livekit-token", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["server_url"] == "wss://proj-x.livekit.cloud"
+    assert _claims(response)["sub"] == "mid-cloud"
+    # The secret never leaves the backend.
+    assert "unit-test-api-secret" not in response.text
+
+
+def test_red_removal_uses_the_cloud_api_url(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(main, "LIVEKIT_API_URL", "https://proj-x.livekit.cloud")
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, livekit_api_key="cloud-key", livekit_api_secret="cloud-secret",
+    ))
+    calls = []
+
+    class FakeLiveKitAPI:
+        def __init__(self, url, key, secret):
+            calls.append((url, key, secret))
+            self.room = self
+
+        async def remove_participant(self, request):
+            calls.append((request.room, request.identity))
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(main.livekit_api, "LiveKitAPI", FakeLiveKitAPI)
+    asyncio.run(main._remove_from_livekit("ROOM01", "mid-x"))
+    assert calls == [
+        ("https://proj-x.livekit.cloud", "cloud-key", "cloud-secret"),
+        ("ROOM01", "mid-x"),
+    ]

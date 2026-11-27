@@ -1,5 +1,56 @@
 # Running DeepShield on two laptops (Windows)
 
+## Using LiveKit Cloud
+
+LiveKit carries the call's audio and video. The quickest setup uses a hosted **LiveKit Cloud** project instead of running a LiveKit server on laptop A. Verification is the same in both setups; only where the media goes changes.
+
+**1. Get the project's keys.** In the LiveKit Cloud console (<https://cloud.livekit.io>), open your project → *Settings* → *Keys* → create a key. Note three values: the project URL `wss://<project>.livekit.cloud`, the API key and the API secret. The secret is shown once.
+
+**2. Put them in `backend\.env`** (create it from `backend\.env.example` if needed, as in section 4 below):
+
+```
+LIVEKIT_URL=wss://<project>.livekit.cloud
+LIVEKIT_API_KEY=<API key from the console>
+LIVEKIT_API_SECRET=<API secret from the console>
+# Delete the LIVEKIT_API_URL line (or leave it empty). For a *.livekit.cloud
+# URL the backend uses https://<project>.livekit.cloud on its own, to remove
+# a member from the call when their verification goes red.
+ALLOWED_ORIGINS=https://<LAN-IP>:5173,https://localhost:5173
+```
+
+The backend recognises a `*.livekit.cloud` URL as Cloud mode. It requires `wss://`. Restart the backend after editing `.env`. The browser gets the project URL and a short-lived room token from the backend; the API secret never leaves the backend.
+
+**3. Keep the keys out of git.** `backend\.env` is gitignored (`.gitignore` ignores every `.env`; only `.env.example` is tracked), and `backend/tests/test_config.py` checks that. Confirm before committing:
+
+```powershell
+git check-ignore -v backend\.env      # must print the .gitignore rule
+git status --short                     # backend\.env must not be listed
+```
+
+Never paste the secret into `.env.example`, `livekit\livekit.yaml.example`, docs or chat.
+
+**4. What changes compared with the local setup below:**
+
+| | Local LiveKit server (sections 3 and 6) | LiveKit Cloud |
+|---|---|---|
+| LiveKit server on A (section 3) | Required | **Skip section 3** |
+| HTTPS / certificates (sections 1 and 2) | Frontend, backend, and LiveKit signalling through the frontend | **Only the frontend and the backend.** The browser reaches LiveKit Cloud directly on its public, already-trusted certificate |
+| Firewall on A (section 6) | 5173, plus LiveKit TCP 7881 and UDP 50000-50100 | **Only 5173.** No LiveKit ports need opening: both browsers connect *out* to LiveKit Cloud |
+| Internet access | Not needed (LAN only) | Needed on both laptops |
+| `LIVEKIT_API_URL` | `http://127.0.0.1:7880` (optional) | Unset (derived) |
+
+Everything else (sections 0, 1, 2, 4, 5, 7) is unchanged. Section 6 needs only its first rule:
+
+```powershell
+New-NetFirewallRule -DisplayName "DeepShield frontend 5173" -Direction Inbound -Protocol TCP -LocalPort 5173 -Action Allow -Profile Private
+```
+
+If the call page says "Video could not connect" in Cloud mode, check that the URL, key and secret are from the same project and that the laptop can reach `https://<project>.livekit.cloud`.
+
+---
+
+## Using a local LiveKit server
+
 One laptop (**A**, the host) runs everything: LiveKit, the backend and the frontend. The second laptop (**B**) only needs a browser. Both open the same address, `https://<A's LAN IP>:5173`.
 
 Both laptops must be on the same network (same Wi-Fi or router). Use Chrome or Edge on both.
