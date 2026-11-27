@@ -90,6 +90,7 @@ def _drive_to_red(client, token):
         with pytest.raises(WebSocketDisconnect) as exc_info:
             websocket.receive_json()
         assert exc_info.value.code == 4403
+        assert exc_info.value.reason == "verification_failed"
     finally:
         try:
             websocket.__exit__(None, None, None)
@@ -113,10 +114,11 @@ def test_reconnecting_with_a_revoked_token_is_also_4403(client):
     _drive_to_red(client, token)
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/call/monitor?token={token}"):
-            pass
+        with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+            websocket.receive_json()
 
     assert exc_info.value.code == 4403
+    assert exc_info.value.reason == "verification_failed"
 
 
 def test_room_routes_treat_a_revoked_token_as_unauthorized(client):

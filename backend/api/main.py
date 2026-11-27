@@ -1643,6 +1643,30 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
 # WebSockets
 # ════════════════════════════════════════════════════════════════════════════
 
+# Application close codes (docs/ws-protocol.md §2, §8) and the reason string
+# a browser sees in CloseEvent.reason. Always sent AFTER accepting the
+# socket: a close before the handshake reaches a browser as a failed HTTP
+# upgrade, i.e. an abnormal 1006 with no code and no reason, so the client
+# could not tell "session expired" from "verification failed" from a network
+# blip.
+WS_CLOSE_REASONS = {
+    4401: "session_expired",
+    4403: "verification_failed",
+    4409: "not_in_room",
+}
+
+
+async def _close_ws(websocket, code):
+    await websocket.close(code=code, reason=WS_CLOSE_REASONS[code])
+
+
+async def _reject_ws(websocket, code):
+    """Refuse a call socket in a way the browser can read: accept, then
+    close with the documented code and reason."""
+    await websocket.accept()
+    await _close_ws(websocket, code)
+
+
 # room_id -> list of {"ws", "member_id"} currently connected to /call/signal.
 # Keyed by ROOM, not by call token: the two people in a call hold two
 # different call tokens, so token-keyed groups could never reach each other.
@@ -1814,7 +1838,7 @@ async def _revoke_call_session(call_session, websocket, score=None, signals=None
     await _broadcast_member_state(call_session, escalation.RED)
     call_session["revoked"] = True
     _schedule_livekit_removal(call_session.get("room_id"), _member_id(call_session))
-    await websocket.close(code=4403)
+    await _close_ws(websocket, 4403)
 
 
 def _debug_frame_result(debug_score):
@@ -2110,7 +2134,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     call_session = get_call_session(token)
     if call_session is None:
         revoked = get_call_session(token, include_revoked=True)
-        await websocket.close(code=4403 if revoked else 4401)
+        await _reject_ws(websocket, 4403 if revoked else 4401)
         return
 
     await websocket.accept()
@@ -2435,14 +2459,14 @@ async def call_signal(websocket: WebSocket, token: str = Query(...)):
     call_session = get_call_session(token)
     if call_session is None:
         revoked = get_call_session(token, include_revoked=True)
-        await websocket.close(code=4403 if revoked else 4401)
+        await _reject_ws(websocket, 4403 if revoked else 4401)
         return
 
     room_id = call_session.get("room_id")
     if not room_id:
         # Signalling is meaningless without a room to signal inside: the
         # caller must POST /call/rooms or /call/rooms/{id}/join first.
-        await websocket.close(code=4409)
+        await _reject_ws(websocket, 4409)
         return
 
     await websocket.accept()

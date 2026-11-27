@@ -70,10 +70,13 @@ def test_monitor_websocket_rejects_invalid_call_token():
     client = TestClient(main.app)
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/call/monitor?token=invalid"):
-            pass
+        with client.websocket_connect("/call/monitor?token=invalid") as websocket:
+            # Accepted first, then closed: a browser only sees the code and
+            # reason of a close that follows the handshake.
+            websocket.receive_json()
 
     assert exc_info.value.code == 4401
+    assert exc_info.value.reason == "session_expired"
 
 
 def test_monitor_broadcasts_room_snapshot_state_changes_and_disconnect():

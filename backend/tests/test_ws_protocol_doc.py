@@ -64,15 +64,20 @@ def test_documented_close_codes_are_the_ones_the_code_sends():
     """
     source = Path(main.__file__).read_text(encoding="utf-8")
 
-    in_code = set()
-    for call in re.findall(r"websocket\.close\(code=([^)]*)\)", source):
-        in_code.update(int(n) for n in re.findall(r"4\d{3}", call))
+    # Every application close goes through _close_ws / _reject_ws, so the
+    # codes in use are exactly WS_CLOSE_REASONS -- and no bare close(code=4xxx)
+    # bypasses it.
+    assert not re.findall(r"websocket\.close\(code=4\d{3}", source)
+    in_code = set(main.WS_CLOSE_REASONS)
 
     text = _doc_text()
     in_doc = {int(n) for n in re.findall(r"^\| (4\d{3}) \|", text, re.MULTILINE)}
 
     assert in_code == {4401, 4403, 4409}, in_code
     assert in_code == in_doc, f"code={in_code} doc={in_doc}"
+    # The documented reason string is the one actually sent.
+    for code, reason in main.WS_CLOSE_REASONS.items():
+        assert re.search(rf"^\| {code} \| `{reason}` \|", text, re.MULTILINE), (code, reason)
 
 
 def test_documented_signals_keys_match_score_frame():

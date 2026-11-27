@@ -36,14 +36,16 @@ A challenge whose `timeout_seconds` elapsed while the socket was disconnected is
 
 ### Close codes
 
-| Code | Meaning | Client action |
-|---|---|---|
-| 4401 | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
-| 4403 | Call token revoked by a `red` escalation | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
-| 1000 | Normal closure (client-initiated) | None |
-| other / abnormal | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
+| Code | Reason | Meaning | Client action |
+|---|---|---|---|
+| 4401 | `session_expired` | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
+| 4403 | `verification_failed` | Call token revoked by a `red` escalation | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
+| 1000 | | Normal closure (client-initiated) | None |
+| 1008 | `rate_limit_exceeded` / `frame_rate_limit_exceeded` | Over the per-participant message or frame budget | Treat as transport failure |
+| 1009 | `message_too_large` | A message over `MAX_WS_MESSAGE_BYTES` | Treat as transport failure |
+| other / abnormal | | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
 
-4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when a live session escalates to red.
+The server always **accepts the socket first** and then closes with the code and the reason string above, both when the token is bad at connect time and when a live session escalates to `red`. A close sent before the handshake would reach a browser as a failed upgrade (`CloseEvent.code` 1006, empty `reason`), indistinguishable from a network failure. Browser clients read `CloseEvent.code` and `CloseEvent.reason`; either one identifies the case.
 
 ---
 
@@ -412,13 +414,13 @@ Peers are grouped by the call session's **`room_id`**, not by call token. The pe
 
 ### Close codes
 
-| Code | Meaning |
-|---|---|
-| 4401 | Call token unknown, expired, or missing |
-| 4403 | Call token revoked by a `red` escalation (same meaning as on `/call/monitor`) |
-| 4409 | Call token is valid but is not in a room — join one first |
+| Code | Reason | Meaning |
+|---|---|---|
+| 4401 | `session_expired` | Call token unknown, expired, or missing |
+| 4403 | `verification_failed` | Call token revoked by a `red` escalation (same meaning as on `/call/monitor`) |
+| 4409 | `not_in_room` | Call token is valid but is not in a room — join one first |
 
-All three are sent before the handshake is accepted.
+All three are sent right after the handshake is accepted, as on `/call/monitor`.
 
 ### Relaying
 

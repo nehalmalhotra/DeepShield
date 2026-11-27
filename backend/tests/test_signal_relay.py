@@ -132,10 +132,11 @@ def test_no_room_is_rejected_with_4409(client):
     a = _call_token("tok-a", "9876543210", "Alice", "mid-a")
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/call/signal?token={a}"):
-            pass
+        with client.websocket_connect(f"/call/signal?token={a}") as websocket:
+            websocket.receive_json()
 
     assert exc_info.value.code == 4409
+    assert exc_info.value.reason == "not_in_room"
 
 
 def test_revoked_token_is_rejected_with_4403(client):
@@ -144,18 +145,20 @@ def test_revoked_token_is_rejected_with_4403(client):
     main.CALL_TOKENS[a]["revoked"] = True
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/call/signal?token={a}"):
-            pass
+        with client.websocket_connect(f"/call/signal?token={a}") as websocket:
+            websocket.receive_json()
 
     assert exc_info.value.code == 4403
+    assert exc_info.value.reason == "verification_failed"
 
 
 def test_unknown_token_is_rejected_with_4401(client):
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/call/signal?token=nope"):
-            pass
+        with client.websocket_connect("/call/signal?token=nope") as websocket:
+            websocket.receive_json()
 
     assert exc_info.value.code == 4401
+    assert exc_info.value.reason == "session_expired"
 
 
 def test_group_survives_its_last_peer_disconnecting(client):

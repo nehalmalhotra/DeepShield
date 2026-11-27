@@ -6,6 +6,7 @@ import { callTheme } from "../utils/callTheme";
 import { callHeaders, clearCallToken, getCallToken, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
 import { canStart, challengeTiming, secondsLeft } from "../utils/challengeFlow";
+import { MSG_EXPIRED, MSG_REVOKED, closeOutcome } from "../utils/closeReason";
 import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
 
 /*
@@ -35,9 +36,6 @@ const DEFAULT_CHALLENGE_TIMEOUT = 20;   // seconds, only if the server says noth
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
 
 const RECHECK_PENDING_MS = 35000;       // clear "Re-check sent" if nothing comes back
-
-const MSG_EXPIRED = "Session expired, re-verify";
-const MSG_REVOKED = "Verification failed — you must re-verify to rejoin";
 
 // status.detail on a challenge-resolving status (ws-protocol.md §4).
 const CHALLENGE_DETAIL_TEXT = {
@@ -550,17 +548,14 @@ export default function CallRoomPage() {
         challengeActiveRef.current = false;
         setChallenge(null);
 
-        if (event.code === 4401 || event.code === 4403) {
+        // The server accepts, then closes with 4401 / 4403 and a reason
+        // (ws-protocol.md §2), so these arrive instead of a bare 1006.
+        const outcome = closeOutcome(event.code, event.reason);
+        if (outcome) {
           liveKitRoomRef.current?.disconnect();
-        }
-        if (event.code === 4401) {
           clearCallToken();
-          setFatal({ title: "Session expired", message: MSG_EXPIRED });
-          return;
-        }
-        if (event.code === 4403) {
-          clearCallToken();
-          setFatal({ title: "Verification failed", message: MSG_REVOKED });
+          // A red status may already have set a more specific message.
+          setFatal(prev => prev || { title: outcome.title, message: outcome.message });
           return;
         }
 
