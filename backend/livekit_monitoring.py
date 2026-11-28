@@ -16,6 +16,7 @@ import cv_engine
 import rooms
 import sessions
 import verification_fusion
+import verification_log
 from config import settings
 from database.mongo import PyMongoError, users_collection
 from deepfake.worker import DeepfakeInferenceWorker
@@ -743,19 +744,21 @@ class ParticipantPipeline:
             if deviation is not None and 0.0 <= deviation <= 1.0:
                 behavioral = 1.0 - deviation
         deviation_reason, _details = self.deviation_reason()
+        window_elapsed = (
+            None
+            if self.track_started_monotonic is None
+            else now - self.track_started_monotonic
+        )
+        identity_status = (self.member or {}).get("identity_verification_status")
         fused = verification_fusion.fuse_verification(
-            (self.member or {}).get("identity_verification_status"),
+            identity_status,
             {
                 "behavioral": behavioral,
                 "genconvit": self.room_monitor.service.deepfake_worker.advisory_consistency(
                     self.room_id, self.identity
                 ),
             },
-            (
-                None
-                if self.track_started_monotonic is None
-                else now - self.track_started_monotonic
-            ),
+            window_elapsed,
             baseline_unavailable_reason=(
                 deviation_reason
                 if deviation_reason in verification_fusion.BASELINE_UNAVAILABLE_REASONS
@@ -775,6 +778,14 @@ class ParticipantPipeline:
                 fused["available_weight"],
                 fused["signals_used"],
             )
+        verification_log.verification_csv.record(
+            room_id=self.room_id,
+            member_id=self.identity,
+            fused=fused,
+            window_elapsed_seconds=window_elapsed,
+            identity_status=identity_status,
+            baseline_status=self.baseline_status,
+        )
         return fused
 
     def deviation_reason(self):

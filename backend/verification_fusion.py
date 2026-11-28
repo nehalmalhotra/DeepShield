@@ -130,18 +130,6 @@ def fuse_verification(
         VERIFICATION_WINDOW_SECONDS if window_seconds is None else window_seconds
     )
 
-    def result(status, reason, score=None, available_weight=0.0, used=()):
-        return {
-            "status": status,
-            "reason": reason,
-            "score": score,
-            "available_weight": available_weight,
-            "signals_used": list(used),
-        }
-
-    if identity_status != "verified":
-        return result(UNVERIFIED, REASON_IDENTITY_NOT_VERIFIED)
-
     available = {}
     for name, value in (signals or {}).items():
         weight = weights.get(name, 0.0)
@@ -151,20 +139,45 @@ def fuse_verification(
     available_weight = sum(weight for weight, _value in available.values())
     used = sorted(available)
 
+    def result(status, reason, score=None):
+        # Per-signal detail for server-side analysis (CSV log) only. A
+        # contribution is weight-renormalized and exists only with a score.
+        detail = {}
+        for name in sorted({*weights, *(signals or {})}):
+            weight, value = available.get(name, (weights.get(name, 0.0), None))
+            detail[name] = {
+                "value": value,
+                "weight": weight,
+                "contribution": (
+                    weight / available_weight * value
+                    if score is not None and value is not None
+                    else None
+                ),
+            }
+        return {
+            "status": status,
+            "reason": reason,
+            "score": score,
+            "available_weight": available_weight,
+            "signals_used": list(used),
+            "signals": detail,
+        }
+
+    if identity_status != "verified":
+        return result(UNVERIFIED, REASON_IDENTITY_NOT_VERIFIED)
+
     elapsed = _unit_free_seconds(window_elapsed_seconds)
     if elapsed is None or elapsed < window_seconds:
-        return result(CHECKING, REASON_WINDOW_OPEN, None, available_weight, used)
+        return result(CHECKING, REASON_WINDOW_OPEN)
     if baseline_unavailable_reason in BASELINE_UNAVAILABLE_REASONS:
-        return result(
-            UNVERIFIED, baseline_unavailable_reason, None, available_weight, used
-        )
+        return result(UNVERIFIED, baseline_unavailable_reason)
     if available_weight <= 0 or available_weight < min_available_weight:
-        return result(CHECKING, REASON_INSUFFICIENT_SIGNALS, None, available_weight, used)
+        return result(CHECKING, REASON_INSUFFICIENT_SIGNALS)
 
     score = sum(weight * value for weight, value in available.values()) / available_weight
     if score >= verified_min_score:
-        return result(VERIFIED, REASON_SCORE_PASSED, score, available_weight, used)
-    return result(UNVERIFIED, REASON_SCORE_BELOW_THRESHOLD, score, available_weight, used)
+        return result(VERIFIED, REASON_SCORE_PASSED, score)
+    return result(UNVERIFIED, REASON_SCORE_BELOW_THRESHOLD, score)
 
 
 def _unit_free_seconds(value):
