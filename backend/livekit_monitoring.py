@@ -52,9 +52,9 @@ ENROLLMENT_FRAME_ASPECT = 4.0 / 3.0
 # No valid observation for this long means the deviation is stale.
 DEVIATION_STALE_AFTER_SECONDS = 3.0
 
-DEVIATION_ID_MISMATCH = "ID_MISMATCH"
-DEVIATION_NO_BASELINE = "NO_BASELINE"
-DEVIATION_BASELINE_PROVISIONAL = "BASELINE_PROVISIONAL"
+DEVIATION_ID_MISMATCH = verification_fusion.REASON_ID_MISMATCH
+DEVIATION_NO_BASELINE = verification_fusion.REASON_NO_BASELINE
+DEVIATION_BASELINE_PROVISIONAL = verification_fusion.REASON_BASELINE_PROVISIONAL
 DEVIATION_STALE_FRAMES = "STALE_FRAMES"
 DEVIATION_INSUFFICIENT_WINDOW = "INSUFFICIENT_WINDOW"
 
@@ -705,6 +705,7 @@ class ParticipantPipeline:
             deviation = _finite(self.last_assessed_risk.get("risk"))
             if deviation is not None and 0.0 <= deviation <= 1.0:
                 behavioral = 1.0 - deviation
+        deviation_reason, _details = self.deviation_reason()
         fused = verification_fusion.fuse_verification(
             (self.member or {}).get("identity_verification_status"),
             {
@@ -717,6 +718,11 @@ class ParticipantPipeline:
                 None
                 if self.track_started_monotonic is None
                 else now - self.track_started_monotonic
+            ),
+            baseline_unavailable_reason=(
+                deviation_reason
+                if deviation_reason in verification_fusion.BASELINE_UNAVAILABLE_REASONS
+                else None
             ),
         )
         if fused["status"] != self._logged_verification:

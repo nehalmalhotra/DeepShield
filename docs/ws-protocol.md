@@ -307,15 +307,18 @@ users:
 | Field | Type | Values |
 |---|---|---|
 | `status` | string | `"checking"`, `"verified"`, `"unverified"` |
-| `reason` | string | `"identity_not_verified"`, `"verification_window_open"`, `"insufficient_signals"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
+| `reason` | string | `"identity_not_verified"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
 
 Identity verification is a gate (not verified → `unverified`, no score is
 computed). Otherwise the server takes a weighted mean over the signals that
 are available (behavioral consistency weighted highest, GenConViT advisory),
 renormalizing the weights over what is present and never substituting a
-value for a missing signal. It stays `checking` until the verification window
-(15 s of the current camera track) has elapsed and enough signal weight is
-available. Weights and thresholds are in `backend/verification_fusion.py`.
+value for a missing signal. `checking` covers only the verification window
+(15 s of the current camera track) and, after it, a temporary shortfall of
+valid data while a behavioral baseline exists (`insufficient_signals`). Once
+the window has elapsed, a participant without a usable baseline is
+`unverified` with the reason `ID_MISMATCH`, `NO_BASELINE` or
+`BASELINE_PROVISIONAL`. Weights and thresholds are in `backend/verification_fusion.py`.
 The score, weights and per-signal values are never sent.
 
 ```json

@@ -190,3 +190,71 @@ def test_pipeline_fuses_a_recent_assessment_after_the_window(caplog):
             await service.close()
 
     asyncio.run(run())
+
+
+# ── CHECKING must end ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("reason", ["ID_MISMATCH", "NO_BASELINE", "BASELINE_PROVISIONAL"])
+def test_no_usable_baseline_is_unverified_once_the_window_closes(reason):
+    after = _fuse(signals={"behavioral": None, "genconvit": 0.99}, baseline_unavailable_reason=reason)
+    during = _fuse(
+        signals={"behavioral": None, "genconvit": 0.99},
+        elapsed=5.0,
+        baseline_unavailable_reason=reason,
+    )
+
+    assert after["status"] == "unverified"
+    assert after["reason"] == reason
+    assert after["score"] is None
+    assert during["status"] == "checking"
+    assert during["reason"] == "verification_window_open"
+
+
+def test_identity_gate_still_comes_first():
+    result = _fuse(identity="incomplete", baseline_unavailable_reason="NO_BASELINE")
+    assert result["reason"] == "identity_not_verified"
+
+
+def test_checking_after_the_window_only_for_a_shortfall_with_a_baseline():
+    result = _fuse(signals={"behavioral": None, "genconvit": None})
+    assert result["status"] == "checking"
+    assert result["reason"] == "insufficient_signals"
+
+
+@pytest.mark.parametrize(
+    "baseline_status, user_found, expected",
+    [
+        ("provisional", True, "BASELINE_PROVISIONAL"),
+        ("missing", True, "NO_BASELINE"),
+        ("missing", False, "ID_MISMATCH"),
+    ],
+)
+def test_pipeline_ends_checking_without_a_usable_baseline(baseline_status, user_found, expected):
+    async def run():
+        room_id = _room_with_members(("member-a", "Alice"))
+        service = monitoring.LiveKitMonitoringService()
+        try:
+            pipeline = monitoring.ParticipantPipeline(
+                monitoring.RoomMonitor(service, room_id),
+                "member-a",
+                rooms.get_room(room_id)["members"]["member-a"],
+                baseline_status,
+                {"status": "unavailable", "snapshot": None, "reason_codes": []},
+                user_found=user_found,
+            )
+            pipeline.track_started_monotonic = monitoring.time.monotonic() - 3.0
+            assert pipeline.summary()["verification_result"]["status"] == "checking"
+
+            pipeline.track_started_monotonic = monitoring.time.monotonic() - 20.0
+            summary = pipeline.summary()
+            assert summary["verification_result"] == {
+                "status": "unverified",
+                "reason": expected,
+            }
+            # The sanitizer accepts the new reasons.
+            sanitized = monitoring._sanitize_summary(summary, room_id, "member-a")
+            assert sanitized["verification_result"]["reason"] == expected
+        finally:
+            await service.close()
+
+    asyncio.run(run())

@@ -9,8 +9,11 @@ Rules:
 - The score is a weighted mean over the signals that are AVAILABLE, with the
   weights renormalized over what is present. A missing signal is never
   substituted with 0 or 1.
-- CHECKING until the verification window has elapsed and the available
-  weight reaches FUSION_MIN_AVAILABLE_WEIGHT.
+- CHECKING only while the verification window is open, or while a
+  baseline exists but valid data is temporarily short.
+- After the window, a participant with no usable baseline (ID_MISMATCH,
+  NO_BASELINE, BASELINE_PROVISIONAL) is UNVERIFIED with that reason: no
+  amount of waiting can produce a behavioral comparison for them.
 
 Each signal is a consistency value in [0, 1] where 1 means "consistent with
 a genuine, enrolled participant". The score never leaves the server.
@@ -67,7 +70,17 @@ REASON_WINDOW_OPEN = "verification_window_open"
 REASON_INSUFFICIENT_SIGNALS = "insufficient_signals"
 REASON_SCORE_PASSED = "fused_score_passed"
 REASON_SCORE_BELOW_THRESHOLD = "fused_score_below_threshold"
+# Same codes as the deviation reasons in livekit_monitoring.py.
+REASON_ID_MISMATCH = "ID_MISMATCH"
+REASON_NO_BASELINE = "NO_BASELINE"
+REASON_BASELINE_PROVISIONAL = "BASELINE_PROVISIONAL"
+BASELINE_UNAVAILABLE_REASONS = frozenset({
+    REASON_ID_MISMATCH,
+    REASON_NO_BASELINE,
+    REASON_BASELINE_PROVISIONAL,
+})
 REASONS = frozenset({
+    *BASELINE_UNAVAILABLE_REASONS,
     REASON_IDENTITY_NOT_VERIFIED,
     REASON_WINDOW_OPEN,
     REASON_INSUFFICIENT_SIGNALS,
@@ -91,6 +104,7 @@ def fuse_verification(
     signals,
     window_elapsed_seconds,
     *,
+    baseline_unavailable_reason=None,
     weights=None,
     min_available_weight=None,
     verified_min_score=None,
@@ -99,7 +113,9 @@ def fuse_verification(
     """Return {"status", "reason", "score", "available_weight", "signals_used"}.
 
     ``signals`` maps a signal name to its consistency in [0, 1], or None when
-    the signal is unavailable. ``score`` is None unless one was computed.
+    the signal is unavailable. ``baseline_unavailable_reason`` is one of
+    BASELINE_UNAVAILABLE_REASONS when the participant has no usable
+    behavioral baseline. ``score`` is None unless one was computed.
     """
     weights = FUSION_WEIGHTS if weights is None else weights
     min_available_weight = (
@@ -138,6 +154,10 @@ def fuse_verification(
     elapsed = _unit_free_seconds(window_elapsed_seconds)
     if elapsed is None or elapsed < window_seconds:
         return result(CHECKING, REASON_WINDOW_OPEN, None, available_weight, used)
+    if baseline_unavailable_reason in BASELINE_UNAVAILABLE_REASONS:
+        return result(
+            UNVERIFIED, baseline_unavailable_reason, None, available_weight, used
+        )
     if available_weight <= 0 or available_weight < min_available_weight:
         return result(CHECKING, REASON_INSUFFICIENT_SIGNALS, None, available_weight, used)
 
