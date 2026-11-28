@@ -637,3 +637,35 @@ def test_analysis_failure_is_logged_and_reported_as_unavailable(monkeypatch, cap
 
     asyncio.run(run())
     assert "LiveKit frame analysis failed" in caplog.text
+
+
+def test_monitor_bot_token_is_hidden_and_cannot_publish(monkeypatch):
+    import jwt
+
+    monkeypatch.setattr(
+        monitoring,
+        "settings",
+        SimpleNamespace(
+            livekit_url="ws://127.0.0.1:7880",
+            livekit_api_key="devkey",
+            livekit_api_secret="a" * 32,
+        ),
+    )
+    service = monitoring.LiveKitMonitoringService()
+    identity = f"{monitoring.MONITOR_IDENTITY_PREFIX}ROOM42"
+
+    claims = jwt.decode(
+        service.worker_token("ROOM42", identity),
+        options={"verify_signature": False},
+        algorithms=["HS256"],
+    )
+    grants = claims["video"]
+
+    assert claims["sub"] == identity
+    assert grants["room"] == "ROOM42"
+    assert grants["roomJoin"] is True
+    assert grants["hidden"] is True
+    assert grants.get("canPublish", False) is False
+    assert grants.get("canPublishData", False) is False
+    assert grants["canSubscribe"] is True
+    asyncio.run(service.close())

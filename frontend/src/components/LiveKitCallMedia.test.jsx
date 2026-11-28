@@ -94,6 +94,32 @@ describe("LiveKitCallMedia", () => {
     });
   });
 
+  it("never renders a tile for the server-side monitoring bot", async () => {
+    const localParticipant = { identity: "member-local", isLocal: true, name: "Local" };
+    const monitorBot = {
+      identity: "deepshield-monitor-AB12CD",
+      isLocal: false,
+      name: "DeepShield monitoring",
+    };
+    mocks.participants = [localParticipant, monitorBot];
+    mocks.tracks = [{ participant: localParticipant, publication: {}, source: "camera" }];
+
+    const { container } = render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[{ member_id: "member-local", name: "Alice" }]}
+        onError={vi.fn()}
+        onRoomReady={vi.fn()}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Alice (you)")).toBeTruthy();
+    expect(screen.queryByText("DeepShield monitoring")).toBeNull();
+    expect(screen.queryByText("Camera off")).toBeNull();
+    expect(container.querySelectorAll(".cr-media-tile")).toHaveLength(1);
+  });
+
   it("shows a disconnected state and releases its room reference on unmount", async () => {
     mocks.connectionState = "disconnected";
     const onRoomReady = vi.fn();

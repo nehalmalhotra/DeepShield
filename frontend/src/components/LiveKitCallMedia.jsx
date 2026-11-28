@@ -12,11 +12,12 @@ import {
 } from "@livekit/components-react";
 import { ConnectionState, Track } from "livekit-client";
 import { callHeaders } from "../utils/callApi";
+import { callParticipants } from "../utils/livekitParticipants";
 
 function MediaRoom({ members, onError, onRoomReady, onMonitorVideoElement }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
-  const participants = useParticipants();
+  const participants = callParticipants(useParticipants());
   const cameraTracks = useTracks([Track.Source.Camera], { onlySubscribed: true });
   const {
     cameraTrack,

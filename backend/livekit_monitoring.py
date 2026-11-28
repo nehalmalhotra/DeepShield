@@ -1189,6 +1189,9 @@ class LiveKitMonitoringService:
                     can_publish=False,
                     can_subscribe=True,
                     can_publish_data=False,
+                    # Invisible to other participants: the bot is not a call
+                    # member and must not appear in anyone's participant list.
+                    hidden=True,
                 )
             )
             .to_jwt()
