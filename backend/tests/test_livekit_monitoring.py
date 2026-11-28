@@ -372,8 +372,8 @@ def test_actual_sdk_frame_runs_landmark_feature_and_established_baseline_path(mo
     monkeypatch.setattr(
         monitoring,
         "assess_live_behaviour",
-        lambda baseline, live, quality: (
-            comparison_calls.append((baseline, live, quality))
+        lambda baseline, live, quality, **kwargs: (
+            comparison_calls.append((baseline, live, quality, kwargs))
             or {
                 "status": "low_risk",
                 "risk": 0.1,

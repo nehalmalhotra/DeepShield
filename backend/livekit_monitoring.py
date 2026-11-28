@@ -38,6 +38,64 @@ TRACK_FRAME_TIMEOUT_SECONDS = 5.0
 MAX_ANALYSIS_WIDTH = 640
 MONITOR_IDENTITY_PREFIX = "deepshield-monitor-"
 
+# Blinks cannot be measured on this path: frames are analysed every
+# ANALYSIS_INTERVAL_SECONDS (0.2 s) while the eyes-closed part of a blink lasts
+# roughly 50-100 ms, so most blinks are never sampled and the rate reads
+# 0/min. Blink features are excluded from live deviation (not compared as 0).
+LIVE_EXCLUDED_BEHAVIORAL_FEATURES = (
+    "blink.frequency_per_minute",
+    "blink.duration_ms",
+    "blink.inter_blink_interval_ms",
+)
+# Enrollment frames are 640x480 (frontend VerificationPage getUserMedia);
+# LiveKit publishes the camera at 16:9. Landmarks are normalized per axis, so
+# EAR, MAR and roll scale with width/height; live landmarks are rescaled to the
+# enrollment geometry so they are comparable with the stored baseline.
+ENROLLMENT_FRAME_ASPECT = 4.0 / 3.0
+# No valid observation for this long means the deviation is stale.
+DEVIATION_STALE_AFTER_SECONDS = 3.0
+
+DEVIATION_ID_MISMATCH = "ID_MISMATCH"
+DEVIATION_NO_BASELINE = "NO_BASELINE"
+DEVIATION_BASELINE_PROVISIONAL = "BASELINE_PROVISIONAL"
+DEVIATION_STALE_FRAMES = "STALE_FRAMES"
+DEVIATION_INSUFFICIENT_WINDOW = "INSUFFICIENT_WINDOW"
+
+
+def deviation_unavailable_reason(
+    *,
+    user_found,
+    baseline_status,
+    baseline_reason_codes,
+    last_valid_age_seconds,
+    risk,
+    track_status,
+    quality_reasons=(),
+):
+    """Return (reason_code, detail_codes) explaining a missing deviation.
+
+    reason_code is None when a deviation value is available. Checks run in
+    precondition order, so the first unmet precondition is reported.
+    """
+    if not user_found:
+        return DEVIATION_ID_MISMATCH, ["no_user_record_for_identity"]
+    if baseline_status in {"missing", "unavailable"}:
+        return DEVIATION_NO_BASELINE, list(baseline_reason_codes or [])
+    if baseline_status == "provisional":
+        return DEVIATION_BASELINE_PROVISIONAL, list(baseline_reason_codes or [])
+    if (
+        last_valid_age_seconds is None
+        or last_valid_age_seconds > DEVIATION_STALE_AFTER_SECONDS
+    ):
+        return DEVIATION_STALE_FRAMES, [track_status, *quality_reasons]
+    if not isinstance(risk, dict) or risk.get("status") not in {
+        "low_risk",
+        "elevated_risk",
+    }:
+        details = list(risk.get("reason_codes") or []) if isinstance(risk, dict) else []
+        return DEVIATION_INSUFFICIENT_WINDOW, details or ["no_assessment_yet"]
+    return None, []
+
 
 class LiveKitMonitoringUnavailable(RuntimeError):
     pass
@@ -334,6 +392,38 @@ def _baseline_for_risk(baseline_load):
     }
 
 
+def _landmarks_in_enrollment_aspect(landmarks, width, height):
+    """Rescale normalized x so x/y ratios match a 4:3 enrollment frame.
+
+    Scales about the face's mean x so the face stays in place in the frame.
+    Yaw, pitch and gaze are per-axis ratios and are unaffected.
+    """
+    if not landmarks or width < 1 or height < 1:
+        return landmarks
+    scale = (width / height) / ENROLLMENT_FRAME_ASPECT
+    if abs(scale - 1.0) < 1e-3:
+        return landmarks
+    center_x = sum(point.x for point in landmarks) / len(landmarks)
+    return [
+        point._replace(x=center_x + (point.x - center_x) * scale)
+        for point in landmarks
+    ]
+
+
+def _windowed_quality(quality):
+    """Quality counts over the rolling window, for the ratio gates."""
+    windowed = dict(quality or {})
+    for key, window_key in (
+        ("total_received_frames", "window_received_frames"),
+        ("valid_frames", "window_valid_frames"),
+        ("invalid_frames", "window_invalid_frames"),
+        ("duplicate_frames", "window_duplicate_frames"),
+    ):
+        if window_key in windowed:
+            windowed[key] = windowed[window_key]
+    return windowed
+
+
 def _frame_to_bgr(video_frame):
     width = int(video_frame.width)
     height = int(video_frame.height)
@@ -412,9 +502,16 @@ def process_livekit_video_frame(
         )
 
     usable_landmarks = landmarks if face_count == 1 else None
+    feature_landmarks = (
+        _landmarks_in_enrollment_aspect(
+            usable_landmarks, frame.shape[1], frame.shape[0]
+        )
+        if usable_landmarks is not None
+        else None
+    )
     observation = sessions.process_live_behavioral_frame(
         behavioral_state,
-        usable_landmarks,
+        feature_landmarks,
         monotonic_timestamp_ms,
         frame_id=frame_id,
         frame_hash=frame_hash,
@@ -426,19 +523,19 @@ def process_livekit_video_frame(
     deepfake_landmarks = None
 
     if usable_landmarks is not None and observation.get("frame_quality_status") == "valid":
-        blink_frequency = snapshot["live_features"]["blink"][
-            "frequency_per_minute"
-        ]
         gaze_x, gaze_y = cv_engine.estimate_gaze(usable_landmarks)
+        head_pose = observation.get("head_pose") or {}
         measurements = {
             "ear": _finite(observation.get("ear")),
-            "blink_frequency_per_minute": (
-                _finite(blink_frequency[-1]) if blink_frequency else None
-            ),
+            # Not measurable at this sampling rate; see
+            # LIVE_EXCLUDED_BEHAVIORAL_FEATURES. Reported as absent, not 0.
+            "blink_frequency_per_minute": None,
             "mar": _finite(observation.get("mar")),
+            # yaw/pitch are unitless face-geometry proxies; roll is degrees.
             "head_pose": {
-                key: _finite(value)
-                for key, value in (observation.get("head_pose") or {}).items()
+                "yaw": _finite(head_pose.get("yaw")),
+                "pitch": _finite(head_pose.get("pitch")),
+                "roll": _finite(head_pose.get("roll_degrees")),
             },
             "gaze": {"x": _finite(gaze_x), "y": _finite(gaze_y)},
         }
@@ -447,7 +544,8 @@ def process_livekit_video_frame(
             risk = assess_live_behaviour(
                 baseline,
                 snapshot["live_features"],
-                snapshot["quality"],
+                _windowed_quality(snapshot["quality"]),
+                excluded_features=LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
             )
         if include_deepfake_input:
             deepfake_frame_bgr = frame
@@ -488,12 +586,27 @@ def _record_rejected_frame(
 
 
 class ParticipantPipeline:
-    def __init__(self, room_monitor, identity, member, baseline_status, baseline_load):
+    def __init__(
+        self,
+        room_monitor,
+        identity,
+        member,
+        baseline_status,
+        baseline_load,
+        user_found=True,
+        baseline_log_detail=None,
+    ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
         self.identity = identity
         self.baseline_status = baseline_status
         self.baseline_load = baseline_load
+        self.user_found = user_found
+        # Server-log-only context (e.g. why a baseline is still provisional);
+        # never sent to other participants.
+        self.baseline_log_detail = list(baseline_log_detail or [])
+        self.last_valid_monotonic = None
+        self._logged_deviation_reason = ()
         self.behavioral_state = {}
         self.track = None
         self.track_sid = None
@@ -530,23 +643,68 @@ class ParticipantPipeline:
         )
         result["behavioral_baseline_status"] = self.baseline_status
         result["live_features"] = self.latest_measurements or result["live_features"]
-        result["behavioral_deviation"] = (
-            self.latest_risk.get("risk")
-            if self.latest_risk and self.latest_risk.get("status")
-            in {"low_risk", "elevated_risk"}
-            else None
-        )
-        if self.latest_risk is not None:
+        reason, details = self.deviation_reason()
+        risk = self.latest_risk if isinstance(self.latest_risk, dict) else {}
+        if reason is None:
+            result["behavioral_deviation"] = risk.get("risk")
             result["behavioral_risk"] = {
-                "status": self.latest_risk.get("status", "insufficient"),
+                "status": risk.get("status"),
                 "value": result["behavioral_deviation"],
-                "coverage": _finite(self.latest_risk.get("coverage")) or 0.0,
-                "reason_codes": list(self.latest_risk.get("reason_codes") or []),
+                "coverage": _finite(risk.get("coverage")) or 0.0,
+                "reason_codes": list(risk.get("reason_codes") or []),
             }
+        else:
+            result["behavioral_deviation"] = None
+            result["behavioral_risk"] = {
+                "status": "insufficient",
+                "value": None,
+                "coverage": _finite(risk.get("coverage")) or 0.0,
+                # The explicit reason code always comes first.
+                "reason_codes": [reason, *details],
+            }
+        self._log_deviation_reason(reason, details)
         result["signal_quality"] = dict(self.latest_signal_quality)
         result["last_processed_frame_at"] = self.latest_frame_at
         result["last_valid_observation_at"] = self.last_valid_observation_at
         return result
+
+    def deviation_reason(self):
+        age = (
+            None
+            if self.last_valid_monotonic is None
+            else time.monotonic() - self.last_valid_monotonic
+        )
+        return deviation_unavailable_reason(
+            user_found=self.user_found,
+            baseline_status=self.baseline_status,
+            baseline_reason_codes=(self.baseline_load or {}).get("reason_codes"),
+            last_valid_age_seconds=age,
+            risk=self.latest_risk,
+            track_status=self.video_track_status,
+            quality_reasons=tuple(self.latest_signal_quality.get("reasons") or ()),
+        )
+
+    def _log_deviation_reason(self, reason, details):
+        key = (reason,)
+        if key == self._logged_deviation_reason:
+            return
+        self._logged_deviation_reason = key
+        if reason is None:
+            logger.warning(
+                "Behavioral deviation available room=%s participant=%s.",
+                self.room_id,
+                self.identity,
+            )
+            return
+        logger.warning(
+            "Behavioral deviation unavailable room=%s participant=%s "
+            "reason=%s details=%s baseline_detail=%s.",
+            self.room_id,
+            self.identity,
+            reason,
+            details,
+            self.baseline_log_detail,
+        )
 
     async def start_track(self, track):
         if self.track_sid == track.sid and self.stream_task is not None:
@@ -583,6 +741,7 @@ class ParticipantPipeline:
         self.stream_task = None
         self.track = None
         self.track_sid = None
+        self.last_valid_monotonic = None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -768,6 +927,7 @@ class ParticipantPipeline:
                 if result.get("valid"):
                     self.latest_measurements = result["measurements"]
                     self.last_valid_observation_at = self.latest_frame_at
+                    self.last_valid_monotonic = now
                     self.latest_signal_quality = {
                         "status": "good",
                         "valid_frames": quality.get("valid_frames", 0),
@@ -950,12 +1110,29 @@ class RoomMonitor:
                 identity,
             )
             baseline_status = "unavailable"
-            baseline_load = {"status": "unavailable", "snapshot": None}
+            baseline_load = {
+                "status": "unavailable",
+                "snapshot": None,
+                "reason_codes": ["baseline_lookup_failed"],
+            }
+            user_found = True
+            baseline_log_detail = []
         else:
-            profile = user.get("behavioral_profile") if isinstance(user, dict) else None
+            user_found = isinstance(user, dict)
+            profile = user.get("behavioral_profile") if user_found else None
             baseline_status, baseline_load = _profile_baseline(profile)
             if user is None:
                 baseline_status = "missing"
+            nested = profile.get("baseline") if isinstance(profile, dict) else None
+            baseline_log_detail = [
+                str(reason)[:64]
+                for reason in (
+                    nested.get("establishment_reasons")
+                    if isinstance(nested, dict)
+                    and isinstance(nested.get("establishment_reasons"), list)
+                    else []
+                )[:8]
+            ]
 
         pipeline = ParticipantPipeline(
             self,
@@ -963,6 +1140,8 @@ class RoomMonitor:
             member,
             baseline_status,
             baseline_load,
+            user_found=user_found,
+            baseline_log_detail=baseline_log_detail,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())

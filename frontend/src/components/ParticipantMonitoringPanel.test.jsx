@@ -130,6 +130,59 @@ describe("ParticipantMonitoringPanel", () => {
     expect(card.queryByText("0.950")).toBeNull();
   });
 
+  it("labels yaw/pitch as unitless proxies and only roll in degrees", () => {
+    render(
+      <ParticipantMonitoringPanel
+        members={[member]}
+        monitoring={{
+          "member-a": summary({
+            live_features: {
+              ear: 0.31,
+              blink_frequency_per_minute: null,
+              mar: 0.18,
+              head_pose: { yaw: 0.021, pitch: 0.104, roll: 1.5 },
+              gaze: { x: 0.1, y: -0.2 },
+            },
+          }),
+        }}
+        roomId="room-1"
+        now={now}
+      />,
+    );
+
+    const card = within(screen.getByTestId("monitoring-member-a"));
+    expect(card.getByText("yaw proxy: 0.021, pitch proxy: 0.104, roll: 1.5°")).toBeTruthy();
+    expect(card.getByText("Not measured (live sampling too slow for blinks)")).toBeTruthy();
+  });
+
+  it("shows the deviation reason code and judges freshness on the viewer clock", () => {
+    render(
+      <ParticipantMonitoringPanel
+        members={[member]}
+        monitoring={{
+          "member-a": summary({
+            behavioral_deviation: null,
+            behavioral_risk: {
+              status: "insufficient",
+              reason_codes: ["BASELINE_PROVISIONAL", "provisional_profile"],
+            },
+            signal_quality: { status: "insufficient_data", reasons: ["face_not_found"] },
+            // Server clock 3 s ahead of this laptop: age would be negative.
+            last_processed_frame_at: "2025-01-01T00:00:13.000Z",
+            client_frame_seen_at: now - 1000,
+          }),
+        }}
+        roomId="room-1"
+        now={now}
+      />,
+    );
+
+    const card = within(screen.getByTestId("monitoring-member-a"));
+    expect(card.getByText("BASELINE_PROVISIONAL, provisional_profile")).toBeTruthy();
+    expect(card.getByText("face_not_found")).toBeTruthy();
+    expect(card.getByText("2025-01-01T00:00:13.000Z (FRESH)")).toBeTruthy();
+  });
+
   it("shows provisional baselines and insufficient evidence without fabricated values", () => {
     render(
       <ParticipantMonitoringPanel

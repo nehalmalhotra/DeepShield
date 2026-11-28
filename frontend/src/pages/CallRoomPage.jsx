@@ -313,10 +313,31 @@ export default function CallRoomPage() {
       ) {
         return;
       }
-      setMonitoringByParticipant(prev => ({
-        ...prev,
-        [candidate.participant_identity]: candidate,
-      }));
+      setMonitoringByParticipant(prev => {
+        // Freshness is judged on this laptop's clock: record when each server
+        // timestamp value was first seen here (server and viewer clocks differ).
+        const previous = prev[candidate.participant_identity];
+        const seenAt = Date.now();
+        const firstSeen = (value, previousValue, previousSeenAt) => (
+          !value ? null : value === previousValue ? previousSeenAt : seenAt
+        );
+        return {
+          ...prev,
+          [candidate.participant_identity]: {
+            ...candidate,
+            client_frame_seen_at: firstSeen(
+              candidate.last_processed_frame_at,
+              previous?.last_processed_frame_at,
+              previous?.client_frame_seen_at,
+            ),
+            client_model_observation_seen_at: firstSeen(
+              candidate.visual_deepfake_detection?.last_observation_at,
+              previous?.visual_deepfake_detection?.last_observation_at,
+              previous?.client_model_observation_seen_at,
+            ),
+          },
+        };
+      });
     };
 
     /* ── Every message type in the schema ── */

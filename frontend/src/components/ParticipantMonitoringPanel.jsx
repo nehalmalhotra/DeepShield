@@ -6,12 +6,47 @@ function formatValue(value, digits = 3) {
     : "UNAVAILABLE";
 }
 
+// yaw/pitch are unitless face-geometry proxies (nose offset / face size), not
+// angles; only roll is in degrees.
+const HEAD_POSE_FORMAT = {
+  yaw: value => `yaw proxy: ${value.toFixed(3)}`,
+  pitch: value => `pitch proxy: ${value.toFixed(3)}`,
+  roll: value => `roll: ${value.toFixed(1)}°`,
+};
+
 function formatHeadPose(headPose) {
   if (!headPose || typeof headPose !== "object") return "UNAVAILABLE";
-  const values = ["yaw", "pitch", "roll"]
+  const values = Object.keys(HEAD_POSE_FORMAT)
     .filter(key => typeof headPose[key] === "number" && Number.isFinite(headPose[key]))
-    .map(key => `${key}: ${headPose[key].toFixed(1)}°`);
+    .map(key => HEAD_POSE_FORMAT[key](headPose[key]));
   return values.length ? values.join(", ") : "UNAVAILABLE";
+}
+
+function formatBlinkFrequency(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toFixed(1)
+    : "Not measured (live sampling too slow for blinks)";
+}
+
+function formatReasons(reasons) {
+  return Array.isArray(reasons) && reasons.length ? reasons.join(", ") : "—";
+}
+
+/*
+ * Freshness on the viewer's own clock. Comparing the server's wall-clock
+ * timestamp with this laptop's Date.now() breaks across machines: a few ms
+ * of skew makes the age negative and everything reads STALE. CallRoomPage
+ * stamps when a timestamp value was first seen here; that is used when
+ * present, the server time only as a fallback.
+ */
+function isFresh(seenAt, serverTimestamp, now, maxAgeMs) {
+  const reference = typeof seenAt === "number" && Number.isFinite(seenAt)
+    ? seenAt
+    : serverTimestamp ? Date.parse(serverTimestamp) : NaN;
+  if (!Number.isFinite(reference)) return false;
+  if (now <= 0) return true;
+  const ageMs = now - reference;
+  return ageMs >= 0 && ageMs <= maxAgeMs;
 }
 
 function monitoringState(summary, fresh) {
@@ -71,25 +106,21 @@ function deepfakeModelAvailability(deepfake) {
 function ParticipantCard({ member, summary, now }) {
   const identity = member.member_id;
   const timestamp = summary?.last_processed_frame_at;
-  const parsedTimestamp = timestamp ? Date.parse(timestamp) : NaN;
-  const ageMs = Number.isFinite(parsedTimestamp) ? now - parsedTimestamp : Infinity;
-  const fresh = Number.isFinite(parsedTimestamp)
-    && (now <= 0 || (ageMs >= 0 && ageMs <= 5000));
+  const fresh = isFresh(summary?.client_frame_seen_at, timestamp, now, 5000);
   const features = summary?.live_features || {};
   const quality = summary?.signal_quality;
   const risk = summary?.behavioral_risk;
   const deepfake = summary?.visual_deepfake_detection;
   const deepfakeStatus = deepfakeStatusLabel(deepfake?.status);
   const deepfakeTimestamp = deepfake?.last_observation_at;
-  const parsedDeepfakeTimestamp = deepfakeTimestamp
-    ? Date.parse(deepfakeTimestamp)
-    : NaN;
-  const deepfakeAgeMs = Number.isFinite(parsedDeepfakeTimestamp)
-    ? now - parsedDeepfakeTimestamp
-    : Infinity;
-  const deepfakeFresh = Number.isFinite(parsedDeepfakeTimestamp)
-    && deepfakeAgeMs >= 0
-    && deepfakeAgeMs <= (deepfake?.maximum_age_seconds || 30) * 1000;
+  // Unlike frames, a model observation is never assumed fresh before the
+  // panel clock has started.
+  const deepfakeFresh = now > 0 && isFresh(
+    summary?.client_model_observation_seen_at,
+    deepfakeTimestamp,
+    now,
+    (deepfake?.maximum_age_seconds || 30) * 1000,
+  );
 
   return (
     <article className="cp-card" data-testid={`monitoring-${identity}`}>
@@ -110,7 +141,7 @@ function ParticipantCard({ member, summary, now }) {
         <dt>Live EAR</dt>
         <dd>{formatValue(features.ear)}</dd>
         <dt>Blink frequency (per minute)</dt>
-        <dd>{formatValue(features.blink_frequency_per_minute, 1)}</dd>
+        <dd>{formatBlinkFrequency(features.blink_frequency_per_minute)}</dd>
         <dt>Live MAR</dt>
         <dd>{formatValue(features.mar)}</dd>
         <dt>Head pose</dt>
@@ -127,8 +158,12 @@ function ParticipantCard({ member, summary, now }) {
               ? "UNAVAILABLE"
               : "Insufficient data"}
         </dd>
+        <dt>Signal quality reasons</dt>
+        <dd>{formatReasons(quality?.reasons)}</dd>
         <dt>Behavioral risk</dt>
         <dd>{riskLabel(risk)}</dd>
+        <dt>Deviation reason codes</dt>
+        <dd>{formatReasons(risk?.reason_codes)}</dd>
         <dt>Visual deepfake detection</dt>
         <dd>{deepfakeStatus}</dd>
         <dt>GenConViT model availability</dt>

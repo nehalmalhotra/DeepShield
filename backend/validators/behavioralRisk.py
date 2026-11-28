@@ -263,8 +263,26 @@ def _blink_comparison(baseline_summary, live_values, live_completed_count, name)
     return _positive_scalar_comparison(baseline_summary, live_values, name)
 
 
-def assess_live_behaviour(baseline, live_features, quality):
-    """Purely assess derived live features against an established baseline."""
+SUPPORTED_LIVE_FEATURES = (
+    "eye.normalized_ear",
+    "mouth.mar",
+    "head_movement.yaw_proxy",
+    "head_movement.pitch_proxy",
+    "head_movement.roll_degrees",
+    "blink.duration_ms",
+    "blink.inter_blink_interval_ms",
+    "blink.frequency_per_minute",
+)
+
+
+def assess_live_behaviour(baseline, live_features, quality, excluded_features=None):
+    """Purely assess derived live features against an established baseline.
+
+    ``excluded_features`` names features (from SUPPORTED_LIVE_FEATURES) the
+    caller cannot measure reliably; they are neither compared nor counted in
+    the coverage denominator, so they cannot lower coverage or add deviation.
+    """
+    excluded = frozenset(excluded_features or ()) & frozenset(SUPPORTED_LIVE_FEATURES)
     profile_errors = _validate_profile(baseline)
     quality_meta = _quality_metadata(quality)
     if profile_errors:
@@ -351,6 +369,8 @@ def assess_live_behaviour(baseline, live_features, quality):
     ])
 
     for key, baseline_summary, live_values, method, name in comparisons:
+        if key in excluded:
+            continue
         if baseline_summary is None:
             missing_features.append(key)
             continue
@@ -402,7 +422,9 @@ def assess_live_behaviour(baseline, live_features, quality):
     else:
         frequency_baseline_values = []
 
-    if frequency_baseline_values:
+    if "blink.frequency_per_minute" in excluded:
+        pass
+    elif frequency_baseline_values:
         if len(frequency_live) < 2:
             missing_features.append("blink.frequency_per_minute")
             details["blink.frequency_per_minute"] = {
@@ -436,9 +458,10 @@ def assess_live_behaviour(baseline, live_features, quality):
         missing_features.append("blink.frequency_per_minute")
 
     reasons = []
-    # Exactly the eight documented behavioural feature types supported by
-    # this module. Feature-specific absence is reported separately.
-    baseline_feature_count = 8
+    # The eight documented behavioural feature types supported by this
+    # module, minus any the caller excluded. Feature-specific absence is
+    # reported separately.
+    baseline_feature_count = len(SUPPORTED_LIVE_FEATURES) - len(excluded)
     coverage = (
         len(usable_features) / baseline_feature_count
         if baseline_feature_count > 0

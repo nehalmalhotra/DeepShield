@@ -91,6 +91,10 @@ class LiveBehavioralAccumulator:
         self._blink_durations = deque()
         self._blink_intervals = deque()
         self._frequency_windows = {}
+        # (timestamp, outcome) for every timestamped frame, so quality ratios
+        # can be judged over the rolling window instead of since track start.
+        self._frame_outcomes = deque()
+        self._latest_outcome_timestamp = None
 
     def _remember(self, frame_id, frame_hash):
         if isinstance(frame_id, str) and frame_id:
@@ -111,6 +115,7 @@ class LiveBehavioralAccumulator:
 
     def _reject(self, timestamp, reason):
         self.invalid_frames += 1
+        self._record_outcome(timestamp, "invalid")
         self.rejection_reasons[reason] = (
             self.rejection_reasons.get(reason, 0) + 1
         )
@@ -130,6 +135,7 @@ class LiveBehavioralAccumulator:
 
     def _duplicate(self, timestamp, reason, frame_id, frame_hash):
         self.duplicate_frames += 1
+        self._record_outcome(timestamp, "duplicate")
         self.rejection_reasons[reason] = (
             self.rejection_reasons.get(reason, 0) + 1
         )
@@ -171,6 +177,36 @@ class LiveBehavioralAccumulator:
             )
         else:
             self.observation_duration_ms = 0.0
+
+    def _record_outcome(self, timestamp, outcome):
+        if timestamp is None or not math.isfinite(timestamp):
+            return
+        if (
+            self._latest_outcome_timestamp is None
+            or timestamp > self._latest_outcome_timestamp
+        ):
+            self._latest_outcome_timestamp = timestamp
+        self._frame_outcomes.append((timestamp, outcome))
+        self._expire_outcomes()
+
+    def _expire_outcomes(self):
+        if self._latest_outcome_timestamp is None:
+            return
+        cutoff = self._latest_outcome_timestamp - self.window_ms
+        while self._frame_outcomes and self._frame_outcomes[0][0] < cutoff:
+            self._frame_outcomes.popleft()
+
+    def _window_counts(self):
+        self._expire_outcomes()
+        counts = {"valid": 0, "invalid": 0, "duplicate": 0}
+        for _timestamp, outcome in self._frame_outcomes:
+            counts[outcome] += 1
+        return {
+            "window_received_frames": len(self._frame_outcomes),
+            "window_valid_frames": counts["valid"],
+            "window_invalid_frames": counts["invalid"],
+            "window_duplicate_frames": counts["duplicate"],
+        }
 
     @staticmethod
     def _append(values, timestamp, value):
@@ -267,6 +303,7 @@ class LiveBehavioralAccumulator:
 
             if not quality["valid"]:
                 self.invalid_frames += 1
+                self._record_outcome(timestamp, "invalid")
                 for reason in quality["reasons"]:
                     self.rejection_reasons[str(reason)] = (
                         self.rejection_reasons.get(str(reason), 0) + 1
@@ -286,6 +323,7 @@ class LiveBehavioralAccumulator:
 
             previous_timestamp = self.last_accepted_monotonic_timestamp_ms
             self.valid_frames += 1
+            self._record_outcome(timestamp, "valid")
             self.last_accepted_monotonic_timestamp_ms = timestamp
             if previous_timestamp is not None:
                 delta = timestamp - previous_timestamp
@@ -381,6 +419,7 @@ class LiveBehavioralAccumulator:
                 "frame_quality_rejection_reasons": dict(
                     self.rejection_reasons
                 ),
+                **self._window_counts(),
             }
             live_features = {
                 "ear": ear,
