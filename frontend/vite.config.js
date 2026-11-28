@@ -1,24 +1,33 @@
 import { defineConfig } from "vite";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const certDir = fileURLToPath(new URL("../certs/", import.meta.url));
 import react from "@vitejs/plugin-react";
 
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
   server: {
+    host: true,
+    https: {
+   key: fs.readFileSync(certDir + "deepshield-key.pem"),
+  cert: fs.readFileSync(certDir + "deepshield.pem"),
+},
     port: 5173,
     proxy: {
       "/auth": {
-        target: "http://127.0.0.1:8000",
+        target: "https://127.0.0.1:8000",
         changeOrigin: true,
         secure: false,
       },
       "/profile": {
-        target: "http://127.0.0.1:8000",
+        target: "https://127.0.0.1:8000",
         changeOrigin: true,
         secure: false,
       },
       "/enroll": {
-        target: "http://127.0.0.1:8000",
+        target: "https://127.0.0.1:8000",
         changeOrigin: true,
         secure: false,
         configure(proxy, options) {
@@ -35,7 +44,7 @@ export default defineConfig({
       // ws: true so /call/monitor and /call/signal WebSockets are proxied
       // too, not just the REST routes under /call.
       "/call": {
-        target: "http://127.0.0.1:8000",
+        target: "https://127.0.0.1:8000",
         changeOrigin: true,
         secure: false,
         ws: true,

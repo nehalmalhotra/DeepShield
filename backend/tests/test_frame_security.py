@@ -166,7 +166,7 @@ def test_websocket_rejects_oversized_json_message(monkeypatch):
     assert exc_info.value.code == 1009
 
 
-def test_websocket_rejects_malformed_frame_without_scoring(monkeypatch):
+def test_websocket_rejects_client_frame_before_decoding_or_analysis(monkeypatch):
     token = "malformed-frame-test"
     main.CALL_TOKENS[token] = {
         "phone": "9000001235",
@@ -175,12 +175,24 @@ def test_websocket_rejects_malformed_frame_without_scoring(monkeypatch):
     }
     client = TestClient(main.app)
 
+    def unexpected_frame_processing(*_args, **_kwargs):
+        raise AssertionError("client frames must not enter monitoring analysis")
+
+    monkeypatch.setattr(main, "_decode_frame", unexpected_frame_processing)
+    monkeypatch.setattr(
+        main.sessions,
+        "process_live_behavioral_frame",
+        unexpected_frame_processing,
+    )
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["type"] == "status"
         websocket.send_json({"type": "frame", "frame": "not-an-image"})
         response = websocket.receive_json()
 
-    assert response == {"type": "error", "detail": "invalid_frame"}
+    assert response == {
+        "type": "error",
+        "detail": "client_frames_not_authoritative",
+    }
 
 
 def test_websocket_rejects_nonstandard_json_constant():
@@ -200,27 +212,34 @@ def test_websocket_rejects_nonstandard_json_constant():
     assert response == {"type": "error", "detail": "invalid_json"}
 
 
-def test_websocket_enforces_per_participant_frame_rate(monkeypatch):
+def test_websocket_rejects_repeated_client_frames_without_analysis(monkeypatch):
     token = "frame-rate-limit-test"
     main.CALL_TOKENS[token] = {
         "phone": "9000001237",
         "member_id": token,
         "created": main.time.time(),
     }
-    monkeypatch.setattr(main, "MAX_FRAMES_PER_TOKEN_PER_MINUTE", 1)
     client = TestClient(main.app)
 
+    def unexpected_frame_processing(*_args, **_kwargs):
+        raise AssertionError("client frames must not enter monitoring analysis")
+
+    monkeypatch.setattr(main, "_decode_frame", unexpected_frame_processing)
+    monkeypatch.setattr(
+        main.sessions,
+        "process_live_behavioral_frame",
+        unexpected_frame_processing,
+    )
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["type"] == "status"
         websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
-        assert websocket.receive_json()["type"] == "status"
+        first_response = websocket.receive_json()
         websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
-        response = websocket.receive_json()
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            websocket.receive_json()
+        second_response = websocket.receive_json()
 
-    assert response == {"type": "error", "detail": "frame_rate_limit_exceeded"}
-    assert exc_info.value.code == 1008
+    expected = {"type": "error", "detail": "client_frames_not_authoritative"}
+    assert first_response == expected
+    assert second_response == expected
 
 
 def test_http_frame_rate_is_limited_per_authenticated_user(monkeypatch):

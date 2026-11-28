@@ -1,10 +1,10 @@
-"""RED is terminal for a call token.
+"""A failed liveness challenge is terminal for a call token.
 
-Entering RED sends a last red status, tells the room, revokes the token and
-closes the monitor socket with 4403. The revoked token is then dead for the
+Liveness failure sends a failure status, tells the room, revokes the token and
+closes the monitor socket with 4403 without changing detector state. The revoked token is then dead for the
 monitor socket (4403 rather than 4401) and for the room REST routes (401).
-Recovery is a fresh /call/join-verify: a new gaze gate, a new token, a new
-tracker at green -- and re-joining the room the old token was in replaces
+Recovery is a fresh /call/join-verify: a new gaze gate and token with detector
+state unknown -- and re-joining the room the old token was in replaces
 that member's entry instead of adding a second one.
 """
 from datetime import datetime, timezone
@@ -18,7 +18,6 @@ import api.main as main
 import rooms
 import sessions
 from auth_jwt import issue_token
-from test_support import VALID_JPEG_DATA_URL
 
 PHONE = "9876543210"
 
@@ -37,6 +36,13 @@ def clear_state():
 @pytest.fixture()
 def client():
     return TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def choose_facial_challenge(monkeypatch):
+    monkeypatch.setattr(
+        main, "_select_live_challenge_prompt", lambda _session: "blink_smile",
+    )
 
 
 def _seed_enrolled_user(phone=PHONE, name="Alice", member_id="mid-red"):
@@ -67,7 +73,6 @@ def _seed_enrolled_user(phone=PHONE, name="Alice", member_id="mid-red"):
 
 def _call_token(token="red-test-token", phone=PHONE, name="Alice"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
         "member_id": "mid-red",
@@ -77,22 +82,32 @@ def _call_token(token="red-test-token", phone=PHONE, name="Alice"):
         "tracker": tracker,
         "challenge_prompt": None,
         "challenge_started_at": None,
+        "next_challenge_at": None,
+        "last_liveness_challenge_status": "passed",
         "revoked": False,
     }
     return token
 
 
-def _drive_to_red(client, token):
+def _drive_to_liveness_failure(client, token):
+    call_session = main.CALL_TOKENS[token]
+    if call_session.get("room_id") is None:
+        room_id = rooms.create_room()
+        rooms.join_room(room_id, call_session["member_id"], PHONE, call_session["name"])
+        call_session["room_id"] = room_id
+    call_session["next_challenge_at"] = main.time.time()
+
     websocket = client.websocket_connect(f"/call/monitor?token={token}")
     websocket.__enter__()
     try:
-        opening = websocket.receive_json()
-        if opening["type"] == "room_snapshot":
-            opening = websocket.receive_json()
-        assert opening["state"] == "green"
-
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.3})
-        assert websocket.receive_json()["state"] == "red"
+        assert websocket.receive_json()["type"] == "room_snapshot"
+        assert websocket.receive_json()["type"] == "monitoring_snapshot"
+        assert websocket.receive_json()["state"] == "unknown"
+        assert websocket.receive_json()["type"] == "challenge"
+        websocket.send_json({"type": "challenge_response", "frames": []})
+        failed = websocket.receive_json()
+        assert failed["state"] == "unknown"
+        assert failed["liveness_status"] == "failed"
 
         with pytest.raises(WebSocketDisconnect) as exc_info:
             websocket.receive_json()
@@ -107,7 +122,7 @@ def _drive_to_red(client, token):
 def test_red_closes_the_socket_with_4403_and_revokes_the_token(client):
     token = _call_token()
 
-    _drive_to_red(client, token)
+    _drive_to_liveness_failure(client, token)
 
     # The record is kept, flagged revoked, and no longer resolves.
     assert main.CALL_TOKENS[token]["revoked"] is True
@@ -117,7 +132,7 @@ def test_red_closes_the_socket_with_4403_and_revokes_the_token(client):
 
 def test_reconnecting_with_a_revoked_token_is_also_4403(client):
     token = _call_token()
-    _drive_to_red(client, token)
+    _drive_to_liveness_failure(client, token)
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect(f"/call/monitor?token={token}"):
@@ -132,7 +147,7 @@ def test_room_routes_treat_a_revoked_token_as_unauthorized(client):
         "/call/rooms", headers={"Authorization": f"Bearer {token}"},
     ).json()["room_id"]
 
-    _drive_to_red(client, token)
+    _drive_to_liveness_failure(client, token)
 
     headers = {"Authorization": f"Bearer {token}"}
     assert client.get(f"/call/rooms/{room_id}", headers=headers).status_code == 401
@@ -148,7 +163,7 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, m
         "/call/rooms", headers={"Authorization": f"Bearer {token}"},
     ).json()["room_id"]
 
-    _drive_to_red(client, token)
+    _drive_to_liveness_failure(client, token)
 
     # Recovery: a brand-new gaze gate + join-verify mints a fresh token.
     gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=2)
@@ -169,7 +184,7 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, m
     new_token = response.json()["call_token"]
 
     assert new_token != token
-    assert main.CALL_TOKENS[new_token]["tracker"].state == "green"
+    assert main.CALL_TOKENS[new_token]["tracker"].state == "unknown"
     # Same person: the new token resolves to the record's existing member_id.
     assert main.CALL_TOKENS[new_token]["member_id"] == "mid-red"
 

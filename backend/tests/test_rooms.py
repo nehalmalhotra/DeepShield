@@ -43,7 +43,7 @@ def test_joining_second_room_moves_member():
 def test_rejoining_the_same_room_replaces_the_entry_in_place():
     room_id = rooms.create_room()
     rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
-    rooms.ROOMS[room_id]["members"]["m-alice"]["state"] = "green"
+    rooms.ROOMS[room_id]["members"]["m-alice"]["state"] = "unknown"
 
     rooms.join_room(room_id, "m-alice", "9876543210", "Alice")
 
@@ -76,6 +76,8 @@ def test_snapshot_masks_phone():
         "member_id": "m-alice",
         "name": "Alice",
         "phone_masked": "******3210",
+        "identity_verification_status": "unavailable",
+        "gaze_verification_status": "unavailable",
         "state": "offline",
         "last_seen": members[0]["last_seen"],
     }]

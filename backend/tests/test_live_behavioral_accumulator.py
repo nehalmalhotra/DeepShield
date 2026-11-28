@@ -4,8 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 import sessions
-import api.main as main
+import livekit_monitoring as monitoring
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
+from livekit import rtc
 
 
 Point = namedtuple("Point", "x y z")
@@ -253,53 +254,42 @@ def test_insufficient_data_returns_empty_or_partial_snapshot():
     assert snapshot["quality"]["observation_duration_ms"] == 0.0
 
 
-def test_missing_behavioral_baseline_returns_insufficient_message():
-    call_session = {}
-
-    message = main._behavioral_risk_message(call_session)
-
-    assert message["type"] == "behavioral_risk"
-    assert message["status"] == "insufficient"
-    assert message["risk"] is None
-    assert "baseline_unavailable" in message["reason_codes"]
-
-
-def test_provisional_behavioral_baseline_returns_insufficient_message():
-    call_session = {
-        "behavioral_baseline": {
-            "status": "unavailable",
-            "snapshot": None,
-            "reason_codes": ["provisional_profile"],
-        },
-    }
-
-    message = main._behavioral_risk_message(call_session)
-
-    assert message["status"] == "insufficient"
-    assert message["reason_codes"] == ["provisional_profile"]
-
-
-def test_behavioral_assessment_exception_is_safe(monkeypatch):
-    call_session = {
-        "behavioral_baseline": {
-            "status": "available",
-            "snapshot": {
-                "profile_version": 1,
-                "baseline_version": 1,
-                "status": "established",
-                "features": {},
-                "consistency": {},
-            },
-        },
-    }
+@pytest.mark.parametrize(
+    ("profile", "expected_status"),
+    [(None, "missing"), ({"status": "provisional"}, "provisional")],
+)
+def test_non_established_baseline_never_produces_behavioral_risk(
+    monkeypatch, profile, expected_status
+):
     monkeypatch.setattr(
-        main,
-        "assess_live_behaviour",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("assessment failed")),
+        monitoring,
+        "load_established_behavioral_baseline",
+        lambda _profile: {"status": "unavailable", "snapshot": None},
+    )
+    monkeypatch.setattr(monitoring.cv_engine, "occlusion_frame_quality", lambda _frame: True)
+    monkeypatch.setattr(
+        monitoring.cv_engine,
+        "extract_landmarks_with_face_count",
+        lambda _frame: (_landmarks(), 1),
+    )
+    monkeypatch.setattr(monitoring.cv_engine, "estimate_gaze", lambda _landmarks: (0.0, 0.0))
+    baseline_status, baseline_load = monitoring._profile_baseline(profile)
+    frame = rtc.VideoFrame(
+        16,
+        16,
+        rtc.VideoBufferType.RGB24,
+        bytes([100, 120, 140] * 16 * 16),
     )
 
-    message = main._behavioral_risk_message(call_session)
+    result = monitoring.process_livekit_video_frame(
+        frame,
+        {},
+        baseline_load,
+        1000.0,
+        "track-a:1",
+        "hash-a",
+    )
 
-    assert message["status"] == "insufficient"
-    assert message["risk"] is None
-    assert "behavioral_assessment_error" in message["reason_codes"]
+    assert baseline_status == expected_status
+    assert result["valid"] is True
+    assert result["risk"] is None

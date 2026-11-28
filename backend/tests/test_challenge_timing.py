@@ -8,16 +8,27 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api.main as main
+import rooms
 import sessions
-from test_support import VALID_JPEG_DATA_URL
 from validators.thresholds import THRESHOLDS
 
 
 @pytest.fixture(autouse=True)
 def clear_tokens():
     main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     yield
     main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
+
+
+@pytest.fixture(autouse=True)
+def choose_facial_challenge(monkeypatch):
+    monkeypatch.setattr(
+        main, "_select_live_challenge_prompt", lambda _session: "blink_smile",
+    )
 
 
 @pytest.fixture()
@@ -27,16 +38,18 @@ def client():
 
 def _call_token(token="timing-test-token"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "mid-timing", "9876543210", "Alice")
     main.CALL_TOKENS[token] = {
         "phone": "9876543210",
         "member_id": "mid-timing",
         "name": "Alice",
-        "room_id": None,
+        "room_id": room_id,
         "created": main.time.time(),
         "tracker": tracker,
         "challenge_prompt": None,
         "challenge_started_at": None,
+        "next_challenge_at": main.time.time(),
         "revoked": False,
     }
     return token
@@ -47,10 +60,10 @@ def test_challenge_message_carries_timeout_and_duration(client, monkeypatch):
     token = _call_token()
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
-        assert websocket.receive_json()["state"] == "green"
+        websocket.receive_json()
+        websocket.receive_json()
+        assert websocket.receive_json()["state"] == "unknown"
 
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
         challenge = websocket.receive_json()
 
     assert challenge["type"] == "challenge"
@@ -66,12 +79,14 @@ def test_reissued_challenge_on_reconnect_carries_the_same_fields(client, monkeyp
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
+        websocket.receive_json()
         websocket.receive_json()
         first = websocket.receive_json()
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
-        assert websocket.receive_json()["state"] == "yellow"
+        websocket.receive_json()
+        websocket.receive_json()
+        assert websocket.receive_json()["state"] == "unknown"
         reissued = websocket.receive_json()
 
     # Identical but for remaining_seconds, which has ticked down (see
@@ -104,7 +119,7 @@ def test_remaining_seconds_equals_timeout_on_first_issue(client, monkeypatch):
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
+        websocket.receive_json()
         websocket.receive_json()
         challenge = websocket.receive_json()
 
@@ -118,7 +133,7 @@ def test_remaining_seconds_counts_down_across_a_reconnect(client, monkeypatch):
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
+        websocket.receive_json()
         websocket.receive_json()
         assert websocket.receive_json()["remaining_seconds"] == 20.0
 
@@ -127,7 +142,9 @@ def test_remaining_seconds_counts_down_across_a_reconnect(client, monkeypatch):
     monkeypatch.setattr(main.time, "time", lambda: real_time() + 5.0)
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
-        assert websocket.receive_json()["state"] == "yellow"
+        websocket.receive_json()
+        websocket.receive_json()
+        assert websocket.receive_json()["state"] == "unknown"
         reissued = websocket.receive_json()
 
     assert reissued["type"] == "challenge"

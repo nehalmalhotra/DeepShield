@@ -1,6 +1,6 @@
 # DeepShield `/call/monitor` protocol
 
-Contract for clients (browser app, browser extension). Version: matches backend commit adding `/call/me`.
+Contract for the browser call client. The in-call behavioral analysis source is the server-side LiveKit subscriber, not browser frame uploads.
 
 ---
 
@@ -13,9 +13,11 @@ Contract for clients (browser app, browser extension). Version: matches backend 
 
 JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
 
-A call token is bound to one user and holds the live escalation state. It is revoked permanently when the escalation state reaches `red`. Recovery is a new `POST /call/join-verify`.
+A call token is bound to one authenticated room member. Visual deepfake detection is currently unavailable and does not produce a GREEN/YELLOW/RED result. A failed or timed-out facial liveness challenge revokes the call token; recovery requires a new `POST /call/join-verify`.
 WebSocket payloads are subject to `MAX_WS_MESSAGE_BYTES`, per-token message
-limits, and per-token frame limits. Image payloads must be valid JPEG or PNG,
+limits, and per-token frame limits. Only explicit liveness-challenge images are
+accepted from the browser; ordinary browser monitoring frames are rejected.
+Image payloads must be valid JPEG or PNG,
 within `MAX_ENCODED_FRAME_BYTES`, `MAX_FRAME_WIDTH`, `MAX_FRAME_HEIGHT`, and
 `MAX_FRAME_PIXELS`. HTTP request bodies are capped by `MAX_HTTP_BODY_BYTES`.
 Frame processing has a bounded concurrency limit
@@ -35,22 +37,23 @@ wss://<host>/call/monitor?token=<call_token>      # when the page is https
 
 On accept, the server sends, in order:
 
-1. `room_snapshot` — only if the call token is currently in a room.
-2. `status` — always. State is `green` on a first connect, or the resumed state on a reconnect.
-3. `challenge` or `occlusion_challenge` — if one was outstanding when the socket dropped.
+1. `room_snapshot` — if the call token is currently in a room.
+2. `monitoring_snapshot` — if the call token is currently in a room.
+3. `status` — always. Detector state starts and remains `unknown` until validated detector evidence exists.
+4. `challenge` or `occlusion_challenge` — if one was outstanding when the socket dropped.
 
-A legacy challenge whose `timeout_seconds` elapsed while the socket was disconnected is resolved as failed *before* step 2, so the first `status` may be `red` (and is then immediately followed by a 4403 close). An occlusion challenge times out to a separate `occlusion_result`; it does not independently revoke the call token.
+A facial challenge whose `timeout_seconds` elapsed while disconnected revokes the call token and sends a failed liveness status. An occlusion challenge times out to a separate `occlusion_result`; it does not independently revoke the call token.
 
 ### Close codes
 
 | Code | Meaning | Client action |
 |---|---|---|
 | 4401 | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
-| 4403 | Call token revoked by a `red` escalation | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
+| 4403 | Call token revoked by failed or timed-out facial liveness | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
 | 1000 | Normal closure (client-initiated) | None |
 | other / abnormal | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
 
-4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when a live session escalates to red.
+4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when liveness fails.
 
 ---
 
@@ -60,21 +63,21 @@ All messages are JSON objects with a `type` field.
 
 ### `frame`
 
+This legacy client message is rejected and is not decoded or analyzed.
+
 ```json
 {
   "type": "frame",
-  "frame": "data:image/jpeg;base64,...",
-  "debug_score": 0.7
+  "frame": "data:image/jpeg;base64,..."
 }
 ```
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `type` | string | yes | `"frame"` |
-| `frame` | string | yes | JPEG data URL or bare base64 PNG/JPEG. Invalid or oversized images receive `error: invalid_frame` and are not scored. |
-| `debug_score` | number | no | 0..1. Overrides the computed score. Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, or when `APP_ENV=development` and `DEBUG_METRICS` is unset. Ignored otherwise. |
+| `frame` | string | no | Legacy field. The server does not decode or analyze it. |
 
-Every `frame` produces exactly one `status` reply, and may be followed by a `challenge`.
+Every `frame` message receives `{"type":"error","detail":"client_frames_not_authoritative"}`. Do not send browser frames for monitoring.
 
 ### `challenge_response`
 
@@ -90,7 +93,7 @@ Every `frame` produces exactly one `status` reply, and may be followed by a `cha
 |---|---|---|---|
 | `type` | string | yes | `"challenge_response"` |
 | `frames` | array of string | no | Frames covering the prompt action. Evaluated server-side by the CV engine against the active prompt. **This is what decides the result.** |
-| `passed` | boolean | no | Client-asserted result. Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, or when `APP_ENV=development` and `DEBUG_METRICS` is unset — the same gate as `debug_score` on `frame`. Ignored entirely otherwise. When it is honoured the server logs a `WARNING` (`challenge_response.passed honoured (debug)`) and `frames` is not evaluated. |
+| `passed` | boolean | no | Client assertion honored only in explicit development debug mode. In other configurations it is ignored. |
 
 Outside the debug gate the result is server-decided: `frames` are run through the CV engine against the active prompt, and a response whose `frames` are absent, empty, or contain no detectable face resolves as **failed** regardless of `passed`.
 
@@ -99,7 +102,7 @@ Join gaze sessions must contain at least `GAZE_JOIN_DOT_COUNT` dots (currently
 gaze analysis. The join gate consumes a valid session once. A client-supplied
 `passed` field is not part of the gaze verification request and is rejected.
 
-A failed response from `yellow` sends the state to `red`, which revokes the call token and closes the socket 4403.
+A facial challenge response is accepted only while a server-issued challenge is pending. Failure revokes the call token and closes the socket 4403; success updates liveness status only and does not set detector state to GREEN.
 
 Produces exactly one `status` reply.
 
@@ -147,20 +150,24 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 ```json
 {
   "type": "status",
-  "state": "green",
-  "score": 0.95,
-  "signals": {"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+  "state": "unknown",
+  "score": null,
+  "signals": null,
+  "liveness_status": "passed",
+  "visual_deepfake_detection_status": "not_implemented"
 }
 ```
 
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"status"` |
-| `state` | string | no | `"green"` \| `"yellow"` \| `"red"` |
-| `score` | number | yes | 0..1. `null` for statuses not produced by a frame (opening status, challenge resolutions, timeouts). |
-| `signals` | object | yes | See §6. `null` whenever `score` is `null`. |
+| `state` | string | no | `"unknown"` until a validated detector is implemented. |
+| `score` | number | yes | Always `null` until a validated visual detector exists. |
+| `signals` | object | yes | Always `null` until genuine detector signals exist. |
+| `liveness_status` | string | no | `"passed"` \| `"pending"` \| `"failed"` \| `"insufficient"`. Separate from visual detection. |
+| `visual_deepfake_detection_status` | string | no | `"not_implemented"`. |
 
-Sent: once on connect, once per `frame`, once per `challenge_response`, once per challenge timeout. A `status` with `state: "red"` is always the last message on the socket, followed by close 4403.
+Sent on connect and after liveness challenge responses. Liveness failure sends the final status before closing with 4403; it does not change `state` to red.
 
 ### `challenge`
 
@@ -182,7 +189,7 @@ Sent: once on connect, once per `frame`, once per `challenge_response`, once per
 | `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
-Issued when: the state transitions into `yellow`, or the state is `green` and `CHALLENGE_INTERVAL_SECONDS` (default 120) have passed since the last challenge.
+Issued to an authenticated member of a call room when `CHALLENGE_INTERVAL_SECONDS` (default 120 seconds, jittered by ±25%) have elapsed since room join or the previous challenge resolution. Scheduling is independent of detector state and behavioral risk. No second challenge is issued while either challenge type is pending.
 
 Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `duration_seconds` unchanged and `remaining_seconds` reduced by the time the socket was away. A client must count down from `remaining_seconds`, not `timeout_seconds`: the deadline runs from the original issue, so a resumed challenge has less time than the full window. `remaining_seconds: 0` means the deadline has already passed and the challenge is about to resolve as failed.
 
@@ -237,7 +244,7 @@ The final status is `occlusion_verified`, `failed`, or `insufficient_camera_qual
   "challenge_id": "server-issued-id",
   "status": "occlusion_verified",
   "reason_code": "challenge_passed",
-  "state": "green"
+  "state": "unknown"
 }
 ```
 
@@ -254,7 +261,54 @@ Passing a hand/face challenge requires server-side spatial landmark overlap and 
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"error"` |
-| `detail` | string | no | Currently only `"unknown_message_type"`. Non-fatal; the socket stays open. |
+| `detail` | string | no | Includes `"unknown_message_type"`, `"client_frames_not_authoritative"`, and challenge validation errors. Non-fatal unless a liveness challenge fails. |
+
+### `monitoring_snapshot`
+
+The snapshot contains one sanitized summary for each authenticated room member.
+It includes a `room_id` and `participants` array.
+
+### `monitoring_update`
+
+An update is produced by the server-side LiveKit subscriber after receiving the
+participant's published camera track. `participant_identity` must match a
+current `room_snapshot.members[].member_id`, and `room_id` must match this
+socket's room. The dashboard discards mismatched identities and rooms.
+
+Summaries may contain track status, identity/gaze verification status,
+baseline availability, supported behavioral measurements (EAR, blink
+frequency, MAR, head pose and gaze), signal quality, behavioral deviation and
+risk, and server timestamps. Missing values are `null` or an explicit
+unavailable/insufficient status. `visual_deepfake_detection` is a separate,
+server-side GenConViT ED-only signal. Its status is `UNAVAILABLE`,
+`INSUFFICIENT_DATA`, `PROCESSING`, or `PRELIMINARY_SIGNAL`; the latter means
+only that the configured minimum number of valid model observations exists.
+It is explicitly uncalibrated and is not an authenticity verdict. The nested
+object includes model availability, bounded observation counts, the last
+observation time and freshness limit, and queue saturation/drop counters.
+Events never include raw logits, probabilities, verdicts, model paths, video,
+face encodings, landmarks, or biometric vectors. The worker is disabled unless
+explicitly configured and samples quality-approved single-face crops from
+server-subscribed LiveKit camera tracks; it does not accept browser-submitted
+images or predictions.
+
+```json
+{
+  "visual_deepfake_detection_status": "insufficient_data",
+  "visual_deepfake_detection": {
+    "status": "INSUFFICIENT_DATA",
+    "model_available": true,
+    "valid_observations": 1,
+    "minimum_observations": 3,
+    "last_observation_at": "2025-01-01T00:00:00+00:00",
+    "maximum_age_seconds": 30.0,
+    "queue_saturated": false,
+    "dropped_observations": 0,
+    "invalid_observations": 0,
+    "interpretation": "uncalibrated"
+  }
+}
+```
 
 ### `room_snapshot`
 
@@ -268,7 +322,9 @@ Passing a hand/face challenge requires server-side spatial landmark overlap and 
       "member_id": "9f2c1ab40e77",
       "name": "Alice",
       "phone_masked": "******3210",
-      "state": "green",
+      "identity_verification_status": "verified",
+      "gaze_verification_status": "passed",
+      "state": "unknown",
       "last_seen": 1789714570.59
     }
   ]
@@ -284,7 +340,9 @@ Passing a hand/face challenge requires server-side spatial landmark overlap and 
 | `members[].member_id` | string | no | 12 lowercase hex chars. Stable per account. **The member identity — key lists by this.** |
 | `members[].name` | string | yes | Display name, fixed at first login. |
 | `members[].phone_masked` | string | no | `"******"` + last 4 digits. Display only; **not unique** — two accounts can share it. |
-| `members[].state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` \| `"stale"` |
+| `members[].identity_verification_status` | string | no | Join-time identity status from the authenticated call member. |
+| `members[].gaze_verification_status` | string | no | Join-time gaze/liveness status. |
+| `members[].state` | string | no | `"unknown"` \| `"offline"` \| `"stale"`; never a visual authenticity result. |
 | `members[].last_seen` | number | no | Unix seconds, float. |
 
 Sent once on connect, only if the call token is in a room. `stale` is computed at read time: `now - last_seen > MEMBER_STALE_SECONDS` (default 30) overrides the stored state.
@@ -301,7 +359,9 @@ participants.
   "member_id": "9f2c1ab40e77",
   "name": "Alice",
   "phone_masked": "******3210",
-  "state": "yellow"
+  "identity_verification_status": "verified",
+  "gaze_verification_status": "passed",
+  "state": "unknown"
 }
 ```
 
@@ -311,27 +371,27 @@ participants.
 | `member_id` | string | no | 12 lowercase hex chars. Match against `room_snapshot.members[].member_id`. |
 | `name` | string | yes | Display name. |
 | `phone_masked` | string | no | Display only. |
-| `state` | string | no | `"green"` \| `"yellow"` \| `"red"` \| `"offline"` |
+| `identity_verification_status` | string | no | Join-time identity status. |
+| `gaze_verification_status` | string | no | Join-time gaze/liveness status. |
+| `state` | string | no | `"unknown"` \| `"offline"`; never a visual authenticity result. |
 
-Sent to **other** members of the room, never to the member it describes. Emitted on: another member's socket connecting, their state changing, their socket disconnecting (`offline`), and their token being revoked (`red`). Never carries `"stale"` — staleness is derived by the reader from `last_seen`.
+Sent to **other** members of the room, never to the member it describes. Emitted on: another member's socket connecting or disconnecting (`offline`). Never carries `"stale"` — staleness is derived by the reader from `last_seen`.
 
 A `member_update` for an unknown `member_id` means a member joined after your snapshot; append it.
 
 ---
 
-## 5. Escalation state machine
+## 5. Separate monitoring signals
 
-Per call token. Survives socket reconnects; reset only by a new call token.
+Visual deepfake detection is not implemented. `state` remains `unknown`,
+`score` and `signals` remain `null`, and unavailable detector output must not
+be converted to GREEN. Behavioral consistency is a quality-aware behavioral
+risk indicator, not a deepfake probability or visual-authenticity result.
 
-```
-score >= 0.85                 -> green
-0.60 <= score < 0.85          -> yellow   (challenge issued)
-score < 0.60                  -> red      (terminal)
-
-challenge_response passed,   from yellow -> green
-challenge_response failed,   from yellow -> red
-challenge timeout,           from yellow -> red
-```
+Facial liveness challenges are scheduled independently of detector state and
+behavioral measurements. A failed/timed-out facial challenge revokes its call
+token; an occlusion challenge outcome is informational and does not alone
+revoke it.
 
 | Constant | Value | Source |
 |---|---|---|
@@ -343,23 +403,25 @@ challenge timeout,           from yellow -> red
 | `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
 | `ROOM_TTL_SECONDS` | 7200.0 | env, default in `rooms.py` |
 
-`red` is terminal: the token is revoked, the room is told, the socket closes 4403, and the record is kept only so a reconnect can be answered 4403 instead of 4401.
+The thresholds are retained for the isolated escalation policy but are not
+used by the live application until a validated detector returns an explicitly
+available score.
 
 ---
 
-## 6. `signals` schema
+## 6. Visual detection schema
 
 ```json
-{"face_match": 0.96, "genconvit": 0.94, "geometry": 0.93}
+{"visual_deepfake_detection_status": "not_implemented", "score": null, "signals": null}
 ```
 
-| Key | Type | Range | Meaning |
-|---|---|---|---|
-| `face_match` | number | 0..1 | Similarity to the enrolled face encoding. Higher is more likely the enrolled person. |
-| `genconvit` | number | 0..1 | GenConViT deepfake-detection confidence. Higher is more likely genuine. |
-| `geometry` | number | 0..1 | Facial-geometry plausibility. Higher is more likely a real 3D face. |
-
-**PLACEHOLDER.** `ml_signals.score_frame()` is a stub: it ignores the frame and returns constant `score: 0.95` with constant signals `{face_match: 0.96, genconvit: 0.94, geometry: 0.93}`. Keys and ranges above are the contract and will not change; the values are not real until `ml_signals` is implemented. Until then, `debug_score` is the only way to drive the state machine.
+`ml_signals.score_frame()` returns `status: "not_implemented"` with a null
+score and null signals for the legacy call-status detector interface. LiveKit
+monitoring separately runs the optional server-side GenConViT ED worker on
+sampled, quality-approved crops. It exposes only availability, processing
+state, bounded observation counts and queue health; it does not expose a
+confidence value, raw logits, calibrated probability, or fake/real verdict.
+Behavioral risk remains a separate signal.
 
 ---
 
@@ -467,7 +529,7 @@ Enrollment monitor and prompt responses echo `X-Request-ID`; the backend logs th
 | GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
 | POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
 | POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
-| GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": str, "score": float\|null, "challenge_pending": bool, "revoked": bool}` |
+| GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": "unknown", "score": null, "challenge_pending": bool, "liveness_status": str, "visual_deepfake_detection_status": "not_implemented", "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
 | POST | `/call/rooms/{room_id}/join` | CALL | — | `{"room_id": str, "members": [member]}` |
 | POST | `/call/rooms/{room_id}/livekit-token` | CALL | — | `{"server_url": str, "token": str, "expires_in": 300}` |

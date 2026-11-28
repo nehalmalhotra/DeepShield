@@ -33,7 +33,7 @@ _TOTAL_LANDMARKS = 478  # 468 face mesh points + 10 iris points (468-477)
 # so every call goes through _face_mesh_lock.
 _face_mesh = mp.solutions.face_mesh.FaceMesh(
     static_image_mode=False,
-    max_num_faces=1,
+    max_num_faces=2,
     refine_landmarks=True,
     min_detection_confidence=0.5,
     min_tracking_confidence=0.5,
@@ -62,8 +62,14 @@ def extract_landmarks(frame_bgr):
     (normalized [0,1] image coordinates; indices 468-477 are the iris,
     since refine_landmarks=True), or None if no face was found.
     """
+    landmarks, _face_count = extract_landmarks_with_face_count(frame_bgr)
+    return landmarks
+
+
+def extract_landmarks_with_face_count(frame_bgr):
+    """Return the first face's landmarks and a count capped at two."""
     if frame_bgr is None:
-        return None
+        return None, 0
 
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
@@ -71,10 +77,95 @@ def extract_landmarks(frame_bgr):
         results = _face_mesh.process(rgb)
 
     if not results.multi_face_landmarks:
-        return None
+        return None, 0
 
     raw_landmarks = results.multi_face_landmarks[0].landmark
-    return [Point(lm.x, lm.y, lm.z) for lm in raw_landmarks]
+    return [Point(lm.x, lm.y, lm.z) for lm in raw_landmarks], min(
+        len(results.multi_face_landmarks), 2
+    )
+
+
+def face_crop_bounds(landmarks, width, height):
+    """Return a padded pixel box around one validated face, or None if unusable."""
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width < 2
+        or height < 2
+        or not landmarks
+    ):
+        return None
+
+    coordinates = np.asarray(
+        [(point.x, point.y) for point in landmarks],
+        dtype=np.float32,
+    )
+    if coordinates.ndim != 2 or coordinates.shape[1] != 2:
+        return None
+    if not np.isfinite(coordinates).all():
+        return None
+
+    x_min, y_min = coordinates.min(axis=0)
+    x_max, y_max = coordinates.max(axis=0)
+    x_min = float(np.clip(x_min, 0.0, 1.0)) * width
+    x_max = float(np.clip(x_max, 0.0, 1.0)) * width
+    y_min = float(np.clip(y_min, 0.0, 1.0)) * height
+    y_max = float(np.clip(y_max, 0.0, 1.0)) * height
+    face_width = x_max - x_min
+    face_height = y_max - y_min
+    if face_width < 2.0 or face_height < 2.0:
+        return None
+
+    pad_x = round(face_width * 0.15)
+    pad_y = round(face_height * 0.15)
+    left = max(0, int(x_min) - pad_x)
+    right = min(width, int(np.ceil(x_max)) + pad_x)
+    top = max(0, int(y_min) - pad_y)
+    bottom = min(height, int(np.ceil(y_max)) + pad_y)
+    if right - left < 2 or bottom - top < 2:
+        return None
+    return left, top, right, bottom
+
+
+def extract_face_crop_rgb_from_bounds(frame_bgr, bounds):
+    """Return an owned RGB crop for a validated face box."""
+    if (
+        not isinstance(frame_bgr, np.ndarray)
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[2] != 3
+        or frame_bgr.dtype != np.uint8
+        or frame_bgr.shape[0] < 2
+        or frame_bgr.shape[1] < 2
+        or not isinstance(bounds, tuple)
+        or len(bounds) != 4
+        or any(isinstance(value, bool) or not isinstance(value, int) for value in bounds)
+    ):
+        return None
+    left, top, right, bottom = bounds
+    height, width = frame_bgr.shape[:2]
+    if (
+        left < 0
+        or top < 0
+        or right > width
+        or bottom > height
+        or right - left < 2
+        or bottom - top < 2
+    ):
+        return None
+    crop_bgr = frame_bgr[top:bottom, left:right]
+    if crop_bgr.size == 0:
+        return None
+    return cv2.cvtColor(crop_bgr.copy(), cv2.COLOR_BGR2RGB)
+
+
+def extract_face_crop_rgb(frame_bgr, landmarks):
+    """Return an owned RGB crop around one validated face, or None if unusable."""
+    if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3:
+        return None
+    bounds = face_crop_bounds(landmarks, frame_bgr.shape[1], frame_bgr.shape[0])
+    return extract_face_crop_rgb_from_bounds(frame_bgr, bounds) if bounds else None
 
 
 def extract_hand_landmarks(frame_bgr):

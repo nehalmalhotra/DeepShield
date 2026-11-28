@@ -1,9 +1,8 @@
 """A client never decides whether it passed its own liveness challenge.
 
-`challenge_response.passed` is honoured only behind the same debug gate as
-`debug_score`. With the gate off the field is ignored outright, the frames
-decide, and a response with no frames fails — which from yellow means red,
-which revokes the call token and closes the socket 4403.
+`challenge_response.passed` is honoured only behind the debug gate. In normal
+operation the frames decide, and an empty response fails liveness without
+changing the unavailable visual-detector state.
 """
 import logging
 
@@ -12,14 +11,18 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
-from test_support import VALID_JPEG_DATA_URL
+import rooms
 
 
 @pytest.fixture(autouse=True)
 def clear_tokens():
     main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
     yield
     main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
 
 
 @pytest.fixture()
@@ -27,28 +30,37 @@ def client():
     return TestClient(main.app)
 
 
+@pytest.fixture(autouse=True)
+def choose_facial_challenge(monkeypatch):
+    monkeypatch.setattr(
+        main, "_select_live_challenge_prompt", lambda _session: "blink_smile",
+    )
+
+
 def _call_token(token="trust-test-token"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "mid-trust", "9876543210", "Alice")
     main.CALL_TOKENS[token] = {
         "phone": "9876543210",
         "member_id": "mid-trust",
         "name": "Alice",
-        "room_id": None,
+        "room_id": room_id,
         "created": main.time.time(),
         "tracker": tracker,
         "challenge_prompt": None,
         "challenge_started_at": None,
+        "next_challenge_at": main.time.time(),
         "revoked": False,
     }
     return token
 
 
 def _drive_to_challenge(websocket):
-    """Green -> yellow, so a challenge is outstanding."""
-    assert websocket.receive_json()["state"] == "green"
-    websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
-    assert websocket.receive_json()["state"] == "yellow"
+    """The configured interval schedules a challenge while detector state stays unknown."""
+    assert websocket.receive_json()["type"] == "room_snapshot"
+    assert websocket.receive_json()["type"] == "monitoring_snapshot"
+    assert websocket.receive_json()["state"] == "unknown"
     assert websocket.receive_json()["type"] == "challenge"
 
 
@@ -59,21 +71,14 @@ def test_passed_is_ignored_when_the_debug_gate_is_off(client, monkeypatch):
     websocket = client.websocket_connect(f"/call/monitor?token={token}")
     websocket.__enter__()
     try:
-        # debug_score is gated too, so drive to yellow with a real score by
-        # patching the scorer rather than asking the server to trust us.
-        assert websocket.receive_json()["state"] == "green"
-        monkeypatch.setattr(
-            main.ml_signals, "score_frame",
-            lambda frame, baseline=None: {"score": 0.7, "signals": None},
-        )
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        _drive_to_challenge(websocket)
 
         # The lie: passed=true with nothing to back it up.
         websocket.send_json({"type": "challenge_response", "passed": True})
 
-        assert websocket.receive_json()["state"] == "red"
+        failure = websocket.receive_json()
+        assert failure["state"] == "unknown"
+        assert failure["liveness_status"] == "failed"
         with pytest.raises(WebSocketDisconnect) as exc_info:
             websocket.receive_json()
         assert exc_info.value.code == 4403
@@ -93,18 +98,13 @@ def test_empty_frames_fail_when_the_debug_gate_is_off(client, monkeypatch):
     websocket = client.websocket_connect(f"/call/monitor?token={token}")
     websocket.__enter__()
     try:
-        assert websocket.receive_json()["state"] == "green"
-        monkeypatch.setattr(
-            main.ml_signals, "score_frame",
-            lambda frame, baseline=None: {"score": 0.7, "signals": None},
-        )
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        _drive_to_challenge(websocket)
 
         websocket.send_json({"type": "challenge_response", "frames": []})
 
-        assert websocket.receive_json()["state"] == "red"
+        failure = websocket.receive_json()
+        assert failure["state"] == "unknown"
+        assert failure["liveness_status"] == "failed"
         with pytest.raises(WebSocketDisconnect) as exc_info:
             websocket.receive_json()
         assert exc_info.value.code == 4403
@@ -123,7 +123,9 @@ def test_passed_is_honoured_when_the_debug_gate_is_on(client, monkeypatch, caplo
         with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
             _drive_to_challenge(websocket)
             websocket.send_json({"type": "challenge_response", "passed": True})
-            assert websocket.receive_json()["state"] == "green"
+            status = websocket.receive_json()
+            assert status["state"] == "unknown"
+            assert status["liveness_status"] == "passed"
 
     assert main.CALL_TOKENS[token]["revoked"] is False
     assert "challenge_response.passed honoured (debug)" in caplog.text
@@ -139,7 +141,9 @@ def test_debug_gate_follows_app_env_when_debug_metrics_is_unset(client, monkeypa
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         _drive_to_challenge(websocket)
         websocket.send_json({"type": "challenge_response", "passed": True})
-        assert websocket.receive_json()["state"] == "green"
+        status = websocket.receive_json()
+        assert status["state"] == "unknown"
+        assert status["liveness_status"] == "passed"
 
 
 def test_debug_gate_is_off_in_production_even_without_debug_metrics(monkeypatch):

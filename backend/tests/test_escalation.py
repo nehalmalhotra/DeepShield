@@ -1,74 +1,47 @@
-"""Unit tests for EscalationTracker — pure state machine, no camera/network."""
-from escalation import GREEN, HIGH_THRESHOLD, LOW_THRESHOLD, RED, YELLOW, EscalationTracker
+"""Unavailable visual detection must not assign a traffic-light state."""
+from escalation import (
+    GREEN,
+    HIGH_THRESHOLD,
+    LOW_THRESHOLD,
+    RED,
+    UNKNOWN,
+    YELLOW,
+    EscalationTracker,
+)
 
 
-def _score(value):
-    return {"score": value, "signals": {}, "state": "n/a"}
+def _available_score(value):
+    return {"status": "available", "score": value, "signals": {}}
 
 
-def test_starts_green():
+def test_starts_unknown_until_a_detector_result_arrives():
+    assert EscalationTracker().state == UNKNOWN
+
+
+def test_unavailable_or_missing_scores_remain_unknown():
     tracker = EscalationTracker()
-    assert tracker.state == GREEN
+
+    assert tracker.feed_score({"status": "not_implemented", "score": None}) == UNKNOWN
+    assert tracker.feed_score({"status": "unavailable", "score": 0.95}) == UNKNOWN
+    assert tracker.feed_score({"score": 0.95}) == UNKNOWN
 
 
-def test_high_score_stays_green():
+def test_non_finite_and_boolean_scores_remain_unknown():
     tracker = EscalationTracker()
-    assert tracker.feed_score(_score(HIGH_THRESHOLD)) == GREEN
-    assert tracker.feed_score(_score(0.99)) == GREEN
+
+    assert tracker.feed_score(_available_score(float("nan"))) == UNKNOWN
+    assert tracker.feed_score(_available_score(float("inf"))) == UNKNOWN
+    assert tracker.feed_score(_available_score(True)) == UNKNOWN
 
 
-def test_mid_score_goes_yellow_and_flags_challenge():
+def test_explicit_available_scores_follow_the_detector_policy():
     tracker = EscalationTracker()
-    state = tracker.feed_score(_score((HIGH_THRESHOLD + LOW_THRESHOLD) / 2))
-    assert state == YELLOW
-    assert tracker.challenge_pending is True
 
-
-def test_low_score_goes_red_directly():
-    tracker = EscalationTracker()
-    state = tracker.feed_score(_score(LOW_THRESHOLD - 0.1))
-    assert state == RED
-
-
-def test_low_score_from_yellow_goes_red():
-    tracker = EscalationTracker()
-    tracker.feed_score(_score(0.7))  # -> yellow
-    assert tracker.state == YELLOW
-    state = tracker.feed_score(_score(0.1))  # -> red
-    assert state == RED
-
-
-def test_passed_challenge_from_yellow_returns_green():
-    tracker = EscalationTracker()
-    tracker.feed_score(_score(0.7))  # -> yellow
-    assert tracker.state == YELLOW
-    state = tracker.challenge_response(passed=True)
-    assert state == GREEN
-    assert tracker.challenge_pending is False
-
-
-def test_failed_challenge_from_yellow_goes_red():
-    tracker = EscalationTracker()
-    tracker.feed_score(_score(0.7))  # -> yellow
-    state = tracker.challenge_response(passed=False)
-    assert state == RED
-
-
-def test_absent_challenge_response_treated_as_failed():
-    tracker = EscalationTracker()
-    tracker.feed_score(_score(0.7))  # -> yellow
-    # "absent" response modeled as passed=False (caller times out -> False)
-    state = tracker.challenge_response(passed=False)
-    assert state == RED
-
-
-def test_full_cycle_green_yellow_red_green():
-    tracker = EscalationTracker()
-    assert tracker.feed_score(_score(0.95)) == GREEN
-    assert tracker.feed_score(_score(0.7)) == YELLOW
-    assert tracker.feed_score(_score(0.1)) == RED
-    # recovery requires a fresh high score after red
-    assert tracker.feed_score(_score(0.95)) == GREEN
+    assert tracker.feed_score(_available_score(HIGH_THRESHOLD)) == GREEN
+    assert tracker.feed_score(
+        _available_score((HIGH_THRESHOLD + LOW_THRESHOLD) / 2)
+    ) == YELLOW
+    assert tracker.feed_score(_available_score(LOW_THRESHOLD - 0.1)) == RED
 
 
 def test_thresholds_are_named_constants():

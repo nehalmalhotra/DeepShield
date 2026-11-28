@@ -63,7 +63,14 @@ def _require_room(room_id):
     return room
 
 
-def join_room(room_id, member_id, phone, name):
+def join_room(
+    room_id,
+    member_id,
+    phone,
+    name,
+    identity_verification_status="unavailable",
+    gaze_verification_status="unavailable",
+):
     room = _require_room(room_id)
     previous_room_id = _MEMBER_ROOMS.get(member_id)
     if previous_room_id and previous_room_id != room_id:
@@ -80,6 +87,8 @@ def join_room(room_id, member_id, phone, name):
             "member_id": member_id,
             "name": name,
             "phone_masked": mask_phone(phone),
+            "identity_verification_status": identity_verification_status,
+            "gaze_verification_status": gaze_verification_status,
             "state": "offline",
             "last_seen": now,
             "ws": None,
@@ -91,6 +100,8 @@ def join_room(room_id, member_id, phone, name):
         # new monitor socket connects.
         member["name"] = name
         member["phone_masked"] = mask_phone(phone)
+        member["identity_verification_status"] = identity_verification_status
+        member["gaze_verification_status"] = gaze_verification_status
         member["state"] = "offline"
         member["last_seen"] = now
         member["ws"] = None
@@ -120,6 +131,10 @@ def snapshot(room_id):
             "member_id": member_id,
             "name": member["name"],
             "phone_masked": member["phone_masked"],
+            "identity_verification_status": member[
+                "identity_verification_status"
+            ],
+            "gaze_verification_status": member["gaze_verification_status"],
             "state": state,
             "last_seen": member["last_seen"],
         })

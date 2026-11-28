@@ -24,6 +24,15 @@ def client(monkeypatch):
             livekit_api_secret="unit-test-api-secret",
         ),
     )
+
+    async def monitoring_started(_room_id):
+        return None
+
+    monkeypatch.setattr(
+        main.livekit_monitoring.livekit_monitoring,
+        "ensure_room_started",
+        monitoring_started,
+    )
     with TestClient(main.app) as test_client:
         yield test_client
     rooms.ROOMS.clear()
@@ -176,3 +185,33 @@ def test_livekit_token_endpoint_fails_when_development_is_unconfigured(
 
     assert response.status_code == 503
     assert response.json() == {"detail": "livekit_not_configured"}
+
+
+def test_livekit_token_endpoint_fails_closed_when_monitoring_worker_cannot_start(
+    client,
+    monkeypatch,
+):
+    room_id = rooms.create_room()
+    headers = _add_member(
+        room_id, "member-token", "member-one", "9000000009", "Member"
+    )
+
+    async def fail_to_start(_room_id):
+        raise main.livekit_monitoring.LiveKitMonitoringUnavailable(
+            "server_side_media_monitor_unavailable"
+        )
+
+    monkeypatch.setattr(
+        main.livekit_monitoring.livekit_monitoring,
+        "ensure_room_started",
+        fail_to_start,
+    )
+    response = client.post(
+        f"/call/rooms/{room_id}/livekit-token",
+        headers=headers,
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "server_side_media_monitor_unavailable",
+    }

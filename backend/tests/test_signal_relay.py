@@ -32,7 +32,6 @@ def client():
 
 def _call_token(token, phone, name, member_id):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
         "member_id": member_id,

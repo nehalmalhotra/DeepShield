@@ -42,10 +42,10 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from config import APP_ENV, settings
 import cv_engine
-import escalation
 import ml_signals
 import sessions
 import rooms
+import livekit_monitoring
 from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
 from api.face_utils import FaceEncodingError, validate_face_encoding
 from auth_jwt import TokenError, decode_token, issue_token
@@ -63,10 +63,6 @@ from validators.behavioralProfile import (
     BEHAVIORAL_PROFILE_VERSION,
     build_behavioral_profile,
 )
-from validators.behavioralBaselineLoader import (
-    load_established_behavioral_baseline_from_collection,
-)
-from validators.behavioralRisk import assess_live_behaviour
 from validators.occlusionChallenge import (
     OCCLUSION_PROMPTS,
     OcclusionChallengeEvaluator,
@@ -146,6 +142,11 @@ def _enrollment_stage(stage, **fields):
 
 app = FastAPI()
 app.add_middleware(RequestBodyLimitMiddleware)
+
+
+@app.on_event("shutdown")
+async def close_livekit_monitoring():
+    await livekit_monitoring.livekit_monitoring.close()
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 allowed_origins = [
@@ -230,9 +231,6 @@ if not math.isfinite(JOIN_FACE_MATCH_THRESHOLD) or JOIN_FACE_MATCH_THRESHOLD <= 
     raise RuntimeError("JOIN_FACE_MATCH_THRESHOLD must be a finite positive number")
 CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
 CHALLENGE_TIMEOUT_SECONDS = float(os.getenv("CHALLENGE_TIMEOUT_SECONDS", "20"))
-BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS = float(
-    os.getenv("BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS", "5")
-)
 OCCLUSION_CAPTURE_SECONDS = float(os.getenv("OCCLUSION_CAPTURE_SECONDS", "8"))
 OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES = int(
     os.getenv("OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES", "3")
@@ -240,13 +238,6 @@ OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES = int(
 OCCLUSION_RELEASE_CONSECUTIVE_FRAMES = int(
     os.getenv("OCCLUSION_RELEASE_CONSECUTIVE_FRAMES", "2")
 )
-if (
-    not math.isfinite(BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS)
-    or BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS <= 0
-):
-    raise RuntimeError(
-        "BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS must be positive"
-    )
 if (
     not math.isfinite(OCCLUSION_CAPTURE_SECONDS)
     or OCCLUSION_CAPTURE_SECONDS <= 0
@@ -366,10 +357,10 @@ def _select_live_challenge_prompt(call_session):
     return selected
 
 
-def _issue_live_challenge(call_session, tracker):
+def _issue_live_challenge(call_session):
     now = time.time()
-    tracker.last_challenge_at = now
-    call_session["next_challenge_at"] = now + _next_challenge_delay()
+    call_session["last_liveness_challenge_at"] = now
+    call_session["last_liveness_challenge_status"] = "pending"
     prompt = _select_live_challenge_prompt(call_session)
     if prompt in OCCLUSION_PROMPTS:
         challenge = {
@@ -436,7 +427,7 @@ def _occlusion_frame_metadata(call_session, msg, frame):
     return challenge, None
 
 
-def _finish_occlusion_challenge(call_session, tracker, timed_out=False):
+def _finish_occlusion_challenge(call_session, timed_out=False):
     challenge = call_session.get("occlusion_challenge")
     if challenge is None:
         return None
@@ -446,8 +437,10 @@ def _finish_occlusion_challenge(call_session, tracker, timed_out=False):
     completed.append(challenge["challenge_id"])
     del completed[:-32]
 
-    if result["status"] == "passed" and tracker.state == escalation.YELLOW:
-        tracker.challenge_response(True)
+    call_session["last_liveness_challenge_status"] = (
+        "passed" if result["status"] == "passed" else "insufficient"
+    )
+    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
 
     return {
         "type": "occlusion_result",
@@ -458,18 +451,18 @@ def _finish_occlusion_challenge(call_session, tracker, timed_out=False):
             else result["status"]
         ),
         "reason_code": result["reason_code"],
-        "state": tracker.state,
+        "state": _call_tracker(call_session).state,
     }
 
 
-def _expire_stale_occlusion_challenge(call_session, tracker):
+def _expire_stale_occlusion_challenge(call_session):
     challenge = call_session.get("occlusion_challenge")
     if (
         challenge is None
         or time.time() - challenge["started_at"] < CHALLENGE_TIMEOUT_SECONDS
     ):
         return None
-    return _finish_occlusion_challenge(call_session, tracker, timed_out=True)
+    return _finish_occlusion_challenge(call_session, timed_out=True)
 
 
 # ── Auth dependency ──────────────────────────────────────────────────────────
@@ -721,18 +714,6 @@ def _decode_frame(dataurl):
     except (ValueError, TypeError, cv2.error):
         logger.warning("Rejected malformed image frame payload.")
         return None
-
-
-def _process_monitor_image(dataurl, extract_landmarks):
-    frame = _decode_frame(dataurl)
-    if frame is None:
-        return None, None, None, None
-    landmarks = cv_engine.extract_landmarks(frame) if extract_landmarks else None
-    score = ml_signals.score_frame(frame, baseline=None)
-    frame_hash = None
-    if extract_landmarks:
-        frame_hash = hashlib.sha256(frame.tobytes()).hexdigest()
-    return frame, landmarks, score, frame_hash
 
 
 def _extract_occlusion_signals(frame):
@@ -2174,7 +2155,8 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     user = users_collection.find_one({"phone": phone})
     if user is None or not user.get("face_encoding"):
         raise HTTPException(status_code=404, detail="not_enrolled")
-    if not _identity_verification_summary(user)["call_eligible"]:
+    identity_summary = _identity_verification_summary(user)
+    if not identity_summary["call_eligible"]:
         return {"ok": False, "detail": "identity_verification_incomplete"}
 
     if not frames:
@@ -2216,27 +2198,22 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     _evict_expired_call_tokens()
     call_token = uuid4().hex
     tracker = EscalationTracker()
-    tracker.last_challenge_at = time.time()
-    behavioral_baseline_load = (
-        load_established_behavioral_baseline_from_collection(
-            users_collection,
-            phone,
-        )
-    )
     CALL_TOKENS[call_token] = {
         "phone": phone,
         "member_id": ensure_member_id(user, phone),
         "name": user.get("name"),
+        "identity_verification_status": identity_summary["status"],
+        "gaze_verification_status": "passed",
         "room_id": None,
         "created": time.time(),
-        # Escalation state lives on the call session, not on the monitor
-        # socket, so a dropped/re-opened socket resumes where it left off
-        # instead of silently restarting at green.
+        # Detector state remains unknown until a validated detector exists.
         "tracker": tracker,
+        "next_challenge_at": None,
+        "last_liveness_challenge_status": "passed",
+        "challenge_opportunities": 0,
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
-        "behavioral_baseline": behavioral_baseline_load,
     }
     return {"ok": True, "call_token": call_token}
 
@@ -2593,45 +2570,102 @@ def call_me(call_session: dict = Depends(require_call_token_allow_revoked)):
         "member_id": _member_id(call_session),
         "room_id": call_session.get("room_id"),
         "state": tracker.state,
-        "score": call_session.get("last_score"),
-        # True while a challenge is outstanding: either one has been issued and
-        # is not yet resolved, or the tracker owes one (yellow was entered
-        # while no socket was connected to send it).
-        "challenge_pending": bool(call_session.get("challenge_prompt")) or tracker.challenge_pending,
+        "score": None,
+        "challenge_pending": (
+            bool(call_session.get("challenge_prompt"))
+            or call_session.get("occlusion_challenge") is not None
+        ),
+        "liveness_status": call_session.get(
+            "last_liveness_challenge_status", "passed"
+        ),
+        "visual_deepfake_detection_status": "not_implemented",
         "revoked": bool(call_session.get("revoked")),
     }
 
 
+async def _cleanup_empty_room_monitor(room_id):
+    room = rooms.get_room(room_id)
+    if room is None or not room["members"]:
+        await livekit_monitoring.livekit_monitoring.stop_room(room_id)
+
+
+def _join_room(call_session, room_id):
+    member_id = _member_id(call_session)
+    rooms.join_room(
+        room_id,
+        member_id,
+        call_session["phone"],
+        call_session["name"],
+        identity_verification_status=call_session.get(
+            "identity_verification_status", "unavailable"
+        ),
+        gaze_verification_status=call_session.get(
+            "gaze_verification_status", "unavailable"
+        ),
+    )
+    return member_id
+
+
+def _reset_liveness_schedule(call_session):
+    _clear_challenge(call_session)
+    call_session["occlusion_challenge"] = None
+    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
+    call_session["last_liveness_challenge_status"] = "passed"
+
+
 @app.post("/call/rooms")
-def create_call_room(call_session: dict = Depends(require_call_token)):
+async def create_call_room(call_session: dict = Depends(require_call_token)):
+    previous_room_id = call_session.get("room_id")
     room_id = rooms.create_room()
-    rooms.join_room(room_id, _member_id(call_session),
-                    call_session["phone"], call_session["name"])
+    member_id = _join_room(call_session, room_id)
     call_session["room_id"] = room_id
+    _reset_liveness_schedule(call_session)
+    if previous_room_id and previous_room_id != room_id:
+        await livekit_monitoring.livekit_monitoring.remove_member(
+            previous_room_id,
+            member_id,
+        )
+        await _cleanup_empty_room_monitor(previous_room_id)
     return {"room_id": room_id}
 
 
 @app.post("/call/rooms/{room_id}/join")
-def join_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+async def join_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+    previous_room_id = call_session.get("room_id")
     try:
-        rooms.join_room(room_id, _member_id(call_session),
-                        call_session["phone"], call_session["name"])
+        member_id = _join_room(call_session, room_id)
     except rooms.RoomNotFoundError:
         raise HTTPException(status_code=404, detail="room_not_found")
     call_session["room_id"] = room_id
+    if previous_room_id != room_id:
+        _reset_liveness_schedule(call_session)
+    if previous_room_id and previous_room_id != room_id:
+        await livekit_monitoring.livekit_monitoring.remove_member(
+            previous_room_id,
+            member_id,
+        )
+        await _cleanup_empty_room_monitor(previous_room_id)
     return {"room_id": room_id, "members": rooms.snapshot(room_id)}
 
 
 @app.post("/call/rooms/{room_id}/leave")
-def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
+async def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
     """Idempotent: leaving an unknown room, or one you were never in, is a
     success. A client tearing down a call should never have to care which."""
     try:
         rooms.leave_room(room_id, _member_id(call_session))
     except rooms.RoomNotFoundError:
         pass
+    await livekit_monitoring.livekit_monitoring.remove_member(
+        room_id,
+        _member_id(call_session),
+    )
+    await _cleanup_empty_room_monitor(room_id)
     if call_session.get("room_id") == room_id:
         call_session["room_id"] = None
+        _clear_challenge(call_session)
+        call_session["occlusion_challenge"] = None
+        call_session["next_challenge_at"] = None
     return {"ok": True}
 
 
@@ -2646,7 +2680,7 @@ def get_call_room(room_id: str, call_session: dict = Depends(require_call_token)
 
 
 @app.post("/call/rooms/{room_id}/livekit-token")
-def create_livekit_room_token(
+async def create_livekit_room_token(
     room_id: str,
     call_session: dict = Depends(require_call_token),
 ):
@@ -2667,6 +2701,14 @@ def create_livekit_room_token(
         and settings.livekit_api_secret
     ):
         raise HTTPException(status_code=503, detail="livekit_not_configured")
+
+    try:
+        await livekit_monitoring.livekit_monitoring.ensure_room_started(room_id)
+    except livekit_monitoring.LiveKitMonitoringUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="server_side_media_monitor_unavailable",
+        ) from exc
 
     member = room["members"][member_id]
     token = (
@@ -2745,6 +2787,10 @@ def _member_update_message(member):
         "member_id": member["member_id"],
         "name": member["name"],
         "phone_masked": member["phone_masked"],
+        "identity_verification_status": member[
+            "identity_verification_status"
+        ],
+        "gaze_verification_status": member["gaze_verification_status"],
         "state": member["state"],
     }
 
@@ -2792,7 +2838,6 @@ def _call_tracker(call_session):
     tracker = call_session.get("tracker")
     if tracker is None:
         tracker = EscalationTracker()
-        tracker.last_challenge_at = time.time()
         call_session["tracker"] = tracker
     return tracker
 
@@ -2802,128 +2847,33 @@ def _clear_challenge(call_session):
     call_session["challenge_started_at"] = None
 
 
-def _behavioral_metadata(msg):
-    """Validate optional live-frame metadata; legacy frames return None."""
-    frame_id = msg.get("frame_id")
-    sequence = msg.get("frame_sequence")
-    monotonic_timestamp = msg.get("monotonic_timestamp_ms")
-    wall_clock_timestamp = msg.get("wall_clock_timestamp_ms")
-
-    if frame_id is None and sequence is None and monotonic_timestamp is None:
-        return None
-
-    if not isinstance(frame_id, str) or not frame_id or len(frame_id) > 128:
-        return {"ok": False, "reason": "invalid_frame_id"}
-    if type(sequence) is not int or sequence < 0:
-        return {"ok": False, "reason": "invalid_frame_sequence"}
-    try:
-        monotonic = float(monotonic_timestamp)
-    except (TypeError, ValueError, OverflowError):
-        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
-    if not math.isfinite(monotonic):
-        return {"ok": False, "reason": "invalid_monotonic_timestamp"}
-    if wall_clock_timestamp is not None:
-        try:
-            wall_clock = float(wall_clock_timestamp)
-            if not math.isfinite(wall_clock):
-                wall_clock = None
-        except (TypeError, ValueError, OverflowError):
-            wall_clock = None
-    else:
-        wall_clock = None
-    return {
-        "ok": True,
-        "frame_id": frame_id,
-        "frame_sequence": sequence,
-        "monotonic_timestamp_ms": monotonic,
-        "wall_clock_timestamp_ms": wall_clock,
-    }
-
-
-def _behavioral_risk_message(call_session):
-    """Assess accumulated observations without touching escalation state."""
-    baseline_load = call_session.get("behavioral_baseline")
-    if not isinstance(baseline_load, dict):
-        return {
-            "type": "behavioral_risk",
-            "status": "insufficient",
-            "risk": None,
-            "coverage": 0.0,
-            "missing_features": [],
-            "reason_codes": ["baseline_unavailable"],
-        }
-    if baseline_load.get("status") != "available":
-        return {
-            "type": "behavioral_risk",
-            "status": "insufficient",
-            "risk": None,
-            "coverage": 0.0,
-            "missing_features": [],
-            "reason_codes": list(baseline_load.get("reason_codes") or [
-                "baseline_unavailable"
-            ]),
-        }
-
-    baseline_snapshot = baseline_load.get("snapshot")
-    if not isinstance(baseline_snapshot, dict):
-        return {
-            "type": "behavioral_risk",
-            "status": "insufficient",
-            "risk": None,
-            "coverage": 0.0,
-            "missing_features": [],
-            "reason_codes": ["baseline_unavailable"],
-        }
-
-    try:
-        snapshot = sessions.snapshot_live_behavioral(call_session)
-        result = assess_live_behaviour(
-            {
-                "version": baseline_snapshot["profile_version"],
-                "status": "established",
-                "baseline": {
-                    "version": baseline_snapshot["baseline_version"],
-                    "status": "established",
-                    "features": baseline_snapshot["features"],
-                    "consistency": baseline_snapshot["consistency"],
-                },
-            },
-            snapshot["live_features"],
-            snapshot["quality"],
-        )
-    except Exception as exc:
-        logger.error(
-            "Behavioural risk assessment failed (%s).",
-            type(exc).__name__,
-        )
-        return {
-            "type": "behavioral_risk",
-            "status": "insufficient",
-            "risk": None,
-            "coverage": 0.0,
-            "missing_features": [],
-            "reason_codes": ["behavioral_assessment_error"],
-        }
-
-    return {
-        "type": "behavioral_risk",
-        "status": result["status"],
-        "risk": result["risk"],
-        "coverage": result["coverage"],
-        "missing_features": result["missing_features"],
-        "reason_codes": result["reason_codes"],
-    }
-
-
-def _expire_stale_challenge(call_session, tracker):
+def _expire_stale_challenge(call_session):
     """Resolve, as failed, a challenge whose deadline passed while the
     monitor socket was disconnected. Returns True if one was resolved."""
     started_at = call_session.get("challenge_started_at")
     if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
         return False
-    tracker.challenge_response(False)
+    call_session["last_liveness_challenge_status"] = "failed"
     _clear_challenge(call_session)
     return True
+
+
+def _challenge_due(call_session):
+    """Challenges run on a valid room session, independently of detector state."""
+    if (
+        call_session.get("revoked")
+        or call_session.get("challenge_prompt") is not None
+        or call_session.get("occlusion_challenge") is not None
+    ):
+        return False
+    room_id, room, member = _own_member(call_session)
+    if room_id is None or room is None or member is None:
+        return False
+    next_challenge_at = call_session.get("next_challenge_at")
+    if next_challenge_at is None:
+        next_challenge_at = time.time() + _next_challenge_delay()
+        call_session["next_challenge_at"] = next_challenge_at
+    return time.time() >= next_challenge_at
 
 
 async def _broadcast_member_state(call_session, state):
@@ -2940,36 +2890,25 @@ async def _broadcast_member_state(call_session, state):
                           exclude_member_id=member["member_id"])
 
 
-async def _revoke_call_session(call_session, websocket, score=None, signals=None):
-    """RED is terminal for a call token: the client gets a last red status,
-    the room is told, the token is revoked (the record is kept so a
-    reconnect can be answered 4403), and the socket is closed.
-
-    Recovery is a fresh /call/join-verify -- new gaze gate, new token, new
-    tracker starting at green.
-    """
+async def _revoke_call_session(call_session, websocket, reason):
+    """A failed liveness challenge revokes this call token, not detector state."""
     await websocket.send_json({
         "type": "status",
-        "state": escalation.RED,
-        "score": score,
-        "signals": signals,
+        "state": _call_tracker(call_session).state,
+        "score": None,
+        "signals": None,
+        "liveness_status": "failed",
+        "liveness_reason": reason,
+        "visual_deepfake_detection_status": "not_implemented",
     })
-    await _broadcast_member_state(call_session, escalation.RED)
+    await _broadcast_member_state(call_session, _call_tracker(call_session).state)
     call_session["revoked"] = True
     await websocket.close(code=4403)
 
 
 @app.websocket("/call/monitor")
 async def call_monitor(websocket: WebSocket, token: str = Query(...)):
-    """Live per-frame monitoring during a call. Feeds ml_signals.score_frame()
-    results through the call session's EscalationTracker; emits status/challenge
-    messages; accepts challenge_response and re-evaluates.
-
-    The tracker belongs to the call token, so reconnecting with the same token
-    resumes the existing state, any pending challenge, and its deadline -- a
-    deadline that lapsed while disconnected is resolved as a failed challenge
-    before the first status message goes out.
-    """
+    """Deliver trusted worker summaries and authenticated liveness controls."""
     call_session = get_call_session(token)
     if call_session is None:
         revoked = get_call_session(token, include_revoked=True)
@@ -2979,19 +2918,8 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
     await websocket.accept()
     rate_principal = f"call:{_member_id(call_session)}"
     tracker = _call_tracker(call_session)
-    _expire_stale_challenge(call_session, tracker)
-    expired_occlusion_result = _expire_stale_occlusion_challenge(
-        call_session,
-        tracker,
-    )
-    call_session.setdefault(
-        "behavioral_last_assessment_monotonic",
-        time.monotonic(),
-    )
-    call_session.setdefault(
-        "next_challenge_at",
-        time.time() + _next_challenge_delay(),
-    )
+    expired_liveness_challenge = _expire_stale_challenge(call_session)
+    expired_occlusion_result = _expire_stale_occlusion_challenge(call_session)
     room_id = call_session.get("room_id")
 
     if room_id:
@@ -3008,27 +2936,34 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 "self_member_id": member["member_id"],
                 "members": rooms.snapshot(room_id),
             })
+            await websocket.send_json({
+                "type": "monitoring_snapshot",
+                "room_id": room_id,
+                "participants": livekit_monitoring.livekit_monitoring.snapshot(
+                    room_id
+                ),
+            })
             await rooms.broadcast(room_id, _member_update_message(member),
                                   exclude_member_id=member["member_id"])
 
-    # A challenge whose deadline lapsed while disconnected has just resolved
-    # to RED, which revokes the token exactly as it would mid-call.
-    if tracker.state == escalation.RED:
-        await _revoke_call_session(call_session, websocket)
+    if expired_liveness_challenge:
+        await _revoke_call_session(
+            call_session,
+            websocket,
+            "challenge_timeout",
+        )
         return
-
-    # Opening status: green on a fresh connection, and wherever the call
-    # session already stood on a reconnect.
     await websocket.send_json({
         "type": "status",
         "state": tracker.state,
         "score": None,
         "signals": None,
+        "liveness_status": call_session.get(
+            "last_liveness_challenge_status", "passed"
+        ),
+        "visual_deepfake_detection_status": "not_implemented",
     })
     if call_session.get("challenge_prompt"):
-        # Re-issued on reconnect: timeout_seconds is still the configured
-        # window, and remaining_seconds is what is actually left of it, since
-        # the deadline runs from when the challenge was first issued.
         await websocket.send_json(challenge_message(
             call_session["challenge_prompt"],
             started_at=call_session.get("challenge_started_at"),
@@ -3046,6 +2981,10 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     try:
         while True:
+            if _challenge_due(call_session):
+                await websocket.send_json(_issue_live_challenge(call_session))
+                continue
+
             receive_timeout = None
             if call_session.get("challenge_started_at") is not None:
                 receive_timeout = CHALLENGE_TIMEOUT_SECONDS - (
@@ -3061,6 +3000,13 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     if receive_timeout is None
                     else min(receive_timeout, occlusion_timeout)
                 )
+            elif call_session.get("challenge_started_at") is None:
+                current_room_id, _, current_member = _own_member(call_session)
+                if current_room_id is not None and current_member is not None:
+                    receive_timeout = max(
+                        0.0,
+                        call_session["next_challenge_at"] - time.time(),
+                    )
 
             try:
                 if receive_timeout is not None and receive_timeout <= 0:
@@ -3079,32 +3025,21 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     and time.time() - occlusion_challenge["started_at"]
                     >= CHALLENGE_TIMEOUT_SECONDS
                 ):
-                    result = _finish_occlusion_challenge(
-                        call_session,
-                        tracker,
-                        timed_out=True,
-                    )
+                    result = _finish_occlusion_challenge(call_session, timed_out=True)
                     await _update_room_member(
                         call_session,
                         websocket,
                         tracker.state,
                     )
                     await websocket.send_json(result)
-                else:
-                    new_state = tracker.challenge_response(False)
-                    _clear_challenge(call_session)
-
-                    if new_state == escalation.RED:
-                        await _revoke_call_session(call_session, websocket)
-                        return
-
-                    await _update_room_member(call_session, websocket, new_state)
-                    await websocket.send_json({
-                        "type": "status",
-                        "state": new_state,
-                        "score": None,
-                        "signals": None,
-                    })
+                elif call_session.get("challenge_started_at") is not None:
+                    _expire_stale_challenge(call_session)
+                    await _revoke_call_session(
+                        call_session,
+                        websocket,
+                        "challenge_timeout",
+                    )
+                    return
                 continue
 
             if msg is None:
@@ -3112,111 +3047,10 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             mtype = msg.get("type")
 
             if mtype == "frame":
-                behavioral_message = None
-                behavioral_metadata = _behavioral_metadata(msg)
-                try:
-                    frame, landmarks, result, frame_hash = await run_bounded_frame_work(
-                        _process_monitor_image,
-                        msg["frame"],
-                        bool(behavioral_metadata and behavioral_metadata["ok"]),
-                    )
-                except FrameProcessingBusy:
-                    await websocket.send_json({
-                        "type": "error",
-                        "detail": "frame_processing_busy",
-                    })
-                    continue
-                if frame is None:
-                    await websocket.send_json({
-                        "type": "error",
-                        "detail": "invalid_frame",
-                    })
-                    continue
-
-                if behavioral_metadata is not None:
-                    if not behavioral_metadata["ok"]:
-                        behavioral_message = {
-                            "type": "behavioral_risk",
-                            "status": "insufficient",
-                            "risk": None,
-                            "coverage": 0.0,
-                            "missing_features": [],
-                            "reason_codes": [
-                                behavioral_metadata["reason"]
-                            ],
-                        }
-                    else:
-                        sessions.process_live_behavioral_frame(
-                            call_session,
-                            landmarks,
-                            behavioral_metadata[
-                                "monotonic_timestamp_ms"
-                            ],
-                            frame_id=behavioral_metadata["frame_id"],
-                            frame_sequence_index=behavioral_metadata[
-                                "frame_sequence"
-                            ],
-                            frame_hash=frame_hash,
-                        )
-
-                        now_monotonic = time.monotonic()
-                        last_assessment = call_session.get(
-                            "behavioral_last_assessment_monotonic",
-                            0.0,
-                        )
-                        if (
-                            now_monotonic - last_assessment
-                            >= BEHAVIORAL_RISK_ASSESSMENT_INTERVAL_SECONDS
-                        ):
-                            call_session[
-                                "behavioral_last_assessment_monotonic"
-                            ] = now_monotonic
-                            behavioral_message = (
-                                _behavioral_risk_message(call_session)
-                            )
-
-                if _debug_metrics_enabled() and isinstance(msg.get("debug_score"), (int, float)):
-                    result = {**result, "score": float(msg["debug_score"])}
-                state = tracker.feed_score(result)
-                call_session["last_score"] = result.get("score")
-
-                if state == escalation.RED:
-                    await _revoke_call_session(
-                        call_session, websocket,
-                        result.get("score"), result.get("signals"),
-                    )
-                    return
-
-                await _update_room_member(call_session, websocket, state)
-
                 await websocket.send_json({
-                    "type": "status",
-                    "state": state,
-                    "score": result.get("score"),
-                    "signals": result.get("signals"),
+                    "type": "error",
+                    "detail": "client_frames_not_authoritative",
                 })
-                if behavioral_message is not None:
-                    await websocket.send_json(behavioral_message)
-
-                should_challenge = (
-                    state == escalation.YELLOW and
-                    tracker.challenge_pending and
-                    call_session.get("challenge_prompt") is None and
-                    call_session.get("occlusion_challenge") is None
-                )
-                if (
-                    state == escalation.GREEN
-                    and call_session.get("challenge_prompt") is None
-                    and call_session.get("occlusion_challenge") is None
-                ):
-                    should_challenge = (
-                        time.time() >= call_session["next_challenge_at"]
-                    )
-
-                if should_challenge:
-                    await websocket.send_json(
-                        _issue_live_challenge(call_session, tracker)
-                    )
 
             elif mtype == "occlusion_frame":
                 current_session = get_call_session(token)
@@ -3301,7 +3135,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     )
                     await websocket.send_json({"type": "error", "detail": detail})
                     continue
-                result = _finish_occlusion_challenge(call_session, tracker)
+                result = _finish_occlusion_challenge(call_session)
                 await _update_room_member(
                     call_session,
                     websocket,
@@ -3317,12 +3151,15 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     })
                     continue
                 active_challenge_prompt = call_session.get("challenge_prompt")
+                if active_challenge_prompt is None:
+                    await websocket.send_json({
+                        "type": "error",
+                        "detail": "no_active_challenge",
+                    })
+                    continue
                 asserted = msg.get("passed")
 
-                # A client NEVER decides whether it passed its own liveness
-                # challenge. `passed` is honoured only behind the same debug
-                # gate as debug_score; in any other configuration the field is
-                # ignored outright and the frames are what decide.
+                # The client assertion is honored only in explicit debug mode.
                 if asserted is not None and _debug_metrics_enabled():
                     logger.warning("challenge_response.passed honoured (debug)")
                     passed = bool(asserted)
@@ -3352,20 +3189,29 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                         active_challenge_prompt, landmarks_seq
                     )
 
-                new_state = tracker.challenge_response(bool(passed))
+                call_session["last_liveness_challenge_status"] = (
+                    "passed" if passed else "failed"
+                )
                 _clear_challenge(call_session)
-
-                if new_state == escalation.RED:
-                    await _revoke_call_session(call_session, websocket)
+                if not passed:
+                    await _revoke_call_session(
+                        call_session,
+                        websocket,
+                        "challenge_failed",
+                    )
                     return
 
-                await _update_room_member(call_session, websocket, new_state)
-
+                call_session["next_challenge_at"] = (
+                    time.time() + _next_challenge_delay()
+                )
+                await _update_room_member(call_session, websocket, tracker.state)
                 await websocket.send_json({
                     "type": "status",
-                    "state": new_state,
+                    "state": tracker.state,
                     "score": None,
                     "signals": None,
+                    "liveness_status": "passed",
+                    "visual_deepfake_detection_status": "not_implemented",
                 })
 
             else:

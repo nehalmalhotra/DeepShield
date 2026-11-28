@@ -91,7 +91,6 @@ def _run_cover_challenge(prompt, covering_hands):
 
 def _call_session(token, **overrides):
     tracker = escalation.EscalationTracker()
-    tracker.last_challenge_at = time.time()
     record = {
         "phone": "9876543210",
         "member_id": f"member-{token}",
@@ -257,8 +256,8 @@ def test_call_sessions_keep_independent_pending_evaluators(monkeypatch):
     first = _call_session("occlusion-session-one", challenge_opportunities=2)
     second = _call_session("occlusion-session-two", challenge_opportunities=2)
 
-    first_message = main._issue_live_challenge(first, first["tracker"])
-    second_message = main._issue_live_challenge(second, second["tracker"])
+    first_message = main._issue_live_challenge(first)
+    second_message = main._issue_live_challenge(second)
 
     assert first_message["challenge_id"] != second_message["challenge_id"]
     assert first["occlusion_challenge"]["evaluator"] is not second["occlusion_challenge"]["evaluator"]
@@ -271,7 +270,7 @@ def test_reconnect_reissues_same_pending_occlusion_challenge(client, monkeypatch
     token = "occlusion-reconnect-test"
     record = _call_session(token, challenge_opportunities=2)
     monkeypatch.setattr(main.random, "choice", lambda values: values[0])
-    challenge = main._issue_live_challenge(record, record["tracker"])
+    challenge = main._issue_live_challenge(record)
     challenge_id = challenge["challenge_id"]
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
@@ -316,10 +315,9 @@ def test_reconnect_reissues_same_pending_occlusion_challenge(client, monkeypatch
     main.CALL_TOKENS.pop(token, None)
 
 
-def test_failed_occlusion_does_not_revoke_yellow_call(client):
+def test_failed_occlusion_does_not_revoke_call_or_change_detector_state(client):
     token = "occlusion-failure-test"
     record = _call_session(token)
-    record["tracker"].feed_score({"score": 0.7})
     challenge = {
         "challenge_id": "failed-occlusion-id",
         "prompt": "cover_left_eye",
@@ -335,7 +333,7 @@ def test_failed_occlusion_does_not_revoke_yellow_call(client):
     record["occlusion_challenge"] = challenge
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
-        assert websocket.receive_json()["state"] == "yellow"
+        assert websocket.receive_json()["state"] == "unknown"
         assert websocket.receive_json()["type"] == "occlusion_challenge"
         websocket.send_json({
             "type": "occlusion_finish",
@@ -345,7 +343,7 @@ def test_failed_occlusion_does_not_revoke_yellow_call(client):
 
     assert result["status"] == "failed"
     assert record["revoked"] is False
-    assert record["tracker"].state == escalation.YELLOW
+    assert record["tracker"].state == "unknown"
     main.CALL_TOKENS.pop(token, None)
 
 

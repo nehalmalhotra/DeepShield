@@ -59,14 +59,15 @@ def test_documented_close_codes_are_the_ones_the_code_sends():
     assert in_code == in_doc, f"code={in_code} doc={in_doc}"
 
 
-def test_documented_signals_keys_match_the_stub():
-    signals = ml_signals.score_frame(None)["signals"]
+def test_documented_detector_contract_matches_the_unavailable_stub():
+    result = ml_signals.score_frame(None)
 
-    assert set(signals) == {"face_match", "genconvit", "geometry"}
+    assert result["status"] == "not_implemented"
+    assert result["score"] is None
+    assert result["signals"] is None
     text = _doc_text()
-    for key in signals:
-        assert f"| `{key}` | number | 0..1 |" in text
-    assert "PLACEHOLDER" in text
+    assert '"visual_deepfake_detection_status": "not_implemented"' in text
+    assert "confidence value" in text
 
 
 def test_every_prompt_key_is_documented_with_its_duration():
@@ -101,6 +102,7 @@ def test_documented_message_types_are_the_ones_implemented():
     for message_type in (
         "status", "challenge", "occlusion_challenge", "occlusion_progress",
         "occlusion_result", "error", "room_snapshot", "member_update",
+        "monitoring_snapshot", "monitoring_update",
     ):
         assert re.search(rf"^### `{message_type}`$", text, re.MULTILINE), message_type
 
@@ -136,19 +138,12 @@ def test_every_field_the_server_puts_in_a_challenge_is_documented():
     assert "**What to count down from.**" in text
 
 
-def test_doc_records_that_passed_is_debug_gated():
-    """The client-asserted challenge result is debug-only; §3 must say so in
-    the same terms as debug_score, or an extension author will trust it."""
+def test_doc_records_that_client_frames_are_rejected_and_passed_is_debug_gated():
     text = _doc_text()
 
-    gate = (
-        "Honoured only when `APP_ENV=development` and `DEBUG_METRICS=1`, "
-        "or when `APP_ENV=development` and `DEBUG_METRICS` is unset"
-    )
-    # Stated for BOTH the frame debug_score and the challenge_response passed.
-    assert text.count(gate) >= 2
-    assert "the same gate as `debug_score`" in text
-    assert "the result is server-decided" in text
+    assert "client_frames_not_authoritative" in text
+    assert "Client assertion honored only in explicit development debug mode" in text
+    assert "Outside the debug gate the result is server-decided" in text
 
 
 def test_doc_records_the_signalling_relay_fields():

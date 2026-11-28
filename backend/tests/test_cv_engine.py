@@ -80,6 +80,44 @@ def test_extract_landmarks_returns_none_for_none_frame():
     assert cv_engine.extract_landmarks(None) is None
 
 
+def test_extract_face_crop_rgb_returns_owned_rgb_crop():
+    frame = np.empty((100, 200, 3), dtype=np.uint8)
+    frame[:] = (10, 20, 30)
+    landmarks = [
+        cv_engine.Point(0.25, 0.25, 0.0),
+        cv_engine.Point(0.75, 0.75, 0.0),
+    ]
+
+    crop = cv_engine.extract_face_crop_rgb(frame, landmarks)
+
+    assert crop is not None
+    assert crop.ndim == 3
+    assert crop.shape[2] == 3
+    assert crop.dtype == np.uint8
+    assert crop[0, 0].tolist() == [30, 20, 10]
+    frame[:] = 0
+    assert crop[0, 0].tolist() == [30, 20, 10]
+
+
+@pytest.mark.parametrize(
+    "frame, landmarks",
+    [
+        (np.empty((0, 10, 3), dtype=np.uint8), [cv_engine.Point(0.5, 0.5, 0)]),
+        (np.zeros((10, 10), dtype=np.uint8), [cv_engine.Point(0.5, 0.5, 0)]),
+        (
+            np.zeros((10, 10, 3), dtype=np.uint8),
+            [cv_engine.Point(float("nan"), 0.5, 0)],
+        ),
+        (
+            np.zeros((10, 10, 3), dtype=np.uint8),
+            [cv_engine.Point(0.5, 0.5, 0)],
+        ),
+    ],
+)
+def test_extract_face_crop_rgb_rejects_unusable_data(frame, landmarks):
+    assert cv_engine.extract_face_crop_rgb(frame, landmarks) is None
+
+
 @pytest.mark.skipif(
     not os.path.exists(os.path.join(os.path.dirname(__file__), "fixtures", "face.jpg")),
     reason=(

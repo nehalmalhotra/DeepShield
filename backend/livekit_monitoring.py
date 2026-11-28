@@ -1,0 +1,1290 @@
+"""Server-side LiveKit video ingestion and participant-scoped monitoring."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import hashlib
+import logging
+import math
+import time
+
+import cv2
+import numpy as np
+from livekit import api as livekit_api
+from livekit import rtc
+
+import cv_engine
+import rooms
+import sessions
+from config import settings
+from database.mongo import PyMongoError, users_collection
+from deepfake.worker import DeepfakeInferenceWorker
+from security_limits import (
+    MAX_FRAME_HEIGHT,
+    MAX_FRAME_PIXELS,
+    MAX_FRAME_WIDTH,
+    FrameProcessingBusy,
+    run_bounded_frame_work,
+)
+from validators.behavioralBaselineLoader import (
+    load_established_behavioral_baseline,
+)
+from validators.behavioralRisk import assess_live_behaviour
+
+logger = logging.getLogger("deepshield.livekit_monitoring")
+
+MAX_MONITORED_PARTICIPANTS_PER_ROOM = 8
+ANALYSIS_INTERVAL_SECONDS = 0.2
+TRACK_FRAME_TIMEOUT_SECONDS = 5.0
+MAX_ANALYSIS_WIDTH = 640
+MONITOR_IDENTITY_PREFIX = "deepshield-monitor-"
+
+
+class LiveKitMonitoringUnavailable(RuntimeError):
+    pass
+
+
+def _finite(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _default_deepfake_summary():
+    return {
+        "status": "UNAVAILABLE",
+        "model_available": False,
+        "valid_observations": 0,
+        "minimum_observations": 3,
+        "last_observation_at": None,
+        "maximum_age_seconds": 30.0,
+        "queue_saturated": False,
+        "dropped_observations": 0,
+        "invalid_observations": 0,
+        "interpretation": "uncalibrated",
+    }
+
+
+def _empty_summary(
+    room_id,
+    identity,
+    member=None,
+    track_status="waiting_for_video",
+    deepfake_summary=None,
+):
+    member = member or {}
+    deepfake_summary = deepfake_summary or _default_deepfake_summary()
+    return {
+        "type": "monitoring_update",
+        "room_id": room_id,
+        "participant_identity": identity,
+        "analysis_source": "livekit_subscribed_track",
+        "video_track_status": track_status,
+        "identity_verification_status": member.get(
+            "identity_verification_status", "unavailable"
+        ),
+        "gaze_verification_status": member.get(
+            "gaze_verification_status", "unavailable"
+        ),
+        "behavioral_baseline_status": "unavailable",
+        "live_features": {
+            "ear": None,
+            "blink_frequency_per_minute": None,
+            "mar": None,
+            "head_pose": None,
+            "gaze": None,
+        },
+        "behavioral_deviation": None,
+        "behavioral_risk": {
+            "status": "insufficient",
+            "value": None,
+            "coverage": 0.0,
+            "reason_codes": ["no_valid_observation"],
+        },
+        "signal_quality": {
+            "status": "unavailable",
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "duplicate_frames": 0,
+            "observation_duration_ms": 0.0,
+            "reasons": [],
+        },
+        "visual_deepfake_detection_status": deepfake_summary["status"].lower(),
+        "visual_deepfake_detection": deepfake_summary,
+        "last_processed_frame_at": None,
+        "last_valid_observation_at": None,
+    }
+
+
+def _sanitize_summary(event, room_id, identity):
+    if (
+        not isinstance(event, dict)
+        or event.get("type") != "monitoring_update"
+        or event.get("room_id") != room_id
+        or event.get("participant_identity") != identity
+    ):
+        return None
+
+    def safe_status(value, allowed, fallback):
+        return value if isinstance(value, str) and value in allowed else fallback
+
+    def safe_timestamp(value):
+        if not isinstance(value, str) or len(value) > 64:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return value if parsed.tzinfo is not None else None
+
+    def safe_count(value):
+        if isinstance(value, bool):
+            return 0
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def safe_unit(value):
+        number = _finite(value)
+        return number if number is not None and 0.0 <= number <= 1.0 else None
+
+    features = event.get("live_features")
+    features = features if isinstance(features, dict) else {}
+    pose = features.get("head_pose")
+    pose = pose if isinstance(pose, dict) else {}
+    gaze = features.get("gaze")
+    gaze = gaze if isinstance(gaze, dict) else {}
+    risk = event.get("behavioral_risk")
+    risk = risk if isinstance(risk, dict) else {}
+    quality = event.get("signal_quality")
+    quality = quality if isinstance(quality, dict) else {}
+    deepfake = event.get("visual_deepfake_detection")
+    deepfake = deepfake if isinstance(deepfake, dict) else {}
+    reasons = quality.get("reasons")
+    reasons = reasons if isinstance(reasons, list) else []
+    reason_codes = risk.get("reason_codes")
+    reason_codes = reason_codes if isinstance(reason_codes, list) else []
+
+    return {
+        "type": "monitoring_update",
+        "room_id": room_id,
+        "participant_identity": identity,
+        "analysis_source": "livekit_subscribed_track",
+        "video_track_status": safe_status(
+            event.get("video_track_status"),
+            {
+                "waiting_for_video", "subscribed", "no_frames",
+                "processing_limited", "analysis_capacity_limited",
+                "analysis_unavailable", "muted",
+                "unsubscribed", "unpublished", "participant_disconnected",
+                "participant_left_room", "reconnecting", "monitor_stopped",
+                "worker_unavailable",
+            },
+            "worker_unavailable",
+        ),
+        "identity_verification_status": safe_status(
+            event.get("identity_verification_status"),
+            {"verified", "incomplete", "unavailable", "unknown"},
+            "unavailable",
+        ),
+        "gaze_verification_status": safe_status(
+            event.get("gaze_verification_status"),
+            {"passed", "failed", "unavailable", "unknown"},
+            "unavailable",
+        ),
+        "behavioral_baseline_status": safe_status(
+            event.get("behavioral_baseline_status"),
+            {"established", "provisional", "missing", "unavailable"},
+            "unavailable",
+        ),
+        "live_features": {
+            "ear": _finite(features.get("ear")),
+            "blink_frequency_per_minute": _finite(
+                features.get("blink_frequency_per_minute")
+            ),
+            "mar": _finite(features.get("mar")),
+            "head_pose": {
+                key: _finite(pose.get(key))
+                for key in ("yaw", "pitch", "roll")
+            },
+            "gaze": {
+                "x": _finite(gaze.get("x")),
+                "y": _finite(gaze.get("y")),
+            },
+        },
+        "behavioral_deviation": safe_unit(event.get("behavioral_deviation")),
+        "behavioral_risk": {
+            "status": safe_status(
+                risk.get("status"),
+                {"low_risk", "elevated_risk", "insufficient"},
+                "insufficient",
+            ),
+            "value": safe_unit(risk.get("value")),
+            "coverage": safe_unit(risk.get("coverage")) or 0.0,
+            "reason_codes": [
+                value[:64]
+                for value in reason_codes[:8]
+                if isinstance(value, str)
+            ],
+        },
+        "signal_quality": {
+            "status": safe_status(
+                quality.get("status"),
+                {"good", "insufficient_data", "unavailable"},
+                "unavailable",
+            ),
+            "valid_frames": safe_count(quality.get("valid_frames", 0)),
+            "invalid_frames": safe_count(quality.get("invalid_frames", 0)),
+            "duplicate_frames": safe_count(quality.get("duplicate_frames", 0)),
+            "observation_duration_ms": _finite(
+                quality.get("observation_duration_ms")
+            ) or 0.0,
+            "reasons": [
+                value[:64] for value in reasons[:8] if isinstance(value, str)
+            ],
+        },
+        "visual_deepfake_detection_status": safe_status(
+            deepfake.get("status"),
+            {
+                "UNAVAILABLE",
+                "INSUFFICIENT_DATA",
+                "PROCESSING",
+                "PRELIMINARY_SIGNAL",
+            },
+            "UNAVAILABLE",
+        ).lower(),
+        "visual_deepfake_detection": {
+            "status": safe_status(
+                deepfake.get("status"),
+                {
+                    "UNAVAILABLE",
+                    "INSUFFICIENT_DATA",
+                    "PROCESSING",
+                    "PRELIMINARY_SIGNAL",
+                },
+                "UNAVAILABLE",
+            ),
+            "model_available": (
+                deepfake.get("model_available")
+                if isinstance(deepfake.get("model_available"), bool)
+                else False
+            ),
+            "valid_observations": min(
+                safe_count(deepfake.get("valid_observations", 0)), 16
+            ),
+            "minimum_observations": min(
+                max(1, safe_count(deepfake.get("minimum_observations", 3))),
+                16,
+            ),
+            "last_observation_at": safe_timestamp(
+                deepfake.get("last_observation_at")
+            ),
+            "maximum_age_seconds": min(
+                max(_finite(deepfake.get("maximum_age_seconds")) or 30.0, 10.0),
+                120.0,
+            ),
+            "queue_saturated": (
+                deepfake.get("queue_saturated")
+                if isinstance(deepfake.get("queue_saturated"), bool)
+                else False
+            ),
+            "dropped_observations": min(
+                safe_count(deepfake.get("dropped_observations", 0)), 1000000
+            ),
+            "invalid_observations": min(
+                safe_count(deepfake.get("invalid_observations", 0)), 1000000
+            ),
+            "interpretation": "uncalibrated",
+        },
+        "last_processed_frame_at": safe_timestamp(
+            event.get("last_processed_frame_at")
+        ),
+        "last_valid_observation_at": safe_timestamp(
+            event.get("last_valid_observation_at")
+        ),
+    }
+
+
+def _profile_baseline(profile):
+    loaded = load_established_behavioral_baseline(profile)
+    if loaded["status"] == "available":
+        return "established", loaded
+    if isinstance(profile, dict) and profile.get("status") == "provisional":
+        return "provisional", loaded
+    if profile is None:
+        return "missing", loaded
+    return "unavailable", loaded
+
+
+def _baseline_for_risk(baseline_load):
+    snapshot = baseline_load.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return None
+    return {
+        "version": snapshot["profile_version"],
+        "status": "established",
+        "baseline": {
+            "version": snapshot["baseline_version"],
+            "status": "established",
+            "features": snapshot["features"],
+            "consistency": snapshot["consistency"],
+        },
+    }
+
+
+def _frame_to_bgr(video_frame):
+    width = int(video_frame.width)
+    height = int(video_frame.height)
+    if (
+        width < 1
+        or height < 1
+        or width > MAX_FRAME_WIDTH
+        or height > MAX_FRAME_HEIGHT
+        or width * height > MAX_FRAME_PIXELS
+    ):
+        return None
+
+    frame = (
+        video_frame
+        if video_frame.type == rtc.VideoBufferType.RGB24
+        else video_frame.convert(rtc.VideoBufferType.RGB24)
+    )
+    rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(
+        (frame.height, frame.width, 3)
+    )
+    if frame.width > MAX_ANALYSIS_WIDTH:
+        resized_height = max(
+            1, round(frame.height * MAX_ANALYSIS_WIDTH / frame.width)
+        )
+        rgb = cv2.resize(
+            rgb,
+            (MAX_ANALYSIS_WIDTH, resized_height),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def process_livekit_video_frame(
+    video_frame,
+    behavioral_state,
+    baseline_load,
+    monotonic_timestamp_ms,
+    frame_id,
+    frame_hash,
+    include_deepfake_input=False,
+):
+    """Analyze behavior and optionally return internal single-face crop inputs."""
+    frame = _frame_to_bgr(video_frame)
+    if frame is None:
+        observation = sessions.process_live_behavioral_frame(
+            behavioral_state,
+            None,
+            monotonic_timestamp_ms,
+            frame_id=frame_id,
+            frame_hash=frame_hash,
+        )
+        snapshot = sessions.snapshot_live_behavioral(behavioral_state)
+        return {
+            "valid": False,
+            "reason": "invalid_frame_dimensions",
+            "observation": observation,
+            "snapshot": snapshot,
+            "measurements": None,
+            "risk": None,
+            "deepfake_frame_bgr": None,
+            "deepfake_landmarks": None,
+        }
+
+    if not cv_engine.occlusion_frame_quality(frame):
+        landmarks = None
+        face_count = 0
+        rejection_reason = "poor_lighting"
+    else:
+        landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+        rejection_reason = (
+            "face_not_found"
+            if face_count == 0
+            else "multiple_faces"
+            if face_count > 1
+            else None
+        )
+
+    usable_landmarks = landmarks if face_count == 1 else None
+    observation = sessions.process_live_behavioral_frame(
+        behavioral_state,
+        usable_landmarks,
+        monotonic_timestamp_ms,
+        frame_id=frame_id,
+        frame_hash=frame_hash,
+    )
+    snapshot = sessions.snapshot_live_behavioral(behavioral_state)
+    measurements = None
+    risk = None
+    deepfake_frame_bgr = None
+    deepfake_landmarks = None
+
+    if usable_landmarks is not None and observation.get("frame_quality_status") == "valid":
+        blink_frequency = snapshot["live_features"]["blink"][
+            "frequency_per_minute"
+        ]
+        gaze_x, gaze_y = cv_engine.estimate_gaze(usable_landmarks)
+        measurements = {
+            "ear": _finite(observation.get("ear")),
+            "blink_frequency_per_minute": (
+                _finite(blink_frequency[-1]) if blink_frequency else None
+            ),
+            "mar": _finite(observation.get("mar")),
+            "head_pose": {
+                key: _finite(value)
+                for key, value in (observation.get("head_pose") or {}).items()
+            },
+            "gaze": {"x": _finite(gaze_x), "y": _finite(gaze_y)},
+        }
+        baseline = _baseline_for_risk(baseline_load)
+        if baseline is not None:
+            risk = assess_live_behaviour(
+                baseline,
+                snapshot["live_features"],
+                snapshot["quality"],
+            )
+        if include_deepfake_input:
+            deepfake_frame_bgr = frame
+            deepfake_landmarks = usable_landmarks
+
+    return {
+        "valid": measurements is not None,
+        "reason": rejection_reason or (
+            "duplicate_frame_content"
+            if observation.get("frame_quality_status") == "duplicate"
+            else None
+            if measurements is not None
+            else "invalid_behavioral_observation"
+        ),
+        "observation": observation,
+        "snapshot": snapshot,
+        "measurements": measurements,
+        "risk": risk,
+        "deepfake_frame_bgr": deepfake_frame_bgr,
+        "deepfake_landmarks": deepfake_landmarks,
+    }
+
+
+def _record_rejected_frame(
+    behavioral_state,
+    monotonic_timestamp_ms,
+    frame_id,
+    frame_hash,
+):
+    observation = sessions.process_live_behavioral_frame(
+        behavioral_state,
+        None,
+        monotonic_timestamp_ms,
+        frame_id=frame_id,
+        frame_hash=frame_hash,
+    )
+    return observation, sessions.snapshot_live_behavioral(behavioral_state)
+
+
+class ParticipantPipeline:
+    def __init__(self, room_monitor, identity, member, baseline_status, baseline_load):
+        self.room_monitor = room_monitor
+        self.room_id = room_monitor.room_id
+        self.identity = identity
+        self.baseline_status = baseline_status
+        self.baseline_load = baseline_load
+        self.behavioral_state = {}
+        self.track = None
+        self.track_sid = None
+        self.stream_task = None
+        self.last_media_timestamp_us = None
+        self.last_frame_hash = None
+        self.last_analysis_monotonic = 0.0
+        self.last_publish_monotonic = 0.0
+        self.last_valid_observation_at = None
+        self.latest_measurements = None
+        self.latest_risk = None
+        self.latest_signal_quality = {
+            "status": "insufficient_data",
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "duplicate_frames": 0,
+            "observation_duration_ms": 0.0,
+            "reasons": [],
+        }
+        self.latest_frame_at = None
+        self.video_track_status = "waiting_for_video"
+        self.member = member
+
+    def summary(self):
+        result = _empty_summary(
+            self.room_id,
+            self.identity,
+            self.member,
+            self.video_track_status,
+            self.room_monitor.service.deepfake_worker.snapshot(
+                self.room_id,
+                self.identity,
+            ),
+        )
+        result["behavioral_baseline_status"] = self.baseline_status
+        result["live_features"] = self.latest_measurements or result["live_features"]
+        result["behavioral_deviation"] = (
+            self.latest_risk.get("risk")
+            if self.latest_risk and self.latest_risk.get("status")
+            in {"low_risk", "elevated_risk"}
+            else None
+        )
+        if self.latest_risk is not None:
+            result["behavioral_risk"] = {
+                "status": self.latest_risk.get("status", "insufficient"),
+                "value": result["behavioral_deviation"],
+                "coverage": _finite(self.latest_risk.get("coverage")) or 0.0,
+                "reason_codes": list(self.latest_risk.get("reason_codes") or []),
+            }
+        result["signal_quality"] = dict(self.latest_signal_quality)
+        result["last_processed_frame_at"] = self.latest_frame_at
+        result["last_valid_observation_at"] = self.last_valid_observation_at
+        return result
+
+    async def start_track(self, track):
+        if self.track_sid == track.sid and self.stream_task is not None:
+            return
+        await self.stop_track()
+        self.behavioral_state = {}
+        self.last_media_timestamp_us = None
+        self.last_frame_hash = None
+        self.last_analysis_monotonic = 0.0
+        self.latest_measurements = None
+        self.latest_risk = None
+        self.latest_signal_quality = {
+            "status": "insufficient_data",
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "duplicate_frames": 0,
+            "observation_duration_ms": 0.0,
+            "reasons": [],
+        }
+        self.track = track
+        self.track_sid = track.sid
+        self.room_monitor.service.deepfake_worker.register_track(
+            self.room_id,
+            self.identity,
+            track.sid,
+        )
+        self.video_track_status = "subscribed"
+        self.stream_task = self.room_monitor.spawn(self._consume_track(track))
+        await self.room_monitor.service.publish(self.summary())
+
+    async def stop_track(self):
+        task = self.stream_task
+        track_sid = self.track_sid
+        self.stream_task = None
+        self.track = None
+        self.track_sid = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if track_sid is not None:
+            self.room_monitor.service.deepfake_worker.clear_track(
+                self.room_id,
+                self.identity,
+                track_sid,
+            )
+
+    async def _consume_track(self, track):
+        stream = rtc.VideoStream(
+            track,
+            capacity=1,
+            format=rtc.VideoBufferType.RGB24,
+        )
+        self.room_monitor.streams.add(stream)
+        try:
+            while self.track_sid == track.sid:
+                try:
+                    frame_event = await asyncio.wait_for(
+                        stream.__anext__(),
+                        timeout=TRACK_FRAME_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    self.video_track_status = "no_frames"
+                    self.latest_measurements = None
+                    self.latest_risk = None
+                    self.latest_signal_quality = {
+                        **self.latest_signal_quality,
+                        "status": "unavailable",
+                        "reasons": ["no_recent_frames"],
+                    }
+                    await self.room_monitor.service.publish(self.summary())
+                    continue
+                stale_timestamp = (
+                    self.last_media_timestamp_us is not None
+                    and frame_event.timestamp_us <= self.last_media_timestamp_us
+                )
+                if not stale_timestamp:
+                    self.last_media_timestamp_us = frame_event.timestamp_us
+                now = time.monotonic()
+                if now - self.last_analysis_monotonic < ANALYSIS_INTERVAL_SECONDS:
+                    continue
+                self.last_analysis_monotonic = now
+                frame_hash = hashlib.sha256(frame_event.frame.data).hexdigest()
+                frame_id = f"{track.sid}:{frame_event.timestamp_us}"
+                timestamp_ms = now * 1000.0
+                deepfake_sample_due = (
+                    self.room_monitor.service.deepfake_worker.should_sample(
+                        self.room_id, self.identity, track.sid
+                    )
+                )
+                deepfake_due = (
+                    deepfake_sample_due
+                    and not stale_timestamp
+                    and frame_hash != self.last_frame_hash
+                )
+                if deepfake_sample_due and not deepfake_due:
+                    self.room_monitor.service.deepfake_worker.record_dropped_observation(
+                        self.room_id,
+                        self.identity,
+                        track.sid,
+                    )
+                try:
+                    if stale_timestamp:
+                        _observation, snapshot = await run_bounded_frame_work(
+                            _record_rejected_frame,
+                            self.behavioral_state,
+                            timestamp_ms,
+                            frame_id,
+                            frame_hash,
+                        )
+                        result = {
+                            "valid": False,
+                            "reason": "stale_media_timestamp",
+                            "snapshot": snapshot,
+                            "measurements": None,
+                            "risk": None,
+                        }
+                    elif frame_hash == self.last_frame_hash:
+                        _observation, snapshot = await run_bounded_frame_work(
+                            _record_rejected_frame,
+                            self.behavioral_state,
+                            timestamp_ms,
+                            frame_id,
+                            frame_hash,
+                        )
+                        result = {
+                            "valid": False,
+                            "reason": "duplicate_frame_content",
+                            "snapshot": snapshot,
+                            "measurements": None,
+                            "risk": None,
+                        }
+                    else:
+                        frame_work_args = (
+                            frame_event.frame,
+                            self.behavioral_state,
+                            self.baseline_load,
+                            timestamp_ms,
+                            frame_id,
+                            frame_hash,
+                        )
+                        if deepfake_due:
+                            deepfake_frame_work_args = (
+                                *frame_work_args,
+                                True,
+                            )
+                            result = await run_bounded_frame_work(
+                                process_livekit_video_frame,
+                                *deepfake_frame_work_args,
+                            )
+                        else:
+                            result = await run_bounded_frame_work(
+                                process_livekit_video_frame,
+                                *frame_work_args,
+                            )
+                except FrameProcessingBusy:
+                    self.video_track_status = "processing_limited"
+                    continue
+                except (RuntimeError, ValueError, cv2.error):
+                    logger.exception(
+                        "LiveKit frame analysis failed room=%s participant=%s track=%s.",
+                        self.room_id,
+                        self.identity,
+                        track.sid,
+                    )
+                    self.last_frame_hash = frame_hash
+                    self.video_track_status = "analysis_unavailable"
+                    self.latest_measurements = None
+                    self.latest_risk = {
+                        "status": "insufficient",
+                        "risk": None,
+                        "coverage": 0.0,
+                        "reason_codes": ["analysis_error"],
+                    }
+                    self.latest_signal_quality = {
+                        **self.latest_signal_quality,
+                        "status": "unavailable",
+                        "reasons": ["analysis_error"],
+                    }
+                    if deepfake_due:
+                        self.room_monitor.service.deepfake_worker.record_invalid_observation(
+                            self.room_id,
+                            self.identity,
+                            track.sid,
+                        )
+                    self.latest_frame_at = datetime.now(timezone.utc).isoformat()
+                    if now - self.last_publish_monotonic >= 1.0:
+                        self.last_publish_monotonic = now
+                        await self.room_monitor.service.publish(self.summary())
+                    continue
+
+                self.last_frame_hash = frame_hash
+                self.video_track_status = "subscribed"
+                self.latest_frame_at = datetime.now(timezone.utc).isoformat()
+                if deepfake_due:
+                    deepfake_frame = result.get("deepfake_frame_bgr")
+                    deepfake_landmarks = result.get("deepfake_landmarks")
+                    if (
+                        result.get("valid")
+                        and deepfake_frame is not None
+                        and deepfake_landmarks is not None
+                    ):
+                        self.room_monitor.service.deepfake_worker.submit_face_landmarks(
+                            self.room_id,
+                            self.identity,
+                            track.sid,
+                            frame_id,
+                            deepfake_frame,
+                            deepfake_landmarks,
+                        )
+                    else:
+                        self.room_monitor.service.deepfake_worker.record_invalid_observation(
+                            self.room_id,
+                            self.identity,
+                            track.sid,
+                        )
+                snapshot = result.get("snapshot") or {}
+                quality = snapshot.get("quality") or {}
+                reasons = [result["reason"]] if result.get("reason") else []
+                if result.get("valid"):
+                    self.latest_measurements = result["measurements"]
+                    self.last_valid_observation_at = self.latest_frame_at
+                    self.latest_signal_quality = {
+                        "status": "good",
+                        "valid_frames": quality.get("valid_frames", 0),
+                        "invalid_frames": quality.get("invalid_frames", 0),
+                        "duplicate_frames": quality.get("duplicate_frames", 0),
+                        "observation_duration_ms": quality.get(
+                            "observation_duration_ms", 0.0
+                        ),
+                        "reasons": [],
+                    }
+                    if result.get("risk") is not None:
+                        self.latest_risk = result["risk"]
+                else:
+                    self.latest_measurements = None
+                    self.latest_signal_quality = {
+                        "status": "insufficient_data",
+                        "valid_frames": quality.get("valid_frames", 0),
+                        "invalid_frames": quality.get("invalid_frames", 0),
+                        "duplicate_frames": quality.get("duplicate_frames", 0),
+                        "observation_duration_ms": quality.get(
+                            "observation_duration_ms", 0.0
+                        ),
+                        "reasons": reasons,
+                    }
+                    self.latest_risk = {
+                        "status": "insufficient",
+                        "risk": None,
+                        "coverage": 0.0,
+                        "reason_codes": reasons or ["insufficient_observation"],
+                    }
+
+                if now - self.last_publish_monotonic >= 1.0:
+                    self.last_publish_monotonic = now
+                    await self.room_monitor.service.publish(self.summary())
+        finally:
+            self.room_monitor.streams.discard(stream)
+            await stream.aclose()
+
+
+class RoomMonitor:
+    def __init__(self, service, room_id):
+        self.service = service
+        self.room_id = room_id
+        self.identity = f"{MONITOR_IDENTITY_PREFIX}{room_id}"
+        self.room = rtc.Room()
+        self.loop = None
+        self.connected = False
+        self.connection_attempted = False
+        self.closing = False
+        self.tasks = set()
+        self.streams = set()
+        self.pipelines = {}
+        self.active_track_sids = {}
+        self.requested_publications = {}
+        self.pending_publications = {}
+        self.latest = {}
+
+    def spawn(self, coroutine):
+        task = self.loop.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task):
+        self.tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "LiveKit monitoring task failed room=%s (%s).",
+                self.room_id,
+                type(error).__name__,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    def _schedule(self, coroutine):
+        self.loop.call_soon_threadsafe(self.spawn, coroutine)
+
+    async def start(self):
+        self.loop = asyncio.get_running_loop()
+        self.room.on(
+            "track_published",
+            lambda publication, participant: self._schedule(
+                self._on_track_published(publication, participant)
+            ),
+        )
+        self.room.on(
+            "track_subscribed",
+            lambda track, publication, participant: self._schedule(
+                self._on_track_subscribed(track, publication, participant)
+            ),
+        )
+        self.room.on(
+            "track_unsubscribed",
+            lambda track, publication, participant: self._schedule(
+                self._on_track_unsubscribed(publication, participant)
+            ),
+        )
+        self.room.on(
+            "track_unpublished",
+            lambda publication, participant: self._schedule(
+                self._on_track_unpublished(publication, participant)
+            ),
+        )
+        self.room.on(
+            "track_muted",
+            lambda publication, participant: self._schedule(
+                self._on_track_muted(publication, participant)
+            ),
+        )
+        self.room.on(
+            "track_unmuted",
+            lambda publication, participant: self._schedule(
+                self._on_track_unmuted(publication, participant)
+            ),
+        )
+        self.room.on(
+            "participant_connected",
+            lambda participant: self._schedule(
+                self._on_participant_connected(participant)
+            ),
+        )
+        self.room.on(
+            "participant_disconnected",
+            lambda participant: self._schedule(
+                self._on_participant_disconnected(participant)
+            ),
+        )
+        self.room.on(
+            "reconnecting",
+            lambda: self._schedule(self._on_reconnecting()),
+        )
+        self.room.on(
+            "reconnected",
+            lambda: self._schedule(self._on_reconnected()),
+        )
+        self.connection_attempted = True
+        await self.room.connect(
+            settings.livekit_url,
+            self.service.worker_token(self.room_id, self.identity),
+            options=rtc.RoomOptions(auto_subscribe=False),
+        )
+        self.connected = True
+
+        room = rooms.get_room(self.room_id)
+        if room is not None:
+            for identity, member in list(room["members"].items()):
+                await self._ensure_pipeline(identity, member)
+        for participant in list(self.room.remote_participants.values()):
+            await self._on_participant_connected(participant)
+
+    def _is_monitor(self, participant):
+        return participant.identity.startswith(MONITOR_IDENTITY_PREFIX)
+
+    def _member(self, identity):
+        room = rooms.get_room(self.room_id)
+        return room["members"].get(identity) if room is not None else None
+
+    async def _ensure_pipeline(self, identity, member=None):
+        if identity.startswith(MONITOR_IDENTITY_PREFIX):
+            return None
+        member = member or self._member(identity)
+        if member is None:
+            return None
+        pipeline = self.pipelines.get(identity)
+        if pipeline is not None:
+            pipeline.member = member
+            return pipeline
+
+        try:
+            user = await asyncio.to_thread(
+                users_collection.find_one,
+                {"member_id": identity},
+            )
+        except PyMongoError:
+            logger.exception(
+                "Behavioral baseline lookup failed room=%s participant=%s.",
+                self.room_id,
+                identity,
+            )
+            baseline_status = "unavailable"
+            baseline_load = {"status": "unavailable", "snapshot": None}
+        else:
+            profile = user.get("behavioral_profile") if isinstance(user, dict) else None
+            baseline_status, baseline_load = _profile_baseline(profile)
+            if user is None:
+                baseline_status = "missing"
+
+        pipeline = ParticipantPipeline(
+            self,
+            identity,
+            member,
+            baseline_status,
+            baseline_load,
+        )
+        self.pipelines[identity] = pipeline
+        await self.service.publish(pipeline.summary())
+        return pipeline
+
+    async def _on_participant_connected(self, participant):
+        if self._is_monitor(participant):
+            return
+        pipeline = await self._ensure_pipeline(participant.identity)
+        if pipeline is None:
+            return
+        for publication in list(participant.track_publications.values()):
+            await self._on_track_published(publication, participant)
+
+    async def _on_track_published(self, publication, participant):
+        if self._is_monitor(participant):
+            return
+        if (
+            publication.kind != rtc.TrackKind.KIND_VIDEO
+            or publication.source != rtc.TrackSource.SOURCE_CAMERA
+        ):
+            return
+        pipeline = await self._ensure_pipeline(participant.identity)
+        if pipeline is None:
+            return
+
+        active_sid = self.active_track_sids.get(participant.identity)
+        requested_sid = self.requested_publications.get(participant.identity)
+        if (
+            active_sid is None
+            and requested_sid is None
+            and len(self.requested_publications) >= MAX_MONITORED_PARTICIPANTS_PER_ROOM
+        ):
+            self.pending_publications[participant.identity] = publication
+            pipeline.video_track_status = "analysis_capacity_limited"
+            await self.service.publish(pipeline.summary())
+            return
+        publication.set_subscribed(True)
+        self.requested_publications[participant.identity] = publication.sid
+
+    async def _on_track_subscribed(self, track, publication, participant):
+        if self._is_monitor(participant) or track.kind != rtc.TrackKind.KIND_VIDEO:
+            return
+        if publication.source != rtc.TrackSource.SOURCE_CAMERA:
+            return
+        pipeline = await self._ensure_pipeline(participant.identity)
+        if pipeline is None:
+            return
+        self.requested_publications[participant.identity] = publication.sid
+        self.active_track_sids[participant.identity] = track.sid
+        self.pending_publications.pop(participant.identity, None)
+        await pipeline.start_track(track)
+
+    async def _finish_track(self, identity, publication, status):
+        sid = getattr(publication, "sid", None)
+        if self.active_track_sids.get(identity) == sid:
+            self.active_track_sids.pop(identity, None)
+            self.requested_publications.pop(identity, None)
+            pipeline = self.pipelines.get(identity)
+            if pipeline is not None:
+                await pipeline.stop_track()
+                pipeline.video_track_status = status
+                pipeline.latest_measurements = None
+                pipeline.latest_risk = None
+                pipeline.latest_signal_quality = {
+                    "status": "unavailable",
+                    "valid_frames": 0,
+                    "invalid_frames": 0,
+                    "duplicate_frames": 0,
+                    "observation_duration_ms": 0.0,
+                    "reasons": [status],
+                }
+                await self.service.publish(pipeline.summary())
+        self.pending_publications.pop(identity, None)
+        await self._subscribe_pending()
+
+    async def _on_track_unsubscribed(self, publication, participant):
+        if self._is_monitor(participant):
+            return
+        await self._finish_track(
+            participant.identity,
+            publication,
+            "unsubscribed",
+        )
+
+    async def _on_track_unpublished(self, publication, participant):
+        if self._is_monitor(participant):
+            return
+        await self._finish_track(
+            participant.identity,
+            publication,
+            "unpublished",
+        )
+
+    async def _on_track_muted(self, publication, participant):
+        if self._is_monitor(participant):
+            return
+        if self.active_track_sids.get(participant.identity) != publication.sid:
+            return
+        pipeline = self.pipelines.get(participant.identity)
+        if pipeline is not None:
+            await pipeline.stop_track()
+            pipeline.video_track_status = "muted"
+            pipeline.latest_measurements = None
+            pipeline.latest_risk = None
+            await self.service.publish(pipeline.summary())
+
+    async def _on_track_unmuted(self, publication, participant):
+        if self._is_monitor(participant):
+            return
+        track = publication.track
+        if track is not None:
+            await self._on_track_subscribed(track, publication, participant)
+
+    async def _on_participant_disconnected(self, participant):
+        if self._is_monitor(participant):
+            return
+        identity = participant.identity
+        pipeline = self.pipelines.pop(identity, None)
+        self.active_track_sids.pop(identity, None)
+        self.requested_publications.pop(identity, None)
+        self.pending_publications.pop(identity, None)
+        if pipeline is not None:
+            await pipeline.stop_track()
+            pipeline.video_track_status = "participant_disconnected"
+            pipeline.latest_measurements = None
+            pipeline.latest_risk = None
+            await self.service.publish(pipeline.summary())
+        await self._subscribe_pending()
+
+    async def _subscribe_pending(self):
+        if len(self.requested_publications) >= MAX_MONITORED_PARTICIPANTS_PER_ROOM:
+            return
+        for identity, publication in list(self.pending_publications.items()):
+            if self._member(identity) is None:
+                self.pending_publications.pop(identity, None)
+                continue
+            publication.set_subscribed(True)
+            self.requested_publications[identity] = publication.sid
+            self.pending_publications.pop(identity, None)
+            if len(self.requested_publications) >= MAX_MONITORED_PARTICIPANTS_PER_ROOM:
+                break
+
+    async def remove_member(self, identity):
+        pipeline = self.pipelines.pop(identity, None)
+        self.active_track_sids.pop(identity, None)
+        self.requested_publications.pop(identity, None)
+        self.pending_publications.pop(identity, None)
+        if pipeline is not None:
+            await pipeline.stop_track()
+            pipeline.video_track_status = "participant_left_room"
+            pipeline.latest_measurements = None
+            pipeline.latest_risk = None
+            await self.service.publish(pipeline.summary())
+        await self._subscribe_pending()
+
+    async def _on_reconnecting(self):
+        for identity, pipeline in list(self.pipelines.items()):
+            await pipeline.stop_track()
+            pipeline.video_track_status = "reconnecting"
+            pipeline.latest_measurements = None
+            pipeline.latest_risk = None
+            await self.service.publish(pipeline.summary())
+        self.active_track_sids.clear()
+        self.requested_publications.clear()
+
+    async def _on_reconnected(self):
+        for participant in list(self.room.remote_participants.values()):
+            await self._on_participant_connected(participant)
+
+    async def close(self):
+        self.closing = True
+        for identity, pipeline in list(self.pipelines.items()):
+            await pipeline.stop_track()
+            pipeline.video_track_status = "monitor_stopped"
+            await self.service.publish(pipeline.summary())
+        for task in list(self.tasks):
+            if not task.done():
+                task.cancel()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.connection_attempted:
+            try:
+                await self.room.disconnect()
+            finally:
+                self.connected = False
+                self.connection_attempted = False
+
+
+class LiveKitMonitoringService:
+    def __init__(self):
+        self.monitors = {}
+        self.lock = asyncio.Lock()
+        self.deepfake_worker = DeepfakeInferenceWorker(
+            on_participant_changed=self._publish_deepfake_participant,
+            on_all_participants_changed=self._publish_all_deepfake_participants,
+        )
+
+    async def _publish_deepfake_participant(self, room_id, identity):
+        monitor = self.monitors.get(room_id)
+        pipeline = monitor.pipelines.get(identity) if monitor is not None else None
+        if pipeline is not None:
+            await self.publish(pipeline.summary())
+
+    async def _publish_all_deepfake_participants(self):
+        for room_id, monitor in list(self.monitors.items()):
+            for identity, pipeline in list(monitor.pipelines.items()):
+                await self._publish_deepfake_participant(room_id, identity)
+
+    def worker_token(self, room_id, identity):
+        return (
+            livekit_api.AccessToken(
+                settings.livekit_api_key,
+                settings.livekit_api_secret,
+            )
+            .with_identity(identity)
+            .with_name("DeepShield monitoring")
+            .with_ttl(timedelta(seconds=3600))
+            .with_grants(
+                livekit_api.VideoGrants(
+                    room=room_id,
+                    room_join=True,
+                    room_create=False,
+                    can_publish=False,
+                    can_subscribe=True,
+                    can_publish_data=False,
+                )
+            )
+            .to_jwt()
+        )
+
+    async def ensure_room_started(self, room_id):
+        async with self.lock:
+            existing = self.monitors.get(room_id)
+            if existing is not None and existing.connected:
+                await self.deepfake_worker.start()
+                return
+            monitor = RoomMonitor(self, room_id)
+            self.monitors[room_id] = monitor
+            try:
+                await monitor.start()
+                await self.deepfake_worker.start()
+            except Exception as exc:
+                self.monitors.pop(room_id, None)
+                await monitor.close()
+                logger.exception("Could not start LiveKit monitor room=%s.", room_id)
+                raise LiveKitMonitoringUnavailable(
+                    "server_side_media_monitor_unavailable"
+                ) from exc
+
+    async def publish(self, event):
+        if not isinstance(event, dict):
+            logger.warning("Dropped malformed monitoring event.")
+            return
+        room_id = event.get("room_id")
+        if not isinstance(room_id, str) or not room_id:
+            logger.warning("Dropped monitoring event without a room identity.")
+            return
+        monitor = self.monitors.get(room_id)
+        if monitor is None:
+            return
+        identity = event.get("participant_identity")
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or monitor._member(identity) is None
+        ):
+            return
+        sanitized = _sanitize_summary(event, monitor.room_id, identity)
+        if sanitized is None:
+            logger.warning(
+                "Dropped monitoring event with mismatched room or identity."
+            )
+            return
+        monitor.latest[identity] = sanitized
+        await rooms.broadcast(monitor.room_id, sanitized)
+
+    def snapshot(self, room_id):
+        monitor = self.monitors.get(room_id)
+        room = rooms.get_room(room_id)
+        if room is None:
+            return []
+        if monitor is None:
+            return [
+                _empty_summary(
+                    room_id,
+                    identity,
+                    member,
+                    "worker_unavailable",
+                    self.deepfake_worker.snapshot(room_id, identity),
+                )
+                for identity, member in room["members"].items()
+            ]
+        return [
+            dict(monitor.latest[identity])
+            if identity in monitor.latest
+            else _empty_summary(
+                room_id,
+                identity,
+                member,
+                "waiting_for_video" if monitor.connected else "worker_unavailable",
+            )
+            for identity, member in room["members"].items()
+        ]
+
+    async def remove_member(self, room_id, identity):
+        monitor = self.monitors.get(room_id)
+        if monitor is not None:
+            await monitor.remove_member(identity)
+        self.deepfake_worker.clear_participant(room_id, identity)
+
+    async def stop_room(self, room_id):
+        async with self.lock:
+            monitor = self.monitors.pop(room_id, None)
+            if monitor is not None:
+                await monitor.close()
+        self.deepfake_worker.clear_room(room_id)
+
+    async def close(self):
+        for room_id in list(self.monitors):
+            await self.stop_room(room_id)
+        await self.deepfake_worker.close()
+
+
+livekit_monitoring = LiveKitMonitoringService()

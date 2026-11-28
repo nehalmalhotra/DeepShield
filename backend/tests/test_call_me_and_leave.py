@@ -5,7 +5,6 @@ from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
 import rooms
-from test_support import VALID_JPEG_DATA_URL
 
 PHONE = "9876543210"
 
@@ -28,7 +27,6 @@ def client():
 
 def _call_token(token="me-test-token", phone=PHONE, name="Alice", member_id="mid-me"):
     tracker = main.EscalationTracker()
-    tracker.last_challenge_at = main.time.time()
     main.CALL_TOKENS[token] = {
         "phone": phone,
         "member_id": member_id,
@@ -38,6 +36,8 @@ def _call_token(token="me-test-token", phone=PHONE, name="Alice", member_id="mid
         "tracker": tracker,
         "challenge_prompt": None,
         "challenge_started_at": None,
+        "next_challenge_at": None,
+        "last_liveness_challenge_status": "passed",
         "revoked": False,
     }
     return token
@@ -59,9 +59,11 @@ def test_call_me_reports_a_fresh_session(client):
         "phone_masked": "******3210",
         "member_id": "mid-me",
         "room_id": None,
-        "state": "green",
+        "state": "unknown",
         "score": None,
         "challenge_pending": False,
+        "liveness_status": "passed",
+        "visual_deepfake_detection_status": "not_implemented",
         "revoked": False,
     }
 
@@ -69,32 +71,42 @@ def test_call_me_reports_a_fresh_session(client):
 def test_call_me_reports_room_state_score_and_pending_challenge(client):
     token = _call_token()
     room_id = client.post("/call/rooms", headers=auth(token)).json()["room_id"]
+    main.CALL_TOKENS[token]["next_challenge_at"] = main.time.time()
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()  # room_snapshot
-        websocket.receive_json()  # opening status
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.7})
-        assert websocket.receive_json()["state"] == "yellow"
-        assert websocket.receive_json()["type"] == "challenge"
+        websocket.receive_json()  # monitoring_snapshot
+        assert websocket.receive_json()["state"] == "unknown"
+        assert websocket.receive_json()["type"] in {"challenge", "occlusion_challenge"}
 
         body = client.get("/call/me", headers=auth(token)).json()
 
     assert body["room_id"] == room_id
-    assert body["state"] == "yellow"
-    assert body["score"] == 0.7
+    assert body["state"] == "unknown"
+    assert body["score"] is None
     assert body["challenge_pending"] is True
     assert body["revoked"] is False
 
 
-def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client):
+def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client, monkeypatch):
+    monkeypatch.setattr(
+        main, "_select_live_challenge_prompt", lambda _session: "blink_smile",
+    )
     token = _call_token()
+    client.post("/call/rooms", headers=auth(token))
+    main.CALL_TOKENS[token]["next_challenge_at"] = main.time.time()
 
     websocket = client.websocket_connect(f"/call/monitor?token={token}")
     websocket.__enter__()
     try:
-        assert websocket.receive_json()["state"] == "green"
-        websocket.send_json({"type": "frame", "frame": VALID_JPEG_DATA_URL, "debug_score": 0.3})
-        assert websocket.receive_json()["state"] == "red"
+        websocket.receive_json()  # room_snapshot
+        websocket.receive_json()  # monitoring_snapshot
+        assert websocket.receive_json()["state"] == "unknown"
+        websocket.receive_json()  # challenge
+        websocket.send_json({"type": "challenge_response", "frames": []})
+        failed = websocket.receive_json()
+        assert failed["state"] == "unknown"
+        assert failed["liveness_status"] == "failed"
         with pytest.raises(WebSocketDisconnect):
             websocket.receive_json()
     finally:
@@ -108,7 +120,7 @@ def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client):
     # 200, not 401: the client has to learn *why* it is locked out.
     assert response.status_code == 200
     assert response.json()["revoked"] is True
-    assert response.json()["state"] == "red"
+    assert response.json()["state"] == "unknown"
     # Everything else still 401s on that token.
     assert client.post("/call/rooms", headers=auth(token)).status_code == 401
 
