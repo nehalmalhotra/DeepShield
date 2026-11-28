@@ -183,7 +183,7 @@ def test_duplicate_low_quality_and_missing_feature_sessions_are_excluded():
     assert baseline["exclusion_counts"]["insufficient_observation_duration"] == 1
 
 
-def test_inconsistent_session_does_not_establish_baseline():
+def test_one_inconsistent_feature_is_excluded_but_no_longer_blocks_establishment():
     profile = {
         "enrollment_sessions": [
             _history_session("session-1", ear=0.40),
@@ -195,8 +195,65 @@ def test_inconsistent_session_does_not_establish_baseline():
 
     baseline = evaluate_behavioral_baseline(profile)
 
+    assert baseline["status"] == "established"
+    assert "normalized_ear" not in baseline["features"].get("eye", {})
+    assert baseline["consistency"]["eye.normalized_ear"]["consistent"] is False
+    reasons = baseline["establishment_reasons"]
+    assert any(reason.startswith("inconsistent_eye_normalized_ear") for reason in reasons)
+    assert "established_on_consistent_feature_coverage_4_of_5" in reasons
+    assert "inconsistent_features_excluded_from_baseline" in reasons
+    assert baseline["consistent_feature_coverage"] == pytest.approx(0.8)
+
+
+def test_too_few_consistent_features_for_the_live_gate_stay_provisional():
+    profile = {
+        "enrollment_sessions": [
+            _history_session("session-1", ear=0.40),
+            _history_session("session-2", ear=0.41),
+            _history_session("session-3", ear=1.50),
+        ],
+    }
+    # Make MAR and pitch inconsistent too: 2 of 5 consistent < 0.60 coverage.
+    for index, session in enumerate(profile["enrollment_sessions"]):
+        session["features"]["mouth"]["mar"]["mean"] = [0.2, 0.2, 0.9][index]
+        session["features"]["head_movement"]["pitch_proxy"]["mean"] = [-0.5, 0.0, 0.5][index]
+    from validators.behavioralProfile import evaluate_behavioral_baseline
+
+    baseline = evaluate_behavioral_baseline(profile)
+
     assert baseline["status"] == "provisional"
-    assert any(reason.startswith("inconsistent_eye_normalized_ear") for reason in baseline["establishment_reasons"])
+    assert baseline["consistent_features"] == [
+        "head_movement.roll_degrees",
+        "head_movement.yaw_proxy",
+    ]
+    assert (
+        "insufficient_consistent_feature_coverage_2_of_5"
+        in baseline["establishment_reasons"]
+    )
+
+
+def test_blink_features_take_no_part_in_establishment():
+    profile = {
+        "enrollment_sessions": [
+            _history_session("session-1"),
+            _history_session("session-2"),
+            _history_session("session-3"),
+        ],
+    }
+    # Wildly inconsistent blink statistics must not matter at all.
+    for index, session in enumerate(profile["enrollment_sessions"]):
+        session["features"]["blink"]["duration_ms"]["mean"] = [50.0, 400.0, 900.0][index]
+        for window in session["features"]["blink"]["frequency_per_minute"]:
+            window["per_minute"] = [0.0, 30.0, 90.0][index]
+    from validators.behavioralProfile import evaluate_behavioral_baseline
+
+    baseline = evaluate_behavioral_baseline(profile)
+
+    assert baseline["status"] == "established"
+    assert not any(key.startswith("blink.") for key in baseline["consistency"])
+    assert "blink" not in baseline["features"]
+    assert not any("blink" in reason for reason in baseline["establishment_reasons"])
+    assert baseline["criteria"]["live_feature_denominator"] == 5
 
 
 def test_existing_established_baseline_is_preserved_when_new_session_is_bad():
@@ -318,30 +375,22 @@ def test_feature_specific_minimum_sessions_are_independent():
             _history_session("session-3"),
         ],
     }
-    for index, session in enumerate(profile["enrollment_sessions"]):
-        session["features"]["blink"]["duration_ms"]["count"] = (
-            1 if index < 2 else 2
-        )
 
     import validators.behavioralProfile as behavioral_profile
     from validators.behavioralProfile import evaluate_behavioral_baseline
 
-    original = behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[
-        ("blink", "duration_ms")
-    ]
-    behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[
-        ("blink", "duration_ms")
-    ] = 4
+    key = ("head_movement", "roll_degrees")
+    original = behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[key]
+    behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[key] = 4
     try:
         baseline = evaluate_behavioral_baseline(profile)
     finally:
-        behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[
-            ("blink", "duration_ms")
-        ] = original
+        behavioral_profile.BEHAVIORAL_FEATURE_MIN_SESSIONS[key] = original
 
-    assert "duration_ms" not in baseline["features"].get("blink", {})
+    assert "roll_degrees" not in baseline["features"].get("head_movement", {})
+    assert "yaw_proxy" in baseline["features"]["head_movement"]
     assert any(
-        "blink_duration_ms" in reason
+        "head_movement_roll_degrees" in reason
         for reason in baseline["establishment_reasons"]
     )
 

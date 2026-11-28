@@ -274,6 +274,21 @@ SUPPORTED_LIVE_FEATURES = (
     "blink.frequency_per_minute",
 )
 
+# Blinks cannot be measured on the live (LiveKit) path: frames are analysed
+# every 0.2 s while the eyes-closed part of a blink lasts roughly 50-100 ms,
+# so most blinks are never sampled. These features are excluded from live
+# deviation and, because they can never be compared, from baseline
+# establishment.
+LIVE_EXCLUDED_BEHAVIORAL_FEATURES = (
+    "blink.frequency_per_minute",
+    "blink.duration_ms",
+    "blink.inter_blink_interval_ms",
+)
+# Coverage denominator the live gate actually uses.
+LIVE_FEATURE_DENOMINATOR = len(SUPPORTED_LIVE_FEATURES) - len(
+    LIVE_EXCLUDED_BEHAVIORAL_FEATURES
+)
+
 
 def assess_live_behaviour(baseline, live_features, quality, excluded_features=None):
     """Purely assess derived live features against an established baseline.

@@ -4,6 +4,13 @@ import math
 import os
 from datetime import datetime, timezone
 
+from validators.behavioralRisk import (
+    BEHAVIORAL_RISK_MIN_COVERAGE,
+    BEHAVIORAL_RISK_MIN_DEVIATING_FEATURES,
+    LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
+    LIVE_FEATURE_DENOMINATOR,
+)
+
 
 BEHAVIORAL_PROFILE_VERSION = 1
 BEHAVIORAL_BASELINE_VERSION = 1
@@ -70,6 +77,12 @@ def _read_positive_int(name, default):
     if number < 1:
         raise RuntimeError(f"{name} must be at least 1")
     return number
+
+
+# Features the live path cannot measure play no part in establishment.
+ESTABLISHMENT_EXCLUDED_FEATURES = frozenset(
+    tuple(key.split(".", 1)) for key in LIVE_EXCLUDED_BEHAVIORAL_FEATURES
+)
 
 
 BEHAVIORAL_FEATURE_MIN_SESSIONS = {
@@ -405,11 +418,15 @@ def _session_feature_values(session):
     features = session.get("features", {})
     values = {}
     for category, feature in _baseline_scalar_paths():
+        if (category, feature) in ESTABLISHMENT_EXCLUDED_FEATURES:
+            continue
         summary = features.get(category, {}).get(feature)
         if isinstance(summary, dict):
             mean = _number(summary.get("mean"))
             if mean is not None:
                 values[(category, feature)] = mean
+    if ("blink", "frequency_per_minute") in ESTABLISHMENT_EXCLUDED_FEATURES:
+        return values
     blink = features.get("blink", {})
     frequencies = [
         window.get("per_minute")
@@ -431,11 +448,15 @@ def _session_feature_observation_counts(session):
     features = session.get("features", {})
     counts = {}
     for category, feature in _baseline_scalar_paths():
+        if (category, feature) in ESTABLISHMENT_EXCLUDED_FEATURES:
+            continue
         summary = features.get(category, {}).get(feature)
         if isinstance(summary, dict):
             count = _count(summary.get("count"))
             if count:
                 counts[(category, feature)] = count
+    if ("blink", "frequency_per_minute") in ESTABLISHMENT_EXCLUDED_FEATURES:
+        return counts
     blink = features.get("blink", {})
     windows = blink.get("frequency_per_minute", [])
     if isinstance(windows, list):
@@ -691,9 +712,32 @@ def evaluate_behavioral_baseline(profile, now=None):
         if metric and metric.get("consistent") is True:
             baseline_features.setdefault(category, {})[feature] = summary
 
-    established = len(eligible) >= BEHAVIORAL_MIN_BASELINE_SESSIONS and not any(
-        not check["consistent"] for check in consistency.values()
+    # Inconsistent features are already left out of baseline_features; they no
+    # longer block establishment. What matters is whether the consistent ones
+    # can satisfy the live coverage gate (behavioralRisk.assess_live_behaviour)
+    # over the features the live path can actually measure.
+    consistent_features = sorted(
+        key for key, check in consistency.items() if check.get("consistent") is True
     )
+    consistent_coverage = len(consistent_features) / LIVE_FEATURE_DENOMINATOR
+    coverage_met = (
+        consistent_coverage >= BEHAVIORAL_RISK_MIN_COVERAGE
+        and len(consistent_features) >= BEHAVIORAL_RISK_MIN_DEVIATING_FEATURES
+    )
+    sessions_met = len(eligible) >= BEHAVIORAL_MIN_BASELINE_SESSIONS
+    established = sessions_met and coverage_met
+    if sessions_met and not coverage_met:
+        reasons.append(
+            "insufficient_consistent_feature_coverage_"
+            f"{len(consistent_features)}_of_{LIVE_FEATURE_DENOMINATOR}"
+        )
+    if established:
+        reasons.append(
+            "established_on_consistent_feature_coverage_"
+            f"{len(consistent_features)}_of_{LIVE_FEATURE_DENOMINATOR}"
+        )
+        if len(consistent_features) < len(consistency):
+            reasons.append("inconsistent_features_excluded_from_baseline")
     if not consistency:
         reasons.append("no_cross_session_consistency_measurements")
         established = False
@@ -722,6 +766,8 @@ def evaluate_behavioral_baseline(profile, now=None):
         "features": baseline_features,
         "consistency": consistency,
         "eligible_session_count": len(eligible),
+        "consistent_features": consistent_features,
+        "consistent_feature_coverage": consistent_coverage,
         "eligible_session_ids": [
             session["session_id"] for session in eligible
         ],
@@ -733,6 +779,10 @@ def evaluate_behavioral_baseline(profile, now=None):
             "maximum_invalid_frame_ratio": BEHAVIORAL_MAX_INVALID_FRAME_RATIO,
             "maximum_duplicate_frame_ratio": BEHAVIORAL_MAX_DUPLICATE_FRAME_RATIO,
             "maximum_cross_session_cv": BEHAVIORAL_MAX_CROSS_SESSION_CV,
+            "minimum_live_feature_coverage": BEHAVIORAL_RISK_MIN_COVERAGE,
+            "minimum_consistent_features": BEHAVIORAL_RISK_MIN_DEVIATING_FEATURES,
+            "live_feature_denominator": LIVE_FEATURE_DENOMINATOR,
+            "excluded_features": sorted(LIVE_EXCLUDED_BEHAVIORAL_FEATURES),
             "scientifically_validated": False,
         },
     }

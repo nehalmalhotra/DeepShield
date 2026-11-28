@@ -29,7 +29,10 @@ from security_limits import (
 from validators.behavioralBaselineLoader import (
     load_established_behavioral_baseline,
 )
-from validators.behavioralRisk import assess_live_behaviour
+from validators.behavioralRisk import (
+    LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
+    assess_live_behaviour,
+)
 
 logger = logging.getLogger("deepshield.livekit_monitoring")
 
@@ -39,15 +42,8 @@ TRACK_FRAME_TIMEOUT_SECONDS = 5.0
 MAX_ANALYSIS_WIDTH = 640
 MONITOR_IDENTITY_PREFIX = "deepshield-monitor-"
 
-# Blinks cannot be measured on this path: frames are analysed every
-# ANALYSIS_INTERVAL_SECONDS (0.2 s) while the eyes-closed part of a blink lasts
-# roughly 50-100 ms, so most blinks are never sampled and the rate reads
-# 0/min. Blink features are excluded from live deviation (not compared as 0).
-LIVE_EXCLUDED_BEHAVIORAL_FEATURES = (
-    "blink.frequency_per_minute",
-    "blink.duration_ms",
-    "blink.inter_blink_interval_ms",
-)
+# Blink features are excluded from live deviation (not compared as 0); see
+# LIVE_EXCLUDED_BEHAVIORAL_FEATURES in validators/behavioralRisk.py.
 # Enrollment frames are 640x480 (frontend VerificationPage getUserMedia);
 # LiveKit publishes the camera at 16:9. Landmarks are normalized per axis, so
 # EAR, MAR and roll scale with width/height; live landmarks are rescaled to the
