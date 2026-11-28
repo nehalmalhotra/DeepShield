@@ -188,6 +188,13 @@ class DeepfakeInferenceWorker:
                     type(exc).__name__,
                 )
 
+        if not self.settings.enabled:
+            # Otherwise "Model unavailable" leaves no trace in the startup log.
+            LOGGER.warning(
+                "GenConViT worker disabled: DEEPSHIELD_GENCONVIT_ENABLED is not "
+                "'true'; the visual deepfake signal is unavailable."
+            )
+
         self._on_participant_changed = on_participant_changed
         self._on_all_participants_changed = on_all_participants_changed
         self._queue: asyncio.Queue[_InferenceJob] = asyncio.Queue(
@@ -559,7 +566,8 @@ class DeepfakeInferenceWorker:
             )
         if device == "auto" and not cuda_available and not self.settings.allow_cpu:
             raise RuntimeError(
-                "CUDA is unavailable; CPU inference requires explicit configuration"
+                "CUDA is unavailable; CPU inference requires explicit configuration "
+                "(DEEPSHIELD_GENCONVIT_DEVICE=cpu or DEEPSHIELD_GENCONVIT_ALLOW_CPU=true)"
             )
         self.inference_service.initialize()
 
@@ -571,9 +579,12 @@ class DeepfakeInferenceWorker:
             self._global_status = UNAVAILABLE
             self._model_ready = False
             self._discard_queued_jobs(lambda _job: True)
+            cause = exc.__cause__
             LOGGER.error(
-                "GenConViT worker initialization failed (%s)",
+                "GenConViT worker initialization failed (%s: %s)%s",
                 type(exc).__name__,
+                exc,
+                f"; caused by {type(cause).__name__}: {cause}" if cause else "",
             )
             await self._notify_all()
             return

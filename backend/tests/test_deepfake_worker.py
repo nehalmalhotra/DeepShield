@@ -729,3 +729,39 @@ def test_advisory_consistency_is_internal_and_needs_minimum_observations():
                    for key, value in snapshot.items()
                    if key != "maximum_age_seconds")
     asyncio.run(worker.close())
+
+
+def test_disabled_worker_says_why_in_the_startup_log(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="deepfake.worker"):
+        worker = DeepfakeInferenceWorker(settings=_settings(enabled=False))
+    assert worker.snapshot("room", "a")["status"] == UNAVAILABLE
+    assert any(
+        "DEEPSHIELD_GENCONVIT_ENABLED" in record.getMessage()
+        for record in caplog.records
+    )
+    asyncio.run(worker.close())
+
+
+def test_initialization_failure_logs_the_reason_not_just_the_type(caplog):
+    import logging
+
+    class FailingService:
+        config = SimpleNamespace(device="cpu")
+
+        def initialize(self):
+            raise RuntimeError("GenConViT ED checkpoint does not exist: x.pth")
+
+    async def run():
+        worker = DeepfakeInferenceWorker(
+            settings=_settings(), inference_service=FailingService()
+        )
+        await worker.start()
+        await worker._task
+        assert worker.snapshot("room", "a")["status"] == UNAVAILABLE
+        await worker.close()
+
+    with caplog.at_level(logging.ERROR, logger="deepfake.worker"):
+        asyncio.run(run())
+    assert any("checkpoint does not exist" in r.getMessage() for r in caplog.records)

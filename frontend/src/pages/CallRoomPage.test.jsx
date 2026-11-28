@@ -64,7 +64,7 @@ beforeEach(() => {
 });
 
 describe("CallRoomPage monitoring events", () => {
-  it("hides the per-signal panel from the user by default", async () => {
+  it("hides the per-signal panel and the detector banner from the user by default", async () => {
     renderCallRoom("/call/ROOM1");
     await act(async () => Promise.resolve());
 
@@ -84,6 +84,7 @@ describe("CallRoomPage monitoring events", () => {
     expect(screen.getByText("Alice")).toBeTruthy();
     expect(screen.queryByTestId("monitoring-member-a")).toBeNull();
     expect(screen.queryByText("Participant monitoring")).toBeNull();
+    expect(screen.queryByText(/NOT IMPLEMENTED/i)).toBeNull();
   });
 
   it("renders worker snapshots and accepts only current room participant updates", async () => {

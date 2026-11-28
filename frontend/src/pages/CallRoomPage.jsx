@@ -55,14 +55,6 @@ const roomStyles = `
   .cr-audio-start { margin: 0 auto 8px; }
   .cr-media-error, .cr-media-loading { padding: 32px 16px; text-align: center; color: var(--amber); }
 
-  .cr-badge {
-    position: absolute; top: 12px; right: 12px; display: flex; align-items: center; gap: 10px;
-    background: rgba(0,0,0,.6); border: 1px solid rgba(255,255,255,.12); border-radius: 30px;
-    padding: 9px 18px;
-  }
-  .cr-badge strong { color: var(--muted); font-size: 12px; text-transform: uppercase; }
-  .cr-badge span { color: var(--amber); font-size: 12px; font-weight: 700; }
-
   .cr-people { display: flex; flex-direction: column; gap: 0; }
   .cr-person { display: flex; align-items: center; gap: 10px; padding: 11px 0;
                border-bottom: 1px solid rgba(255,255,255,.05); font-size: 15px; }
@@ -552,10 +544,6 @@ export default function CallRoomPage() {
                 onRoomReady={handleRoomReady}
                 onMonitorVideoElement={setMonitorVideoElement}
               />
-              <div className="cr-badge" role="status">
-                <strong>Visual deepfake detection</strong>
-                <span>NOT IMPLEMENTED</span>
-              </div>
             </div>
             {debugPanel && (
               <p className="cr-notice">
