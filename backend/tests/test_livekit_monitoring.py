@@ -299,7 +299,7 @@ def test_track_consumer_rejects_stale_timestamps_and_duplicate_frame_content(mon
             finished.set()
         return result
 
-    def analyze(frame, state, _baseline, timestamp, frame_id, frame_hash):
+    def analyze(frame, state, _baseline, timestamp, frame_id, frame_hash, *_extra):
         observation = sessions.process_live_behavioral_frame(
             state,
             _landmarks(),

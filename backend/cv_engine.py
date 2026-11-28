@@ -31,13 +31,20 @@ _TOTAL_LANDMARKS = 478  # 468 face mesh points + 10 iris points (468-477)
 # refine_landmarks=True is what makes the iris landmarks (468-477) exist at
 # all — required by estimate_gaze(). FaceMesh.process() is not thread-safe,
 # so every call goes through _face_mesh_lock.
-_face_mesh = mp.solutions.face_mesh.FaceMesh(
-    static_image_mode=False,
-    max_num_faces=2,
-    refine_landmarks=True,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
-)
+# This shared instance serves enrollment and challenges. LiveKit monitoring
+# gives every participant stream its own FaceLandmarkTracker instead, so one
+# person's tracked face region is never carried into another person's frame.
+def _new_face_mesh():
+    return mp.solutions.face_mesh.FaceMesh(
+        static_image_mode=False,
+        max_num_faces=2,
+        refine_landmarks=True,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+
+
+_face_mesh = _new_face_mesh()
 _face_mesh_lock = threading.Lock()
 
 # Hand inference is stateless across frames so one locked processor can be
@@ -72,9 +79,12 @@ def extract_landmarks_with_face_count(frame_bgr):
         return None, 0
 
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-
     with _face_mesh_lock:
-        results = _face_mesh.process(rgb)
+        return _landmarks_with_face_count(_face_mesh, rgb)
+
+
+def _landmarks_with_face_count(face_mesh, rgb):
+    results = face_mesh.process(rgb)
 
     if not results.multi_face_landmarks:
         return None, 0
@@ -83,6 +93,40 @@ def extract_landmarks_with_face_count(frame_bgr):
     return [Point(lm.x, lm.y, lm.z) for lm in raw_landmarks], min(
         len(results.multi_face_landmarks), 2
     )
+
+
+class FaceLandmarkTracker:
+    """A private tracking-mode Face Mesh for exactly one video stream.
+
+    Same model settings as the shared instance. Thread-safe; close() waits
+    for an in-flight process() and releases the MediaPipe graph.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._face_mesh = _new_face_mesh()
+        self._closed = False
+
+    def process(self, frame_bgr):
+        """Return (first face's landmarks or None, face count capped at 2)."""
+        if frame_bgr is None:
+            return None, 0
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("face_landmark_tracker_closed")
+            return _landmarks_with_face_count(self._face_mesh, rgb)
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._face_mesh.close()
 
 
 def face_crop_bounds(landmarks, width, height):

@@ -51,6 +51,9 @@ MONITOR_IDENTITY_PREFIX = "deepshield-monitor-"
 ENROLLMENT_FRAME_ASPECT = 4.0 / 3.0
 # No valid observation for this long means the deviation is stale.
 DEVIATION_STALE_AFTER_SECONDS = 3.0
+# One private tracking-mode Face Mesh per subscribed participant stream
+# (patchable in tests). Enrollment and challenges keep the shared instance.
+FACE_TRACKER_FACTORY = cv_engine.FaceLandmarkTracker
 
 DEVIATION_ID_MISMATCH = verification_fusion.REASON_ID_MISMATCH
 DEVIATION_NO_BASELINE = verification_fusion.REASON_NO_BASELINE
@@ -480,6 +483,7 @@ def process_livekit_video_frame(
     frame_id,
     frame_hash,
     include_deepfake_input=False,
+    face_tracker=None,
 ):
     """Analyze behavior and optionally return internal single-face crop inputs."""
     frame = _frame_to_bgr(video_frame)
@@ -508,7 +512,11 @@ def process_livekit_video_frame(
         face_count = 0
         rejection_reason = "poor_lighting"
     else:
-        landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+        landmarks, face_count = (
+            face_tracker.process(frame)
+            if face_tracker is not None
+            else cv_engine.extract_landmarks_with_face_count(frame)
+        )
         rejection_reason = (
             "face_not_found"
             if face_count == 0
@@ -628,6 +636,7 @@ class ParticipantPipeline:
         self.last_assessed_risk = None
         self.last_assessed_monotonic = None
         self._logged_verification = None
+        self.face_tracker = None
         self.behavioral_state = {}
         self.track = None
         self.track_sid = None
@@ -796,6 +805,7 @@ class ParticipantPipeline:
             "observation_duration_ms": 0.0,
             "reasons": [],
         }
+        self.face_tracker = await self._open_face_tracker()
         self.track = track
         self.track_sid = track.sid
         self.track_started_monotonic = time.monotonic()
@@ -810,9 +820,25 @@ class ParticipantPipeline:
         self.stream_task = self.room_monitor.spawn(self._consume_track(track))
         await self.room_monitor.service.publish(self.summary())
 
+    async def _open_face_tracker(self):
+        try:
+            return await asyncio.to_thread(FACE_TRACKER_FACTORY)
+        except Exception:
+            # Monitoring still works on the shared instance, just without
+            # per-stream tracking isolation.
+            logger.exception(
+                "Could not create a per-stream face tracker room=%s participant=%s; "
+                "falling back to the shared Face Mesh.",
+                self.room_id,
+                self.identity,
+            )
+            return None
+
     async def stop_track(self):
         task = self.stream_task
         track_sid = self.track_sid
+        face_tracker = self.face_tracker
+        self.face_tracker = None
         self.stream_task = None
         self.track = None
         self.track_sid = None
@@ -823,6 +849,9 @@ class ParticipantPipeline:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if face_tracker is not None:
+            # Waits for an in-flight frame on the worker thread, if any.
+            await asyncio.to_thread(face_tracker.close)
         if track_sid is not None:
             self.room_monitor.service.deepfake_worker.clear_track(
                 self.room_id,
@@ -831,6 +860,7 @@ class ParticipantPipeline:
             )
 
     async def _consume_track(self, track):
+        face_tracker = self.face_tracker
         stream = rtc.VideoStream(
             track,
             capacity=1,
@@ -924,20 +954,12 @@ class ParticipantPipeline:
                             frame_id,
                             frame_hash,
                         )
-                        if deepfake_due:
-                            deepfake_frame_work_args = (
-                                *frame_work_args,
-                                True,
-                            )
-                            result = await run_bounded_frame_work(
-                                process_livekit_video_frame,
-                                *deepfake_frame_work_args,
-                            )
-                        else:
-                            result = await run_bounded_frame_work(
-                                process_livekit_video_frame,
-                                *frame_work_args,
-                            )
+                        result = await run_bounded_frame_work(
+                            process_livekit_video_frame,
+                            *frame_work_args,
+                            deepfake_due,
+                            face_tracker,
+                        )
                 except FrameProcessingBusy:
                     self.video_track_status = "processing_limited"
                     continue
