@@ -94,6 +94,46 @@ describe("LiveKitCallMedia", () => {
     });
   });
 
+  it("shows exactly one verification status per remote participant and no raw score", async () => {
+    const localParticipant = { identity: "member-local", isLocal: true, name: "Local" };
+    const bob = { identity: "member-bob", isLocal: false, name: "Bob" };
+    const carol = { identity: "member-carol", isLocal: false, name: "Carol" };
+    const dave = { identity: "member-dave", isLocal: false, name: "Dave" };
+    mocks.participants = [localParticipant, bob, carol, dave];
+
+    render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[
+          { member_id: "member-local", name: "Alice", identity_verification_status: "verified" },
+          { member_id: "member-bob", name: "Bob", identity_verification_status: "verified" },
+          { member_id: "member-carol", name: "Carol", identity_verification_status: "verified" },
+          { member_id: "member-dave", name: "Dave", identity_verification_status: "incomplete" },
+        ]}
+        monitoring={{
+          "member-bob": {
+            verification_result: { status: "verified", reason: "fused_score_passed" },
+            behavioral_deviation: 0.12,
+          },
+          "member-carol": {
+            verification_result: { status: "checking", reason: "verification_window_open" },
+          },
+        }}
+        onError={vi.fn()}
+        onRoomReady={vi.fn()}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+
+    expect((await screen.findByTestId("verification-member-bob")).textContent).toBe("Verified");
+    expect(screen.getByTestId("verification-member-carol").textContent).toBe("Checking…");
+    // No server result yet, but the identity gate already applies.
+    expect(screen.getByTestId("verification-member-dave").textContent).toBe("Unverified");
+    expect(screen.queryByTestId("verification-member-local")).toBeNull();
+    expect(screen.getAllByRole("status").filter(el => el.dataset.status)).toHaveLength(3);
+    expect(screen.queryByText(/0\.12|%/)).toBeNull();
+  });
+
   it("never renders a tile for the server-side monitoring bot", async () => {
     const localParticipant = { identity: "member-local", isLocal: true, name: "Local" };
     const monitorBot = {

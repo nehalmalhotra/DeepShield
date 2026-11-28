@@ -43,9 +43,9 @@ function sendMessage(message) {
   });
 }
 
-function renderCallRoom() {
+function renderCallRoom(path = "/call/ROOM1?debug=1") {
   return render(
-    <MemoryRouter initialEntries={["/call/ROOM1"]}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/call/:roomId" element={<CallRoomPage />} />
       </Routes>
@@ -64,6 +64,28 @@ beforeEach(() => {
 });
 
 describe("CallRoomPage monitoring events", () => {
+  it("hides the per-signal panel from the user by default", async () => {
+    renderCallRoom("/call/ROOM1");
+    await act(async () => Promise.resolve());
+
+    sendMessage({
+      type: "room_snapshot",
+      room_id: "ROOM1",
+      self_member_id: "member-a",
+      members: [{
+        member_id: "member-a",
+        name: "Alice",
+        identity_verification_status: "verified",
+        gaze_verification_status: "passed",
+        state: "unknown",
+      }],
+    });
+
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.queryByTestId("monitoring-member-a")).toBeNull();
+    expect(screen.queryByText("Participant monitoring")).toBeNull();
+  });
+
   it("renders worker snapshots and accepts only current room participant updates", async () => {
     renderCallRoom();
     await act(async () => Promise.resolve());

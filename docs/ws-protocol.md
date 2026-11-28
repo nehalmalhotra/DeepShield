@@ -292,8 +292,35 @@ explicitly configured and samples quality-approved single-face crops from
 server-subscribed LiveKit camera tracks; it does not accept browser-submitted
 images or predictions.
 
+`behavioral_risk.reason_codes` starts with an explicit code whenever
+`behavioral_deviation` is `null`, checked in this order: `ID_MISMATCH` (no
+user record for the identity), `NO_BASELINE`, `BASELINE_PROVISIONAL`,
+`STALE_FRAMES` (no valid observation in the last 3 s), `INSUFFICIENT_WINDOW`
+(followed by the underlying quality/coverage codes). Live blink features are
+not measured (`blink_frequency_per_minute` is `null`): the 5 fps analysis rate
+cannot sample blinks. `head_pose.yaw`/`pitch` are unitless face-geometry
+proxies; `head_pose.roll` is in degrees.
+
+`verification_result` is the single fused per-participant result shown to
+users:
+
+| Field | Type | Values |
+|---|---|---|
+| `status` | string | `"checking"`, `"verified"`, `"unverified"` |
+| `reason` | string | `"identity_not_verified"`, `"verification_window_open"`, `"insufficient_signals"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
+
+Identity verification is a gate (not verified → `unverified`, no score is
+computed). Otherwise the server takes a weighted mean over the signals that
+are available (behavioral consistency weighted highest, GenConViT advisory),
+renormalizing the weights over what is present and never substituting a
+value for a missing signal. It stays `checking` until the verification window
+(15 s of the current camera track) has elapsed and enough signal weight is
+available. Weights and thresholds are in `backend/verification_fusion.py`.
+The score, weights and per-signal values are never sent.
+
 ```json
 {
+  "verification_result": {"status": "checking", "reason": "verification_window_open"},
   "visual_deepfake_detection_status": "insufficient_data",
   "visual_deepfake_detection": {
     "status": "INSUFFICIENT_DATA",
@@ -387,6 +414,8 @@ Visual deepfake detection is not implemented. `state` remains `unknown`,
 `score` and `signals` remain `null`, and unavailable detector output must not
 be converted to GREEN. Behavioral consistency is a quality-aware behavioral
 risk indicator, not a deepfake probability or visual-authenticity result.
+The only combined result is `monitoring_update.verification_result` (§4): an
+unavailable signal is excluded from it, never counted as passing.
 
 Facial liveness challenges are scheduled independently of detector state and
 behavioral measurements. A failed/timed-out facial challenge revokes its call

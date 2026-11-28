@@ -15,6 +15,7 @@ from livekit import rtc
 import cv_engine
 import rooms
 import sessions
+import verification_fusion
 from config import settings
 from database.mongo import PyMongoError, users_collection
 from deepfake.worker import DeepfakeInferenceWorker
@@ -172,6 +173,11 @@ def _empty_summary(
         "visual_deepfake_detection": deepfake_summary,
         "last_processed_frame_at": None,
         "last_valid_observation_at": None,
+        "verification_result": verification_fusion.public_result(
+            verification_fusion.fuse_verification(
+                member.get("identity_verification_status"), {}, None
+            )
+        ),
     }
 
 
@@ -224,6 +230,8 @@ def _sanitize_summary(event, room_id, identity):
     reasons = reasons if isinstance(reasons, list) else []
     reason_codes = risk.get("reason_codes")
     reason_codes = reason_codes if isinstance(reason_codes, list) else []
+    verification = event.get("verification_result")
+    verification = verification if isinstance(verification, dict) else {}
 
     return {
         "type": "monitoring_update",
@@ -362,6 +370,18 @@ def _sanitize_summary(event, room_id, identity):
         "last_valid_observation_at": safe_timestamp(
             event.get("last_valid_observation_at")
         ),
+        "verification_result": {
+            "status": safe_status(
+                verification.get("status"),
+                verification_fusion.STATUSES,
+                verification_fusion.CHECKING,
+            ),
+            "reason": safe_status(
+                verification.get("reason"),
+                verification_fusion.REASONS,
+                verification_fusion.REASON_INSUFFICIENT_SIGNALS,
+            ),
+        },
     }
 
 
@@ -607,6 +627,11 @@ class ParticipantPipeline:
         self.baseline_log_detail = list(baseline_log_detail or [])
         self.last_valid_monotonic = None
         self._logged_deviation_reason = ()
+        # Verification window and the last real behavioral assessment.
+        self.track_started_monotonic = None
+        self.last_assessed_risk = None
+        self.last_assessed_monotonic = None
+        self._logged_verification = None
         self.behavioral_state = {}
         self.track = None
         self.track_sid = None
@@ -666,7 +691,52 @@ class ParticipantPipeline:
         result["signal_quality"] = dict(self.latest_signal_quality)
         result["last_processed_frame_at"] = self.latest_frame_at
         result["last_valid_observation_at"] = self.last_valid_observation_at
+        result["verification_result"] = verification_fusion.public_result(
+            self.verification()
+        )
         return result
+
+    def verification(self):
+        """Fused result over the signals available right now."""
+        now = time.monotonic()
+        behavioral = None
+        if (
+            self.last_assessed_risk is not None
+            and self.last_assessed_monotonic is not None
+            and now - self.last_assessed_monotonic
+            <= verification_fusion.BEHAVIORAL_SIGNAL_MAX_AGE_SECONDS
+        ):
+            deviation = _finite(self.last_assessed_risk.get("risk"))
+            if deviation is not None and 0.0 <= deviation <= 1.0:
+                behavioral = 1.0 - deviation
+        fused = verification_fusion.fuse_verification(
+            (self.member or {}).get("identity_verification_status"),
+            {
+                "behavioral": behavioral,
+                "genconvit": self.room_monitor.service.deepfake_worker.advisory_consistency(
+                    self.room_id, self.identity
+                ),
+            },
+            (
+                None
+                if self.track_started_monotonic is None
+                else now - self.track_started_monotonic
+            ),
+        )
+        if fused["status"] != self._logged_verification:
+            self._logged_verification = fused["status"]
+            logger.warning(
+                "Verification result room=%s participant=%s status=%s reason=%s "
+                "score=%s available_weight=%.2f signals=%s.",
+                self.room_id,
+                self.identity,
+                fused["status"],
+                fused["reason"],
+                "n/a" if fused["score"] is None else f"{fused['score']:.3f}",
+                fused["available_weight"],
+                fused["signals_used"],
+            )
+        return fused
 
     def deviation_reason(self):
         age = (
@@ -726,6 +796,9 @@ class ParticipantPipeline:
         }
         self.track = track
         self.track_sid = track.sid
+        self.track_started_monotonic = time.monotonic()
+        self.last_assessed_risk = None
+        self.last_assessed_monotonic = None
         self.room_monitor.service.deepfake_worker.register_track(
             self.room_id,
             self.identity,
@@ -742,6 +815,9 @@ class ParticipantPipeline:
         self.track = None
         self.track_sid = None
         self.last_valid_monotonic = None
+        self.track_started_monotonic = None
+        self.last_assessed_risk = None
+        self.last_assessed_monotonic = None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -940,6 +1016,12 @@ class ParticipantPipeline:
                     }
                     if result.get("risk") is not None:
                         self.latest_risk = result["risk"]
+                        if result["risk"].get("status") in {
+                            "low_risk",
+                            "elevated_risk",
+                        }:
+                            self.last_assessed_risk = result["risk"]
+                            self.last_assessed_monotonic = now
                 else:
                     self.latest_measurements = None
                     self.latest_signal_quality = {

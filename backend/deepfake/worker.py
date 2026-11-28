@@ -506,6 +506,33 @@ class DeepfakeInferenceWorker:
             "interpretation": "uncalibrated",
         }
 
+    def advisory_consistency(
+        self, room_id: str, participant_identity: str
+    ) -> float | None:
+        """Server-internal advisory value for verification fusion, or None.
+
+        Mean softmax share of class 1 (REAL, per the pinned upstream
+        pred_func.py) over the fresh observation window. Uncalibrated: it is
+        never published, and it is None until the model is ready and the
+        minimum number of fresh observations exists.
+        """
+        if not self._model_ready or self._global_status == UNAVAILABLE:
+            return None
+        state = self._states.get((room_id, participant_identity))
+        if state is None:
+            return None
+        self._prune_observations(state, time.monotonic())
+        if len(state.observations) < self.settings.minimum_observations:
+            return None
+        shares = []
+        for observation in state.observations:
+            fake_logit, real_logit = observation.raw_logits
+            peak = max(fake_logit, real_logit)
+            fake = math.exp(fake_logit - peak)
+            real = math.exp(real_logit - peak)
+            shares.append(real / (fake + real))
+        return sum(shares) / len(shares)
+
     async def close(self) -> None:
         if self._closing:
             return

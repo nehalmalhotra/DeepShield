@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import LiveKitCallMedia from "../components/LiveKitCallMedia";
 import ParticipantMonitoringPanel from "../components/ParticipantMonitoringPanel";
@@ -43,6 +43,11 @@ const roomStyles = `
   .cr-media-placeholder small { color: var(--muted); }
   .cr-media-label { position: absolute; bottom: 10px; left: 10px; padding: 4px 9px;
                     border-radius: 16px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; }
+  .cr-verification { position: absolute; top: 10px; right: 10px; padding: 4px 10px;
+                     border-radius: 16px; background: rgba(0,0,0,.65); font-size: 12px;
+                     font-weight: 700; color: var(--amber); }
+  .cr-verification[data-status="verified"] { color: var(--green); }
+  .cr-verification[data-status="unverified"] { color: var(--red); }
   .cr-media-status { position: absolute; top: 12px; left: 12px; z-index: 3; padding: 4px 10px;
                      border-radius: 16px; background: rgba(0,0,0,.6); color: var(--text); font-size: 11px; }
   .cr-monitor-video { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
@@ -103,6 +108,9 @@ function positiveNumber(value, fallback) {
 export default function CallRoomPage() {
   const { roomId } = useParams();
   const navigate = useNavigate();
+  // The full per-signal panel is a demo/debugging aid only: /call/<room>?debug=1
+  const [searchParams] = useSearchParams();
+  const debugPanel = searchParams.get("debug") === "1";
 
   const [members, setMembers] = useState([]);
   const [monitoringByParticipant, setMonitoringByParticipant] = useState({});
@@ -539,6 +547,7 @@ export default function CallRoomPage() {
               <LiveKitCallMedia
                 roomId={roomId}
                 members={members}
+                monitoring={monitoringByParticipant}
                 onError={handleMediaError}
                 onRoomReady={handleRoomReady}
                 onMonitorVideoElement={setMonitorVideoElement}
@@ -548,9 +557,11 @@ export default function CallRoomPage() {
                 <span>NOT IMPLEMENTED</span>
               </div>
             </div>
-            <p className="cr-notice">
-              Behavioral consistency is reported separately and is not evidence of visual authenticity.
-            </p>
+            {debugPanel && (
+              <p className="cr-notice">
+                Behavioral consistency is reported separately and is not evidence of visual authenticity.
+              </p>
+            )}
             {/* Used only to capture frames for explicit liveness challenges. */}
             <canvas ref={canvasRef} style={{ display: "none" }} />
 
@@ -580,13 +591,15 @@ export default function CallRoomPage() {
             </div>
           </div>
         </div>
-        <div className="cr-monitoring">
-          <ParticipantMonitoringPanel
-            members={members}
-            monitoring={monitoringByParticipant}
-            roomId={roomId}
-          />
-        </div>
+        {debugPanel && (
+          <div className="cr-monitoring">
+            <ParticipantMonitoringPanel
+              members={members}
+              monitoring={monitoringByParticipant}
+              roomId={roomId}
+            />
+          </div>
+        )}
       </div>
 
       {/* ── Challenge modal ── */}

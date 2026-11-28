@@ -1,0 +1,192 @@
+import asyncio
+import math
+
+import pytest
+
+import livekit_monitoring as monitoring
+import rooms
+import verification_fusion as fusion
+
+from tests.test_livekit_monitoring import _room_with_members
+
+
+WEIGHTS = {"behavioral": 0.8, "genconvit": 0.2}
+
+
+def _fuse(identity="verified", signals=None, elapsed=20.0, **kwargs):
+    return fusion.fuse_verification(
+        identity,
+        signals if signals is not None else {"behavioral": 0.9, "genconvit": 0.9},
+        elapsed,
+        weights=WEIGHTS,
+        min_available_weight=0.5,
+        verified_min_score=0.5,
+        window_seconds=15.0,
+        **kwargs,
+    )
+
+
+# ── identity gate ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("identity", ["incomplete", "unavailable", None, "VERIFIED"])
+def test_identity_gate_is_unverified_without_computing_a_score(identity):
+    result = _fuse(identity=identity, signals={"behavioral": 1.0, "genconvit": 1.0})
+
+    assert result["status"] == "unverified"
+    assert result["reason"] == "identity_not_verified"
+    assert result["score"] is None
+
+
+def test_identity_gate_applies_even_before_the_window_closes():
+    assert _fuse(identity="incomplete", elapsed=0.0)["status"] == "unverified"
+
+
+# ── renormalization over available signals ───────────────────────────────
+
+def test_weights_renormalize_over_present_signals_only():
+    only_behavioral = _fuse(signals={"behavioral": 0.9, "genconvit": None})
+    assert only_behavioral["score"] == pytest.approx(0.9)  # not 0.8 * 0.9
+    assert only_behavioral["available_weight"] == pytest.approx(0.8)
+    assert only_behavioral["signals_used"] == ["behavioral"]
+
+    both = _fuse(signals={"behavioral": 0.9, "genconvit": 0.4})
+    assert both["score"] == pytest.approx((0.8 * 0.9 + 0.2 * 0.4) / 1.0)
+
+
+def test_missing_signal_is_never_treated_as_zero_or_one():
+    missing = _fuse(signals={"behavioral": 0.6})
+    as_zero = _fuse(signals={"behavioral": 0.6, "genconvit": 0.0})
+    as_one = _fuse(signals={"behavioral": 0.6, "genconvit": 1.0})
+
+    assert missing["score"] == pytest.approx(0.6)
+    assert as_zero["score"] != pytest.approx(missing["score"])
+    assert as_one["score"] != pytest.approx(missing["score"])
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -0.1, 1.5, "0.9", object()])
+def test_invalid_signal_values_count_as_missing(bad):
+    result = _fuse(signals={"behavioral": 0.9, "genconvit": bad})
+    if isinstance(bad, str):
+        # A numeric string is still a finite unit value.
+        assert result["signals_used"] == ["behavioral", "genconvit"]
+    else:
+        assert result["signals_used"] == ["behavioral"]
+        assert result["score"] == pytest.approx(0.9)
+
+
+def test_low_behavioral_consistency_is_unverified():
+    result = _fuse(signals={"behavioral": 0.3, "genconvit": None})
+    assert result["status"] == "unverified"
+    assert result["reason"] == "fused_score_below_threshold"
+
+
+def test_passing_score_is_verified():
+    result = _fuse()
+    assert result["status"] == "verified"
+    assert result["reason"] == "fused_score_passed"
+
+
+# ── CHECKING ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("elapsed", [None, 0.0, 14.9, -1.0, math.nan])
+def test_checking_until_the_window_is_done(elapsed):
+    result = _fuse(elapsed=elapsed)
+    assert result["status"] == "checking"
+    assert result["reason"] == "verification_window_open"
+    assert result["score"] is None
+
+
+@pytest.mark.parametrize(
+    "signals",
+    [{}, {"behavioral": None, "genconvit": None}, {"genconvit": 0.99}],
+)
+def test_checking_when_available_weight_is_below_the_minimum(signals):
+    result = _fuse(signals=signals)
+    assert result["status"] == "checking"
+    assert result["reason"] == "insufficient_signals"
+    assert result["score"] is None
+
+
+def test_defaults_live_in_one_config_module():
+    assert fusion.FUSION_WEIGHTS["behavioral"] > fusion.FUSION_WEIGHTS["genconvit"]
+    # GenConViT alone can never reach the minimum weight.
+    assert fusion.FUSION_WEIGHTS["genconvit"] < fusion.FUSION_MIN_AVAILABLE_WEIGHT
+    assert fusion.VERIFICATION_WINDOW_SECONDS == pytest.approx(15.0)
+
+
+def test_public_result_never_carries_the_score():
+    assert fusion.public_result(_fuse()) == {
+        "status": "verified",
+        "reason": "fused_score_passed",
+    }
+
+
+# ── monitoring integration ────────────────────────────────────────────────
+
+def test_sanitized_event_carries_only_status_and_reason():
+    room_id = "ROOM01"
+    event = monitoring._empty_summary(room_id, "member-a")
+    event["verification_result"] = {
+        "status": "verified",
+        "reason": "fused_score_passed",
+        "score": 0.93,
+        "weights": WEIGHTS,
+    }
+    sanitized = monitoring._sanitize_summary(event, room_id, "member-a")
+    assert sanitized["verification_result"] == {
+        "status": "verified",
+        "reason": "fused_score_passed",
+    }
+
+    event["verification_result"] = {"status": "GREEN", "reason": "x" * 500}
+    sanitized = monitoring._sanitize_summary(event, room_id, "member-a")
+    assert sanitized["verification_result"]["status"] == "checking"
+    assert sanitized["verification_result"]["reason"] == "insufficient_signals"
+
+
+def test_empty_summary_applies_the_identity_gate():
+    unverified = monitoring._empty_summary(
+        "ROOM01", "member-a", {"identity_verification_status": "incomplete"}
+    )
+    verified = monitoring._empty_summary(
+        "ROOM01", "member-a", {"identity_verification_status": "verified"}
+    )
+    assert unverified["verification_result"]["status"] == "unverified"
+    assert verified["verification_result"]["status"] == "checking"
+
+
+def test_pipeline_fuses_a_recent_assessment_after_the_window(caplog):
+    async def run():
+        room_id = _room_with_members(("member-a", "Alice"))
+        service = monitoring.LiveKitMonitoringService()
+        try:
+            monitor = monitoring.RoomMonitor(service, room_id)
+            pipeline = monitoring.ParticipantPipeline(
+                monitor,
+                "member-a",
+                rooms.get_room(room_id)["members"]["member-a"],
+                "established",
+                {"status": "available", "snapshot": None, "reason_codes": []},
+            )
+            now = monitoring.time.monotonic()
+
+            # No track yet: the window has not started.
+            assert pipeline.summary()["verification_result"]["status"] == "checking"
+
+            pipeline.track_started_monotonic = now - 20.0
+            assert pipeline.verification()["reason"] == "insufficient_signals"
+
+            pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.1}
+            pipeline.last_assessed_monotonic = now
+            fused = pipeline.verification()
+            assert fused["status"] == "verified"
+            assert fused["score"] == pytest.approx(0.9)  # GenConViT unavailable
+            assert fused["signals_used"] == ["behavioral"]
+
+            # A too-old assessment is no longer available.
+            pipeline.last_assessed_monotonic = now - 60.0
+            assert pipeline.verification()["status"] == "checking"
+        finally:
+            await service.close()
+
+    asyncio.run(run())

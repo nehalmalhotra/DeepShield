@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 import cv_engine
@@ -695,3 +696,36 @@ def test_stale_unavailable_model_result_still_disables_worker():
 
     asyncio.run(run())
 
+
+
+def test_advisory_consistency_is_internal_and_needs_minimum_observations():
+    from deepfake.worker import _Observation
+
+    worker = DeepfakeInferenceWorker(
+        settings=_settings(minimum_observations=2, observation_window_size=3),
+        inference_service=SimpleNamespace(config=SimpleNamespace(device="cpu")),
+    )
+    worker.register_track("room", "a", "track-a")
+    assert worker.advisory_consistency("room", "a") is None  # model not ready
+
+    worker._model_ready = True
+    worker._global_status = INSUFFICIENT_DATA
+    state = worker._states[("room", "a")]
+    state.observations.append(
+        _Observation((0.0, 0.0), "2025-01-01T00:00:00+00:00", time.monotonic(), "track-a")
+    )
+    assert worker.advisory_consistency("room", "a") is None  # 1 < minimum
+
+    state.observations.append(
+        _Observation((0.0, 2.0), "2025-01-01T00:00:01+00:00", time.monotonic(), "track-a")
+    )
+    real_share = 1.0 / (1.0 + np.exp(-2.0))
+    assert worker.advisory_consistency("room", "a") == pytest.approx(
+        (0.5 + real_share) / 2
+    )
+    snapshot = worker.snapshot("room", "a")
+    assert "advisory_consistency" not in snapshot
+    assert not any(isinstance(value, float) and 0.5 < value < 1.0
+                   for key, value in snapshot.items()
+                   if key != "maximum_age_seconds")
+    asyncio.run(worker.close())

@@ -13,8 +13,23 @@ import {
 import { ConnectionState, Track } from "livekit-client";
 import { callHeaders } from "../utils/callApi";
 import { callParticipants } from "../utils/livekitParticipants";
+import { verificationLabel, verificationStatus } from "../utils/verificationStatus";
 
-function MediaRoom({ members, onError, onRoomReady, onMonitorVideoElement }) {
+// Exactly one user-facing status per remote participant.
+function VerificationBadge({ identity, member, summary }) {
+  return (
+    <div
+      className="cr-verification"
+      role="status"
+      data-status={verificationStatus(summary, member)}
+      data-testid={`verification-${identity}`}
+    >
+      {verificationLabel(summary, member)}
+    </div>
+  );
+}
+
+function MediaRoom({ members, monitoring, onError, onRoomReady, onMonitorVideoElement }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
   const participants = callParticipants(useParticipants());
@@ -28,6 +43,10 @@ function MediaRoom({ members, onError, onRoomReady, onMonitorVideoElement }) {
   const monitorVideoRef = useRef(null);
   const memberNames = useMemo(
     () => new Map(members.map((member) => [member.member_id, member.name])),
+    [members],
+  );
+  const membersById = useMemo(
+    () => new Map(members.map((member) => [member.member_id, member])),
     [members],
   );
   const connected = connectionState === ConnectionState.Connected;
@@ -98,6 +117,13 @@ function MediaRoom({ members, onError, onRoomReady, onMonitorVideoElement }) {
               <div className="cr-media-label">
                 {name}{participant.isLocal ? " (you)" : ""}
               </div>
+              {!participant.isLocal && (
+                <VerificationBadge
+                  identity={participant.identity}
+                  member={membersById.get(participant.identity)}
+                  summary={monitoring?.[participant.identity]}
+                />
+              )}
             </div>
           );
         })}
@@ -144,6 +170,7 @@ function MediaRoom({ members, onError, onRoomReady, onMonitorVideoElement }) {
 export default function LiveKitCallMedia({
   roomId,
   members,
+  monitoring,
   onError,
   onRoomReady,
   onMonitorVideoElement,
@@ -208,6 +235,7 @@ export default function LiveKitCallMedia({
     >
       <MediaRoom
         members={members}
+        monitoring={monitoring}
         onError={onError}
         onRoomReady={onRoomReady}
         onMonitorVideoElement={onMonitorVideoElement}

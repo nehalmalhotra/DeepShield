@@ -128,6 +128,12 @@ function ParticipantCard({ member, summary, now }) {
       <dl>
         <dt>LiveKit participant identity</dt>
         <dd>{identity}</dd>
+        <dt>Verification result</dt>
+        <dd>
+          {summary?.verification_result
+            ? `${summary.verification_result.status} (${summary.verification_result.reason})`
+            : "UNAVAILABLE"}
+        </dd>
         <dt>Video-track status</dt>
         <dd>{summary?.video_track_status || "UNAVAILABLE"}</dd>
         <dt>Monitoring</dt>
