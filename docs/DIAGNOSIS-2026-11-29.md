@@ -269,3 +269,34 @@ instructions no download and no model work: report the exact expected file
 and location, and only improve the startup/initialization log lines so the
 reason is visible. CPU seconds/inference cannot be measured without the
 weights and `timm`.
+
+---
+
+## Outcome (Phase 2)
+
+| Fix | Commit | Notes |
+|---|---|---|
+| Problem 3 — bot tile | `5c43b56` | Bot token `hidden=True`, `can_publish=False`; grid filters `deepshield-monitor-*`. |
+| Problem 1 — deviation | `fa3b4ae` | Reason codes in `behavioral_risk.reason_codes[0]` + server log on change; blink features excluded from live deviation; 16:9 → 4:3 landmark rescale; windowed quality gates; roll key + head-pose units; viewer-clock freshness. |
+| Problem 2 — fused result | `58ece73` | `monitoring_update.verification_result` (protocol change approved); config in `backend/verification_fusion.py`; one badge per remote tile; panel behind `?debug=1`. |
+| Problem 4 — banner / model | `bdc23b4` | Banner removed; startup/initialization logs now state the reason. Model still unavailable (weights missing — not downloaded). |
+
+Blink decision: excluded rather than raising the capture rate. Reliable blink
+sampling needs ≥ 20 fps per participant through one process-wide FaceMesh
+lock on a CPU-only host that also serves enrollment, challenges and
+GenConViT, for up to 8 participants; and the baseline blink statistics come
+from ~7 fps enrollment frames, so a faster live rate would still not be
+comparable with them.
+
+Still open:
+- Baselines only become `established` after 3 full enrollments with every
+  feature consistent (`behavioralProfile.py:694`). Relaxing that touches
+  enrollment and was not changed.
+- dim uses the development partial-enrollment path and will show
+  **Unverified** until fully enrolled — intended.
+- Shared tracking-mode FaceMesh across participants (`cv_engine.py:34`) is
+  a suspected cause of intermittent face rejections; check the new reason
+  codes in `?debug=1` during the next call before changing it.
+- GenConViT needs: the pinned git checkout, `genconvit_ed_inference.pth`
+  (SHA-256 above), `timm==0.6.5`, `DEEPSHIELD_GENCONVIT_ENABLED=true` and
+  `DEEPSHIELD_GENCONVIT_DEVICE=cpu`. CPU latency not measured.
