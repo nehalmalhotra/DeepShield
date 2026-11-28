@@ -1431,6 +1431,12 @@ def _process_verify_prompt(
     candidate_frames = []
     ts_sequence = []
     with session["behavioral_lock"]:
+        # The resolution the landmarks are normalized against; stored with the
+        # behavioral profile so live frames can be rescaled to this aspect.
+        attempt["capture_resolution"] = {
+            "width": int(decoded_frames[0].shape[1]),
+            "height": int(decoded_frames[0].shape[0]),
+        }
         effective_frame_indices = (
             frame_indices if frame_indices is not None
             else list(range(len(frames)))

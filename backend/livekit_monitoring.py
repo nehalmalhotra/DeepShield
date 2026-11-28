@@ -29,6 +29,7 @@ from security_limits import (
 from validators.behavioralBaselineLoader import (
     load_established_behavioral_baseline,
 )
+from validators.behavioralProfile import capture_resolution
 from validators.behavioralRisk import (
     LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
     assess_live_behaviour,
@@ -44,11 +45,13 @@ MONITOR_IDENTITY_PREFIX = "deepshield-monitor-"
 
 # Blink features are excluded from live deviation (not compared as 0); see
 # LIVE_EXCLUDED_BEHAVIORAL_FEATURES in validators/behavioralRisk.py.
-# Enrollment frames are 640x480 (frontend VerificationPage getUserMedia);
-# LiveKit publishes the camera at 16:9. Landmarks are normalized per axis, so
-# EAR, MAR and roll scale with width/height; live landmarks are rescaled to the
-# enrollment geometry so they are comparable with the stored baseline.
-ENROLLMENT_FRAME_ASPECT = 4.0 / 3.0
+# Landmarks are normalized per axis, so EAR, MAR and roll scale with the
+# frame's width/height. LiveKit publishes the camera at 16:9 while enrollment
+# captures whatever the camera gives for 640x480; live landmarks are rescaled
+# to the participant's stored enrollment capture resolution
+# (behavioral_profile.capture_resolution). Profiles enrolled before that was
+# stored fall back to 4:3, the frontend's enrollment request.
+FALLBACK_ENROLLMENT_FRAME_ASPECT = 4.0 / 3.0
 # No valid observation for this long means the deviation is stale.
 DEVIATION_STALE_AFTER_SECONDS = 3.0
 # One private tracking-mode Face Mesh per subscribed participant stream
@@ -411,15 +414,17 @@ def _baseline_for_risk(baseline_load):
     }
 
 
-def _landmarks_in_enrollment_aspect(landmarks, width, height):
-    """Rescale normalized x so x/y ratios match a 4:3 enrollment frame.
+def _landmarks_in_enrollment_aspect(
+    landmarks, width, height, target_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT
+):
+    """Rescale normalized x so x/y ratios match the enrollment frame aspect.
 
     Scales about the face's mean x so the face stays in place in the frame.
     Yaw, pitch and gaze are per-axis ratios and are unaffected.
     """
     if not landmarks or width < 1 or height < 1:
         return landmarks
-    scale = (width / height) / ENROLLMENT_FRAME_ASPECT
+    scale = (width / height) / target_aspect
     if abs(scale - 1.0) < 1e-3:
         return landmarks
     center_x = sum(point.x for point in landmarks) / len(landmarks)
@@ -427,6 +432,23 @@ def _landmarks_in_enrollment_aspect(landmarks, width, height):
         point._replace(x=center_x + (point.x - center_x) * scale)
         for point in landmarks
     ]
+
+
+def _enrollment_aspect(profile, room_id, identity):
+    """Width/height of the participant's enrollment capture."""
+    if not isinstance(profile, dict):
+        # No profile, so no baseline to compare against; the aspect is moot.
+        return FALLBACK_ENROLLMENT_FRAME_ASPECT
+    resolution = capture_resolution(profile.get("capture_resolution"))
+    if resolution is None:
+        logger.warning(
+            "No stored enrollment capture resolution room=%s participant=%s; "
+            "rescaling live landmarks to the 4:3 fallback. Re-enroll to store it.",
+            room_id,
+            identity,
+        )
+        return FALLBACK_ENROLLMENT_FRAME_ASPECT
+    return resolution["width"] / resolution["height"]
 
 
 def _windowed_quality(quality):
@@ -484,6 +506,7 @@ def process_livekit_video_frame(
     frame_hash,
     include_deepfake_input=False,
     face_tracker=None,
+    enrollment_aspect=None,
 ):
     """Analyze behavior and optionally return internal single-face crop inputs."""
     frame = _frame_to_bgr(video_frame)
@@ -528,7 +551,10 @@ def process_livekit_video_frame(
     usable_landmarks = landmarks if face_count == 1 else None
     feature_landmarks = (
         _landmarks_in_enrollment_aspect(
-            usable_landmarks, frame.shape[1], frame.shape[0]
+            usable_landmarks,
+            frame.shape[1],
+            frame.shape[0],
+            enrollment_aspect or FALLBACK_ENROLLMENT_FRAME_ASPECT,
         )
         if usable_landmarks is not None
         else None
@@ -619,6 +645,7 @@ class ParticipantPipeline:
         baseline_load,
         user_found=True,
         baseline_log_detail=None,
+        enrollment_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT,
     ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
@@ -629,6 +656,7 @@ class ParticipantPipeline:
         # Server-log-only context (e.g. why a baseline is still provisional);
         # never sent to other participants.
         self.baseline_log_detail = list(baseline_log_detail or [])
+        self.enrollment_aspect = enrollment_aspect
         self.last_valid_monotonic = None
         self._logged_deviation_reason = ()
         # Verification window and the last real behavioral assessment.
@@ -959,6 +987,7 @@ class ParticipantPipeline:
                             *frame_work_args,
                             deepfake_due,
                             face_tracker,
+                            self.enrollment_aspect,
                         )
                 except FrameProcessingBusy:
                     self.video_track_status = "processing_limited"
@@ -1223,6 +1252,7 @@ class RoomMonitor:
             }
             user_found = True
             baseline_log_detail = []
+            enrollment_aspect = FALLBACK_ENROLLMENT_FRAME_ASPECT
         else:
             user_found = isinstance(user, dict)
             profile = user.get("behavioral_profile") if user_found else None
@@ -1239,6 +1269,7 @@ class RoomMonitor:
                     else []
                 )[:8]
             ]
+            enrollment_aspect = _enrollment_aspect(profile, self.room_id, identity)
 
         pipeline = ParticipantPipeline(
             self,
@@ -1248,6 +1279,7 @@ class RoomMonitor:
             baseline_load,
             user_found=user_found,
             baseline_log_detail=baseline_log_detail,
+            enrollment_aspect=enrollment_aspect,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())

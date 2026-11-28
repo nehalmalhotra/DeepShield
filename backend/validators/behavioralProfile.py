@@ -205,6 +205,21 @@ def _merge_summaries(summaries):
     }
 
 
+def capture_resolution(value):
+    """Return a validated {"width", "height"} dict, or None."""
+    if not isinstance(value, dict):
+        return None
+    width, height = value.get("width"), value.get("height")
+    if (
+        type(width) is not int
+        or type(height) is not int
+        or not 0 < width <= 10000
+        or not 0 < height <= 10000
+    ):
+        return None
+    return {"width": width, "height": height}
+
+
 def _valid_observations(attempt):
     return [
         observation
@@ -329,6 +344,7 @@ def summarize_attempt(attempt):
         "total_observations": len(observations),
         "features": features,
         "quality": _quality_summary(attempt),
+        "capture_resolution": capture_resolution(attempt.get("capture_resolution")),
     }
 
 
@@ -796,6 +812,7 @@ def _successful_session_summary(session, session_id, created_at):
     attempts = session.get("behavioral_attempts", {})
     prompt_summaries = []
     attempt_summaries = []
+    session_resolution = None
 
     if len(prompt_results) != len(session.get("prompts", [])):
         raise ValueError("behavioral_prompt_results_incomplete")
@@ -817,6 +834,7 @@ def _successful_session_summary(session, session_id, created_at):
             raise ValueError("behavioral_success_attempt_incomplete")
 
         summary = summarize_attempt(attempt)
+        session_resolution = session_resolution or summary["capture_resolution"]
         feature_data = summary["features"]
         for window in feature_data["blink"]["frequency_per_minute"]:
             window.update({
@@ -849,7 +867,7 @@ def _successful_session_summary(session, session_id, created_at):
     quality = _aggregate_quality(
         [attempt["quality"] for attempt in attempt_summaries]
     )
-    return {
+    result = {
         "session_id": session_id,
         "created_at": created_at,
         "total_observations": sum(
@@ -860,6 +878,9 @@ def _successful_session_summary(session, session_id, created_at):
         "prompt_summaries": prompt_summaries,
         "attempt_summaries": attempt_summaries,
     }
+    if session_resolution is not None:
+        result["capture_resolution"] = session_resolution
+    return result
 
 
 def build_behavioral_profile(
@@ -917,6 +938,14 @@ def build_behavioral_profile(
         ),
         "enrollment_sessions": history,
     }
+    # The live path rescales landmarks to this aspect (latest session wins).
+    resolution = capture_resolution(current_session.get("capture_resolution")) or (
+        capture_resolution(previous_profile.get("capture_resolution"))
+        if isinstance(previous_profile, dict)
+        else None
+    )
+    if resolution is not None:
+        profile["capture_resolution"] = resolution
     if previous_profile is not None and isinstance(
         previous_profile.get("baseline"), dict
     ):

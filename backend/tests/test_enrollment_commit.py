@@ -430,6 +430,9 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     assert len(profile["enrollment_sessions"][0]["prompt_summaries"]) == 2
     assert len(profile["enrollment_sessions"][0]["attempt_summaries"]) == 2
     assert "observations" not in profile["enrollment_sessions"][0]
+    # The resolution the landmarks were normalized against is stored.
+    assert profile["capture_resolution"] == {"width": 8, "height": 8}
+    assert profile["enrollment_sessions"][0]["capture_resolution"] == {"width": 8, "height": 8}
     assert collection.document["enrollment_consent"]["version"] == main.ENROLLMENT_CONSENT_VERSION
     assert all(
         item["verification_state"] == "verified"
