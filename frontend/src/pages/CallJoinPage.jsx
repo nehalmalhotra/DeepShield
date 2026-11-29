@@ -23,7 +23,7 @@ const joinStyles = `
   .cj-option .cp-text { flex: 1; }
 
   .cj-code {
-    font-family: 'Cinzel', serif; font-size: clamp(34px,7vw,56px); font-weight: 700;
+    font-family: var(--font-sans); font-size: clamp(34px,7vw,56px); font-weight: 700;
     color: var(--cyan); letter-spacing: .22em; text-shadow: 0 0 30px rgba(0,188,212,.45);
     text-align: center; margin: 8px 0 4px; word-break: break-all;
   }

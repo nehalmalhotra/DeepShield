@@ -4,7 +4,6 @@ import NavBar from "../components/NavBar";
 import { jwtHeaders } from "../utils/callApi";
 
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
 
   :root {
     --bg: #060d16;
@@ -21,7 +20,7 @@ const styles = `
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
   .pp { min-height: 100vh; background: var(--bg); color: var(--text);
-        font-family: 'Crimson Pro', Georgia, serif; overflow-x: hidden; }
+        font-family: var(--font-sans); overflow-x: hidden; }
   .pp::before {
     content: '';
     position: fixed; top: -10%; left: 50%; transform: translateX(-50%);
@@ -41,7 +40,7 @@ const styles = `
     margin-bottom: 14px;
   }
   .user-name {
-    font-family: 'Cinzel', serif; font-size: 22px; font-weight: 600;
+    font-family: var(--font-sans); font-size: 22px; font-weight: 600;
     color: #fff; margin-bottom: 4px;
   }
   .user-id { font-size: 14px; color: var(--muted); letter-spacing: .04em; }
@@ -56,7 +55,7 @@ const styles = `
   .status-dot { width: 10px; height: 10px; border-radius: 50%; }
   .status-dot.green { background: var(--green); box-shadow: 0 0 8px var(--green); }
   .status-dot.amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-  .status-label { font-family: 'Cinzel', serif; font-size: 16px; font-weight: 600; }
+  .status-label { font-family: var(--font-sans); font-size: 16px; font-weight: 600; }
   .status-label.green { color: var(--green); }
   .status-label.amber { color: var(--amber); }
   .status-score { font-size: 14px; color: var(--muted); margin-bottom: 14px; }
@@ -75,7 +74,7 @@ const styles = `
   .action-btn {
     display: block; width: 100%;
     padding: 14px; border: none; border-radius: 8px; cursor: pointer;
-    font-family: 'Cinzel', serif; font-size: 14px; font-weight: 600;
+    font-family: var(--font-sans); font-size: 14px; font-weight: 600;
     letter-spacing: .08em; transition: all .2s; margin-bottom: 12px;
     background: var(--cyan); color: #020d14;
   }
@@ -90,7 +89,7 @@ const styles = `
   .logout-link {
     display: block; text-align: center; margin-top: 20px;
     font-size: 13px; color: var(--dimmer); cursor: pointer;
-    background: none; border: none; font-family: 'Crimson Pro', serif;
+    background: none; border: none; font-family: var(--font-sans);
     letter-spacing: .03em; transition: color .2s;
   }
   .logout-link:hover { color: var(--muted); }

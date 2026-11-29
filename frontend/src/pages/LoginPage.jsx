@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300&display=swap');
 
   :root {
     --bg-primary: #060d16;
@@ -30,7 +29,7 @@ const styles = `
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    font-family: 'Crimson Pro', Georgia, serif;
+    font-family: var(--font-sans);
     color: var(--text-primary);
     position: relative;
     overflow: hidden;
@@ -93,7 +92,7 @@ const styles = `
     background: none;
     border: none;
     color: var(--text-secondary);
-    font-family: 'Crimson Pro', serif;
+    font-family: var(--font-sans);
     font-size: 15px;
     cursor: pointer;
     z-index: 10;
@@ -133,7 +132,7 @@ const styles = `
     filter: drop-shadow(0 0 18px rgba(0,210,230,0.4));
   }
   .logo-name {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 26px;
     font-weight: 600;
     letter-spacing: 0.12em;
@@ -226,7 +225,7 @@ const styles = `
     border-radius: 8px;
     padding: 13px 14px 13px 42px;
     color: var(--text-primary);
-    font-family: 'Crimson Pro', serif;
+    font-family: var(--font-sans);
     font-size: 16px;
     outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
@@ -252,7 +251,7 @@ const styles = `
     border: none;
     border-radius: 8px;
     color: #020d14;
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     font-weight: 700;
     letter-spacing: 0.18em;
@@ -335,7 +334,7 @@ const styles = `
     margin-bottom: 10px;
   }
   .otp-title {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 20px;
     font-weight: 600;
     color: #fff;
@@ -379,7 +378,7 @@ const styles = `
     border: 1px solid rgba(255,255,255,0.12);
     border-radius: 10px;
     text-align: center;
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 24px;
     color: var(--text-primary);
     outline: none;
@@ -401,7 +400,7 @@ const styles = `
     background: none;
     border: none;
     color: var(--accent-cyan);
-    font-family: 'Crimson Pro', serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     cursor: pointer;
     padding: 0;
@@ -431,7 +430,7 @@ const styles = `
     to   { transform: scale(1); opacity: 1; }
   }
   .success-title {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 18px;
     color: #fff;
     margin-bottom: 8px;

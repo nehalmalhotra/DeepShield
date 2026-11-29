@@ -17,7 +17,7 @@
   text-align: center;
   font-size: var(--fs-12);
   color: var(--color-lightslategray-200);
-  font-family: var(--font-dm-sans);
+  font-family: var(--font-sans);
 }
 .homepage2 {
   height: 100%;
@@ -99,7 +99,7 @@
   text-align: center;
   font-size: 120px;
   color: var(--color-white);
-  font-family: var(--font-marcellus-sc);
+  font-family: var(--font-sans);
 }
 .containerParent {
   width: 100%;
@@ -191,7 +191,7 @@
   max-width: 100%;
   font-size: var(--fs-18);
   color: var(--color-lightslategray-200);
-  font-family: var(--font-dm-sans);
+  font-family: var(--font-sans);
   text-align: center;
 }
 .advancedAiPoweredProtection {

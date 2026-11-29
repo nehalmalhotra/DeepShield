@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import NavBar from "../components/NavBar";
 
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300;1,400&display=swap');
 
   :root {
     --bg-primary: #0a0d12;
@@ -33,7 +32,7 @@ const styles = `
     background-size: 25px 25px, 25px 25px;
     position: relative;
     min-height: 100vh;
-    font-family: 'Crimson Pro', Georgia, serif;
+    font-family: var(--font-sans);
     color: var(--text-primary);
     overflow-x: hidden;
   }
@@ -89,7 +88,7 @@ const styles = `
     50% { opacity: 0.4; }
   }
   .hero h1 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(38px, 6vw, 76px);
     font-weight: 700;
     line-height: 1.05;
@@ -156,7 +155,7 @@ const styles = `
     justify-content: center;
   }
   .score-value {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 22px;
     font-weight: 700;
     color: var(--accent-cyan);
@@ -262,7 +261,7 @@ const styles = `
     color: var(--accent-cyan);
   }
   .verified-text {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 13px;
     letter-spacing: 0.1em;
     color: var(--accent-cyan);
@@ -288,7 +287,7 @@ const styles = `
     margin-bottom: 14px;
   }
   .pipeline-section h2 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(26px, 4vw, 42px);
     font-weight: 600;
     color: #fff;
@@ -353,7 +352,7 @@ const styles = `
   .layer-card.purple .layer-num { color: var(--accent-purple); }
   .layer-card.orange .layer-num { color: var(--accent-orange); }
   .layer-title {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 20px;
     font-weight: 600;
     color: #fff;
@@ -426,7 +425,7 @@ const styles = `
   }
   .panel-val {
     font-size: 12px;
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     letter-spacing: 0.06em;
   }
   .layer-card.cyan .panel-val { color: var(--accent-cyan); }

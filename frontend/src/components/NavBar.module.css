@@ -1,110 +1,109 @@
 .navbar {
+  position: sticky;
+  top: var(--banner-offset, 0px);
+  z-index: 1000;
   display: flex;
   align-items: center;
-  padding: 20px 40px;
-  background: rgba(2, 18, 28, 0.95);
-  position: sticky;
-  top: 0;
-  z-index: 1000;
-  backdrop-filter: blur(8px);
-  box-sizing: border-box;
+  gap: var(--sp-6);
   width: 100%;
+  height: 60px;
+  padding: 0 var(--sp-6);
+  border-bottom: 1px solid var(--ds-border);
+  background: rgba(11, 15, 20, 0.88);
+  backdrop-filter: saturate(140%) blur(10px);
+  font-family: var(--font-sans);
 }
 
 .logoSection {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-shrink: 0;
+  color: var(--ds-text);
+  text-decoration: none;
 }
 
 .logo {
-  width: 44px;
-  height: 44px;
-  object-fit: contain;
-  display: block;
-  border-radius: 6px;
-  overflow: hidden;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--ds-accent);
+  color: #fff;
   flex-shrink: 0;
 }
 
 .brand {
-  color: white;
-  font-size: 18px;
+  color: var(--ds-text);
+  font-size: var(--fs-16);
   font-weight: 600;
-  letter-spacing: 1.8px;
-  font-family: var(--font-marcellus-sc);
-  text-decoration: none;
+  letter-spacing: -0.01em;
 }
 
 .links {
   display: flex;
   align-items: center;
-  gap: 36px;
+  gap: var(--sp-1);
   margin-left: auto;
-  margin-right: 10px;
-  list-style: none;
 }
 
-
-.link {
-  text-decoration: none;
-  color: rgba(255, 255, 255, 0.65);
-  font-size: 14px;
-  font-family: var(--font-dm-sans);
+.link,
+.active {
+  padding: 6px 12px;
+  border-radius: var(--r-sm);
+  color: var(--ds-muted);
+  font-size: var(--fs-14);
   font-weight: 500;
-  letter-spacing: 0.35px;
-  transition: color 0.2s;
-  position: relative;
-}
-
-.link:visited {
-  color: rgba(255, 255, 255, 0.65);
+  text-decoration: none;
+  transition: color var(--ease), background-color var(--ease);
 }
 
 .link:hover {
-  color: white;
+  color: var(--ds-text);
+  background: var(--ds-elevated);
 }
 
 .active {
-  color: white;
-  text-decoration: none;
-  font-size: 14px;
-  font-family: var(--font-dm-sans);
-  font-weight: 500;
-  letter-spacing: 0.35px;
-  position: relative;
-}
-
-.active::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  bottom: -6px;
-  width: 100%;
-  height: 2px;
-  background-color: #00cfff;
+  color: var(--ds-text);
+  background: var(--ds-elevated);
 }
 
 .loginBtn {
-  margin-left: auto;
-  color: white;
-  text-decoration: none;
-  border: 0.9px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px;
-  padding: 7px 20px;
-  font-size: 14px;
-  font-family: var(--font-dm-sans);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--r-sm);
+  color: var(--ds-text);
+  font-size: var(--fs-14);
   font-weight: 500;
-  transition: background-color 0.2s, color 0.2s;
+  text-decoration: none;
   flex-shrink: 0;
-}
-
-.loginBtn:visited {
-  color: white;
+  transition: background-color var(--ease), border-color var(--ease);
 }
 
 .loginBtn:hover {
-  background-color: #00cfff;
-  color: black;
+  background: var(--ds-elevated);
+  border-color: var(--ds-border-strong);
+}
+
+.loginPrimary {
+  background: var(--ds-accent);
+  border-color: var(--ds-accent);
+  color: #fff;
+}
+
+.loginPrimary:hover {
+  background: var(--ds-accent-hover);
+  border-color: var(--ds-accent-hover);
+}
+
+@media (max-width: 640px) {
+  .navbar { padding: 0 var(--sp-4); gap: var(--sp-3); }
+  .brand { display: none; }
+  .links { gap: 0; }
+  .link, .active { padding: 6px 8px; font-size: var(--fs-12); }
 }

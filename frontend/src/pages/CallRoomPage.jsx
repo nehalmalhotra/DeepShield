@@ -68,7 +68,7 @@ const roomStyles = `
 
   .cr-roombar { display: flex; align-items: center; justify-content: space-between;
                 gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
-  .cr-roomcode { font-family: 'Cinzel', serif; font-size: 26px; font-weight: 700;
+  .cr-roomcode { font-family: var(--font-sans); font-size: 26px; font-weight: 700;
                  color: var(--cyan); letter-spacing: .2em; }
   .cr-roombar-left { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 
@@ -78,11 +78,11 @@ const roomStyles = `
                 backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; padding: 20px; }
   .cr-modal { background: var(--card); border: 1px solid var(--border); border-radius: 16px;
               padding: 36px 32px; max-width: 460px; width: 100%; text-align: center; }
-  .cr-modal h2 { font-family: 'Cinzel', serif; font-size: 22px; color: #fff; margin-bottom: 14px; }
+  .cr-modal h2 { font-family: var(--font-sans); font-size: 22px; color: #fff; margin-bottom: 14px; }
   .cr-modal p { font-size: 15px; color: var(--muted); line-height: 1.7; font-weight: 300; }
-  .cr-countdown { font-family: 'Cinzel', serif; font-size: 56px; font-weight: 700; color: var(--cyan);
+  .cr-countdown { font-family: var(--font-sans); font-size: 56px; font-weight: 700; color: var(--cyan);
                   line-height: 1; margin: 14px 0 6px; text-shadow: 0 0 30px rgba(0,188,212,.5); }
-  .cr-prompt { font-family: 'Cinzel', serif; font-size: 24px; color: #fff; margin: 6px 0 12px; }
+  .cr-prompt { font-family: var(--font-sans); font-size: 24px; color: #fff; margin: 6px 0 12px; }
 
   .cr-monitoring { margin-top: 20px; display: grid; gap: 12px; }
   .cr-monitoring dl { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr;

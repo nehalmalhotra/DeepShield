@@ -7,7 +7,6 @@ import { getEnrollmentCaptureSize } from "../utils/enrollmentCapture";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
 
   :root {
     --bg: #060d16;
@@ -25,7 +24,7 @@ const styles = `
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
   .vp { min-height: 100vh; background: var(--bg); color: var(--text);
-        font-family: 'Crimson Pro', Georgia, serif; overflow-x: hidden; }
+        font-family: var(--font-sans); overflow-x: hidden; }
   .vp::before {
     content: ''; position: fixed; top: -10%; left: 50%; transform: translateX(-50%);
     width: 80%; height: 50%;
@@ -43,7 +42,7 @@ const styles = `
 
   .vp-hero { text-align: center; margin-bottom: 36px; }
   .vp-hero--gaze { margin-bottom: 10px; flex: 0 0 auto; }
-  .vp-hero h1 { font-family: 'Cinzel', serif; font-size: clamp(26px,4vw,40px); font-weight: 600; color: #fff; margin-bottom: 8px; }
+  .vp-hero h1 { font-family: var(--font-sans); font-size: clamp(26px,4vw,40px); font-weight: 600; color: #fff; margin-bottom: 8px; }
   .vp-hero--gaze h1 { font-size: clamp(18px,2.4vw,26px); margin-bottom: 4px; }
   .vp-hero p  { font-size: 16px; color: var(--muted); font-weight: 300; }
   .vp-hero--gaze p { font-size: 13px; }
@@ -88,21 +87,21 @@ const styles = `
   .panel { display: flex; flex-direction: column; gap: 16px; }
   .prompt-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 28px 24px; text-align: center; flex: 1; }
   .prompt-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--cyan); margin-bottom: 10px; }
-  .prompt-text { font-family: 'Cinzel', serif; font-size: 20px; color: #fff; line-height: 1.3; margin-bottom: 12px; }
+  .prompt-text { font-family: var(--font-sans); font-size: 20px; color: #fff; line-height: 1.3; margin-bottom: 12px; }
   .prompt-instruction { font-size: 14px; color: var(--muted); line-height: 1.6; margin-bottom: 18px; font-weight: 300; }
   .prompt-instruction strong { color: var(--text); font-weight: 400; }
   .prompt-progress { font-size: 13px; color: var(--dimmer); margin-bottom: 20px; }
 
-  .countdown { font-family: 'Cinzel', serif; font-size: 64px; font-weight: 700; color: var(--cyan); line-height: 1; margin-bottom: 8px; text-shadow: 0 0 30px rgba(0,188,212,.5); }
+  .countdown { font-family: var(--font-sans); font-size: 64px; font-weight: 700; color: var(--cyan); line-height: 1; margin-bottom: 8px; text-shadow: 0 0 30px rgba(0,188,212,.5); }
   .countdown-sub { font-size: 13px; color: var(--muted); }
 
-  .start-btn, .ready-btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 32px; border: none; border-radius: 8px; cursor: pointer; font-family: 'Cinzel', serif; font-size: 14px; font-weight: 600; letter-spacing: .08em; transition: all .2s; background: var(--cyan); color: #020d14; }
+  .start-btn, .ready-btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 32px; border: none; border-radius: 8px; cursor: pointer; font-family: var(--font-sans); font-size: 14px; font-weight: 600; letter-spacing: .08em; transition: all .2s; background: var(--cyan); color: #020d14; }
   .start-btn:hover:not(:disabled), .ready-btn:hover:not(:disabled) { background: #00e5ff; box-shadow: 0 6px 24px rgba(0,188,212,.4); transform: translateY(-1px); }
   .start-btn:disabled, .ready-btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
 
-  .retry-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--red); border-radius: 8px; background: transparent; color: var(--red); cursor: pointer; font-family: 'Cinzel', serif; font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; margin-right: 10px; }
+  .retry-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--red); border-radius: 8px; background: transparent; color: var(--red); cursor: pointer; font-family: var(--font-sans); font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; margin-right: 10px; }
   .retry-btn:hover { background: rgba(229,57,53,.1); }
-  .skip-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--dimmer); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; font-family: 'Cinzel', serif; font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; }
+  .skip-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--dimmer); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; font-family: var(--font-sans); font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; }
   .skip-btn:hover { background: rgba(255,255,255,.04); color: var(--text); }
 
   .result-inline { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 16px 0; }
@@ -127,15 +126,15 @@ const styles = `
 
   .overlay { position: fixed; inset: 0; z-index: 100; background: rgba(6,13,22,.92); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; }
   .overlay-card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 40px 36px; max-width: 420px; text-align: center; }
-  .overlay-card h2 { font-family: 'Cinzel', serif; font-size: 22px; color: #fff; margin-bottom: 16px; }
+  .overlay-card h2 { font-family: var(--font-sans); font-size: 22px; color: #fff; margin-bottom: 16px; }
   .overlay-card p { font-size: 15px; color: var(--muted); line-height: 1.7; margin-bottom: 28px; font-weight: 300; }
   .consent-check { display: flex; align-items: flex-start; gap: 10px; text-align: left; margin: 0 0 20px; color: var(--text); font-size: 14px; line-height: 1.5; }
   .consent-check input { flex: 0 0 auto; margin-top: 4px; accent-color: var(--cyan); }
   .consent-error { color: #ff8a80; font-size: 13px; margin: 0 0 16px; }
 
-  .direction-reveal { font-family: 'Cinzel', serif; font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
+  .direction-reveal { font-family: var(--font-sans); font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
 
-  .loading { text-align:center; padding:80px 24px; font-family:'Cinzel',serif; font-size:22px; color:#fff; }
+  .loading { text-align:center; padding:80px 24px; font-family:var(--font-sans); font-size:22px; color:#fff; }
 
   .gaze-dot {
     /* Sized relative to the (now bounded, max ~720px) video box via a vw

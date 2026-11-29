@@ -1,28 +1,33 @@
 import { useEffect, useState } from "react";
 
 /*
- * Fixed "TEST MODE" strip on every page while the backend runs with
+ * Slim "TEST MODE" strip on every page while the backend runs with
  * LIVENESS_TEST_MODE on (GET /config), so nobody records trials with
  * relaxed liveness thresholds by accident.
  *
- * Fixed to the bottom edge above every overlay (challenge modals included)
- * and pointer-events: none, so it is always in view but never blocks a
- * control. Shows nothing if /config can't be read.
+ * Sticky at the very top, stacked above every overlay (challenge modals
+ * included) and pointer-events: none, so it is always in view but never
+ * blocks a control. theme.css offsets the nav bar by its height while it is
+ * shown. Shows nothing if /config can't be read.
  */
 const bannerStyle = {
-  position: "fixed",
-  left: 0,
-  right: 0,
-  bottom: 0,
+  position: "sticky",
+  top: 0,
   zIndex: 5000,
+  flexShrink: 0,
+  height: 30,
   pointerEvents: "none",
-  padding: "6px 16px",
-  background: "#b71c1c",
-  color: "#fff",
-  font: "700 13px/1.35 system-ui, sans-serif",
-  letterSpacing: ".04em",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: "0 16px",
+  background: "#F59E0B",
+  color: "#1A1204",
+  font: '500 12px/1.2 "Inter", system-ui, sans-serif',
   textAlign: "center",
-  boxShadow: "0 -2px 10px rgba(0,0,0,.45)",
+  whiteSpace: "nowrap",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
 };
 
 export default function TestModeBanner() {

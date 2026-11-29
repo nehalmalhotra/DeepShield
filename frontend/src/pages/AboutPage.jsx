@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import NavBar from "../components/NavBar";
 
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;1,300&display=swap');
 
   :root {
     --bg-primary: #0a0d12;
@@ -26,7 +25,7 @@ const styles = `
   body {
     background: var(--bg-primary);
     color: var(--text-primary);
-    font-family: 'Crimson Pro', Georgia, serif;
+    font-family: var(--font-sans);
   }
 
   .about-page {
@@ -87,7 +86,7 @@ const styles = `
     background: var(--accent-cyan);
   }
   .hero h1 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(36px, 6vw, 72px);
     font-weight: 700;
     line-height: 1.1;
@@ -179,7 +178,7 @@ const styles = `
     opacity: 0.8;
   }
   .stat-value {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 28px;
     font-weight: 600;
     color: #fff;
@@ -209,7 +208,7 @@ const styles = `
   }
   .section-tag svg { color: var(--accent-red); }
   .threat-section h2 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(24px, 4vw, 38px);
     font-weight: 600;
     color: #fff;
@@ -266,7 +265,7 @@ const styles = `
   .incident-date .flag { font-size: 13px; }
   .warning-icon { opacity: 0.6; }
   .incident-amount {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 22px;
     font-weight: 600;
     margin-bottom: 4px;
@@ -297,7 +296,7 @@ const styles = `
     margin: 60px 0;
   }
   .quote-band p {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(16px, 2.5vw, 22px);
     color: var(--text-primary);
     max-width: 780px;
@@ -306,7 +305,7 @@ const styles = `
     letter-spacing: 0.02em;
   }
   .quote-band .sub {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     color: var(--accent-cyan);
     letter-spacing: 0.08em;
@@ -351,7 +350,7 @@ const styles = `
   .mv-card:first-child .mv-label { color: var(--accent-cyan); }
   .mv-card:last-child .mv-label { color: #a78bfa; }
   .mv-card h3 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 18px;
     font-weight: 600;
     color: #fff;
@@ -380,7 +379,7 @@ const styles = `
     margin-bottom: 12px;
   }
   .values-section h2 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(28px, 4vw, 44px);
     font-weight: 600;
     color: #fff;
@@ -416,7 +415,7 @@ const styles = `
     margin-top: 2px;
   }
   .value-content h4 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     font-weight: 600;
     color: var(--text-primary);
@@ -442,7 +441,7 @@ const styles = `
     opacity: 0.7;
   }
   .cta-section h2 {
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: clamp(26px, 4vw, 42px);
     font-weight: 600;
     color: #fff;
@@ -465,7 +464,7 @@ const styles = `
     color: #000;
     border: none;
     border-radius: 8px;
-    font-family: 'Cinzel', serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     letter-spacing: 0.06em;
     cursor: pointer;

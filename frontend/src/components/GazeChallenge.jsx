@@ -19,11 +19,10 @@ import PropTypes from "prop-types";
  */
 
 const gazeStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
 
   .gz { display: flex; flex-direction: column; align-items: center;
         flex: 1; min-height: 0; gap: 14px; width: 100%;
-        font-family: 'Crimson Pro', Georgia, serif; }
+        font-family: var(--font-sans); }
 
   /* Fixed 4:3 box (matches the 640x480 capture) that fills whatever vertical
      space the flex column has left, capped so it can never push the card
@@ -57,7 +56,7 @@ const gazeStyles = `
   }
   .gz-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
               color: #00bcd4; margin-bottom: 10px; }
-  .gz-title { font-family: 'Cinzel', serif; font-size: 20px; color: #fff;
+  .gz-title { font-family: var(--font-sans); font-size: 20px; color: #fff;
               line-height: 1.3; margin-bottom: 12px; }
   .gz-instruction { font-size: 14px; color: #7a8fa8; line-height: 1.6;
                     margin-bottom: 18px; font-weight: 300; }
@@ -65,7 +64,7 @@ const gazeStyles = `
 
   .gz-ready {
     display: inline-flex; align-items: center; gap: 8px; padding: 13px 32px;
-    border: none; border-radius: 8px; cursor: pointer; font-family: 'Cinzel', serif;
+    border: none; border-radius: 8px; cursor: pointer; font-family: var(--font-sans);
     font-size: 14px; font-weight: 600; letter-spacing: .08em; transition: all .2s;
     background: #00bcd4; color: #020d14;
   }
@@ -75,7 +74,7 @@ const gazeStyles = `
   .gz-retry {
     display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px;
     border: 1px solid #e53935; border-radius: 8px; background: transparent;
-    color: #e53935; cursor: pointer; font-family: 'Cinzel', serif; font-size: 13px;
+    color: #e53935; cursor: pointer; font-family: var(--font-sans); font-size: 13px;
     font-weight: 600; letter-spacing: .06em; transition: all .2s;
   }
   .gz-retry:hover { background: rgba(229,57,53,.1); }
