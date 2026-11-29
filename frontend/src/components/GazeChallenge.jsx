@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
+import { CheckIcon, CloseIcon } from "./icons";
 
 /*
  * Self-contained "follow the dot" gaze check.
@@ -19,89 +20,90 @@ import PropTypes from "prop-types";
  */
 
 const gazeStyles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
+  /* Two columns on desktop: camera left, instruction card right. The
+     camera box stays 4:3 (the 640x480 capture) and its WIDTH is capped
+     from the viewport height (--ds-cam-chrome = everything above/below
+     it), so the box is never distorted and the dot overlay below (a plain
+     % of this same box) always lines up with what is on screen. */
+  .gz { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--sp-6);
+        align-items: start; width: 100%; font-family: var(--font-sans); }
+  @media (max-width: 900px) { .gz { grid-template-columns: 1fr; } }
 
-  .gz { display: flex; flex-direction: column; align-items: center;
-        flex: 1; min-height: 0; gap: 14px; width: 100%;
-        font-family: 'Crimson Pro', Georgia, serif; }
-
-  /* Fixed 4:3 box (matches the 640x480 capture) that fills whatever vertical
-     space the flex column has left, capped so it can never push the card
-     below off-screen. aspect-ratio + width:auto derive the width FROM the
-     resolved height, so the preview is never distorted. */
   .gz-cam {
-    background: rgba(13,21,36,0.9); border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 14px; overflow: hidden; position: relative;
-    flex: 1 1 0; min-height: 0; width: auto;
-    max-width: min(720px, 92vw); max-height: 60vh;
-    aspect-ratio: 4 / 3; margin: 0 auto;
+    position: relative; overflow: hidden; width: 100%; aspect-ratio: 4 / 3;
+    max-width: calc((100dvh - var(--ds-cam-chrome, 240px) - var(--banner-offset, 0px)) * 4 / 3);
+    min-width: min(320px, 100%);
+    justify-self: center;
+    background: #05080c; border: 1px solid var(--ds-border); border-radius: var(--r-lg);
   }
   .gz-cam canvas {
-    width: 100%; height: 100%; display: block; border-radius: 14px;
+    width: 100%; height: 100%; display: block;
     object-fit: cover; transform: scaleX(-1);
   }
   .gz-camlabel {
-    position: absolute; top: 12px; left: 12px; display: flex; align-items: center;
-    gap: 6px; background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.1);
-    border-radius: 20px; padding: 4px 12px; font-size: 11px; letter-spacing: .1em;
-    text-transform: uppercase; color: #00bcd4;
+    position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: var(--r-full); background: rgba(8,11,15,.68);
+    backdrop-filter: blur(6px); color: #fff; font-size: var(--fs-12); font-weight: 500;
   }
-  .gz-livedot { width: 6px; height: 6px; border-radius: 50%; background: #00e676;
-                animation: gzblink 1.4s infinite; }
-  @keyframes gzblink { 0%,100%{opacity:1} 50%{opacity:.3} }
+  .gz-livedot { width: 6px; height: 6px; border-radius: 50%; background: var(--ds-danger); }
+  .gz-guide { position: absolute; left: 50%; top: 48%; width: 44%; height: 70%;
+              transform: translate(-50%, -50%); border-radius: 50%;
+              border: 2px dashed rgba(255,255,255,.28); pointer-events: none; z-index: 2; }
 
   .gz-card {
-    flex: 0 0 auto; width: 100%; max-width: 480px;
-    background: rgba(13,21,36,0.9); border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 14px; padding: 28px 24px; text-align: center;
+    background: var(--ds-surface); border: 1px solid var(--ds-border);
+    border-radius: var(--r-lg); padding: var(--sp-6);
   }
-  .gz-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
-              color: #00bcd4; margin-bottom: 10px; }
-  .gz-title { font-family: 'Cinzel', serif; font-size: 20px; color: #fff;
-              line-height: 1.3; margin-bottom: 12px; }
-  .gz-instruction { font-size: 14px; color: #7a8fa8; line-height: 1.6;
-                    margin-bottom: 18px; font-weight: 300; }
-  .gz-sub { font-size: 13px; color: #7a8fa8; }
+  .gz-label { font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); margin-bottom: var(--sp-2); }
+  .gz-progress { display: flex; gap: 6px; margin-bottom: var(--sp-4); }
+  .gz-progress span { flex: 1; height: 4px; border-radius: 2px; background: var(--ds-border); }
+  .gz-progress span.done { background: var(--ds-success); }
+  .gz-progress span.current { background: var(--ds-accent); }
+  .gz-title { font-size: var(--fs-24); font-weight: 600; line-height: 1.25; color: var(--ds-text);
+              letter-spacing: -0.01em; margin-bottom: var(--sp-3); }
+  .gz-instruction { font-size: var(--fs-16); color: var(--ds-muted); line-height: 1.55; margin-bottom: var(--sp-6); }
+  .gz-sub { font-size: var(--fs-14); color: var(--ds-muted); }
+  .gz-wait { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) 0; }
 
-  .gz-ready {
-    display: inline-flex; align-items: center; gap: 8px; padding: 13px 32px;
-    border: none; border-radius: 8px; cursor: pointer; font-family: 'Cinzel', serif;
-    font-size: 14px; font-weight: 600; letter-spacing: .08em; transition: all .2s;
-    background: #00bcd4; color: #020d14;
+  .gz-ready, .gz-retry {
+    display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2);
+    min-height: 44px; padding: 0 var(--sp-6); border: 1px solid transparent;
+    border-radius: var(--r-sm); cursor: pointer; font-family: var(--font-sans);
+    font-size: var(--fs-14); font-weight: 500;
+    transition: background-color var(--ease), border-color var(--ease);
   }
-  .gz-ready:hover:not(:disabled) { background: #00e5ff; box-shadow: 0 6px 24px rgba(0,188,212,.4); transform: translateY(-1px); }
-  .gz-ready:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+  .gz-ready { width: 100%; background: var(--ds-accent); color: #fff; }
+  .gz-ready:hover:not(:disabled) { background: var(--ds-accent-hover); }
+  .gz-ready:disabled { opacity: .45; cursor: not-allowed; }
+  .gz-retry { background: var(--ds-accent); color: #fff; }
+  .gz-retry:hover { background: var(--ds-accent-hover); }
 
-  .gz-retry {
-    display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px;
-    border: 1px solid #e53935; border-radius: 8px; background: transparent;
-    color: #e53935; cursor: pointer; font-family: 'Cinzel', serif; font-size: 13px;
-    font-weight: 600; letter-spacing: .06em; transition: all .2s;
-  }
-  .gz-retry:hover { background: rgba(229,57,53,.1); }
+  .gz-result { display: flex; align-items: flex-start; gap: var(--sp-3); padding: var(--sp-2) 0; }
+  .gz-result .gz-icon { flex-shrink: 0; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; }
+  .gz-result .gz-icon.ok { background: var(--ds-success-soft); color: var(--ds-success); }
+  .gz-result .gz-icon.bad { background: var(--ds-danger-soft); color: var(--ds-danger); }
+  .gz-result .gz-msg { font-size: var(--fs-16); font-weight: 500; line-height: 1.4; padding-top: 4px; }
+  .gz-result .gz-msg.ok { color: var(--ds-success); }
+  .gz-result .gz-msg.bad { color: var(--ds-text); }
+  .gz-actions { margin-top: var(--sp-4); }
 
-  .gz-result { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 16px 0; }
-  .gz-result .gz-icon { font-size: 36px; }
-  .gz-result .gz-msg { font-size: 16px; font-weight: 400; }
-
-  .gz-spinner { width: 32px; height: 32px; border: 3px solid #3d5068;
-                border-top-color: #00bcd4; border-radius: 50%;
-                animation: gzspin .8s linear infinite; margin: 0 auto 12px; }
-  @keyframes gzspin { to { transform: rotate(360deg); } }
+  .gz-spinner { width: 24px; height: 24px; flex-shrink: 0; border: 3px solid var(--ds-border);
+                border-top-color: var(--ds-accent); border-radius: 50%;
+                animation: ds-spin .8s linear infinite; }
 
   .gz-dot {
-    position: absolute; width: clamp(22px, 4.5vw, 36px); height: clamp(22px, 4.5vw, 36px);
-    border-radius: 50%; background: #00bcd4; border: 3px solid #fff;
-    box-shadow: 0 0 24px 8px rgba(0,188,212,.85);
+    position: absolute; width: clamp(22px, 3vw, 32px); height: clamp(22px, 3vw, 32px);
+    border-radius: 50%; background: var(--ds-accent); border: 3px solid #fff;
+    box-shadow: 0 2px 8px rgba(0,0,0,.5);
     transform: translate(-50%, -50%);
     transition: left .45s cubic-bezier(.4,0,.2,1), top .45s cubic-bezier(.4,0,.2,1);
     z-index: 5; pointer-events: none;
   }
   .gz-dot::after {
-    content: ''; position: absolute; inset: -9px; border-radius: 50%;
-    border: 2px solid rgba(0,188,212,.5); animation: gzpulse 1.2s ease-out infinite;
+    content: ''; position: absolute; inset: -8px; border-radius: 50%;
+    border: 2px solid rgba(59,130,246,.6); animation: gzpulse 1.4s ease-out infinite;
   }
-  @keyframes gzpulse { 0%{ transform:scale(.6); opacity:1; } 100%{ transform:scale(1.8); opacity:0; } }
+  @keyframes gzpulse { 0%{ transform:scale(.7); opacity:1; } 100%{ transform:scale(1.7); opacity:0; } }
 `;
 
 const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
@@ -449,7 +451,8 @@ export default function GazeChallenge({
       <div className="gz-cam">
         <canvas ref={canvasRef} />
         <video ref={videoRef} style={{ display: "none" }} playsInline muted autoPlay />
-        <div className="gz-camlabel"><div className="gz-livedot" />Live Camera</div>
+        <div className="gz-camlabel"><div className="gz-livedot" />Live camera</div>
+        <div className="gz-guide" aria-hidden="true" />
 
         {/*
           The dot is a SIBLING of <canvas>, so it is NOT affected by the
@@ -475,12 +478,22 @@ export default function GazeChallenge({
 
       <div className="gz-card">
         <div className="gz-label">
-          {phase === PHASE.LOADING ? "Gaze Check" : `Gaze Check ${index + 1} of ${totalDots}`}
+          {phase === PHASE.LOADING ? "Gaze check" : `Gaze check ${index + 1} of ${totalDots}`}
         </div>
-        <div className="gz-title">Follow the Dot</div>
+        {phase !== PHASE.LOADING && (
+          <div className="gz-progress" aria-hidden="true">
+            {Array.from({ length: totalDots }, (_, i) => (
+              <span
+                key={i}
+                className={i < index || (i === index && result?.ok) ? "done" : i === index ? "current" : ""}
+              />
+            ))}
+          </div>
+        )}
+        <div className="gz-title">Follow the dot</div>
 
         {phase === PHASE.LOADING && (
-          <div style={{ padding: "20px 0" }}>
+          <div className="gz-wait">
             <div className="gz-spinner" />
             <div className="gz-sub">Preparing gaze check…</div>
           </div>
@@ -494,34 +507,38 @@ export default function GazeChallenge({
         )}
 
         {phase === PHASE.SHOW && (
-          <div style={{ padding: "20px 0" }}><div className="gz-sub">Look at the dot…</div></div>
+          <div className="gz-wait"><div className="gz-sub">Look at the dot…</div></div>
         )}
 
         {phase === PHASE.CHECK && (
-          <div style={{ padding: "20px 0" }}><div className="gz-spinner" /><div className="gz-sub">Checking…</div></div>
+          <div className="gz-wait"><div className="gz-spinner" /><div className="gz-sub">Checking…</div></div>
         )}
 
         {phase === PHASE.RESULT && result && (
-          <div className="gz-result">
-            <div className="gz-icon" style={{ color: result.ok ? "#00e676" : "#e53935" }}>{result.ok ? "✓" : "✗"}</div>
-            <div className="gz-msg" style={{ color: result.ok ? "#00e676" : "#e53935" }}>
-              {result.ok
-                ? "Tracked!"
-                : result.dead
-                  ? `${failureMessage(result.detail)} — this check has ended`
-                  : Number.isFinite(result.attemptsRemaining)
-                    ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
-                      `${result.attemptsRemaining === 1 ? "" : "s"} left`
-                    : `${failureMessage(result.detail)} — you can retry`}
+          <>
+            <div className="gz-result">
+              <div className={`gz-icon ${result.ok ? "ok" : "bad"}`}>
+                {result.ok ? <CheckIcon size={18} strokeWidth={2.25} /> : <CloseIcon size={18} strokeWidth={2.25} />}
+              </div>
+              <div className={`gz-msg ${result.ok ? "ok" : "bad"}`}>
+                {result.ok
+                  ? "Tracked!"
+                  : result.dead
+                    ? `${failureMessage(result.detail)} — this check has ended`
+                    : Number.isFinite(result.attemptsRemaining)
+                      ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
+                        `${result.attemptsRemaining === 1 ? "" : "s"} left`
+                      : `${failureMessage(result.detail)} — you can retry`}
+              </div>
             </div>
             {!result.ok && (
-              <div style={{ marginTop: 12 }}>
+              <div className="gz-actions">
                 {result.dead
                   ? <button className="gz-retry" onClick={handleRestart}>Start a new check</button>
                   : <button className="gz-retry" onClick={handleRetry}>Retry</button>}
               </div>
             )}
-          </div>
+          </>
         )}
       </div>
     </div>

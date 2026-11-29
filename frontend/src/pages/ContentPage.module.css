@@ -1,0 +1,151 @@
+/* Shared layout for the About and How It Works pages. */
+
+.page {
+  flex: 1;
+  background: var(--ds-bg);
+  color: var(--ds-text);
+  font-family: var(--font-sans);
+}
+
+.wrap {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 0 var(--sp-6);
+}
+
+.wide {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 var(--sp-6);
+}
+
+.hero {
+  padding: var(--sp-16) 0 var(--sp-8);
+}
+
+.eyebrow { margin-bottom: var(--sp-4); }
+
+.hero h1 {
+  margin: 0 0 var(--sp-4);
+  font-size: clamp(32px, 4.5vw, 44px);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+}
+
+.lead {
+  margin: 0;
+  font-size: var(--fs-20);
+  line-height: 1.6;
+  color: var(--ds-muted);
+}
+
+.section { padding: var(--sp-8) 0; }
+
+.section h2 {
+  margin: 0 0 var(--sp-4);
+  font-size: var(--fs-24);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.prose p {
+  margin: 0 0 var(--sp-4);
+  font-size: var(--fs-16);
+  line-height: 1.7;
+  color: var(--ds-muted);
+}
+
+.prose strong { color: var(--ds-text); font-weight: 600; }
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+}
+
+@media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+.iconBox {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--r-sm);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  flex-shrink: 0;
+}
+
+.iconBox.danger { background: var(--ds-danger-soft); color: var(--ds-danger); }
+.iconBox.muted { background: var(--ds-neutral-soft); color: var(--ds-muted); }
+
+.cardMeta { font-size: var(--fs-12); font-weight: 500; color: var(--ds-muted); }
+
+.page :global(.card) h3 {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.page :global(.card) p {
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: 1.65;
+  color: var(--ds-muted);
+}
+
+.figure {
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-24);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.figureLabel {
+  margin-bottom: var(--sp-3);
+  font-size: var(--fs-12);
+  color: var(--ds-muted);
+}
+
+.callout {
+  padding: var(--sp-6);
+  border-left: 3px solid var(--ds-accent);
+  border-radius: 0 var(--r-md) var(--r-md) 0;
+  background: var(--ds-surface);
+}
+
+.callout p { margin: 0 0 var(--sp-2); font-size: var(--fs-16); line-height: 1.6; color: var(--ds-muted); }
+.callout p:last-child { margin: 0; color: var(--ds-text); font-weight: 600; }
+
+/* Numbered layers (How It Works) */
+.layers {
+  display: grid;
+  gap: var(--sp-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.layer { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-4); }
+.layerSub { margin: -4px 0 var(--sp-3); font-size: var(--fs-14); color: var(--ds-accent); font-weight: 500; }
+.soon { border-style: dashed; }
+
+.cta {
+  margin: var(--sp-8) 0 var(--sp-16);
+  padding: var(--sp-8);
+  text-align: center;
+}
+
+.page .cta h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-24); font-weight: 600; }
+.page .cta p { margin: 0 auto var(--sp-6); max-width: 520px; color: var(--ds-muted); line-height: 1.6; }
+.ctaButtons { display: flex; justify-content: center; gap: var(--sp-3); flex-wrap: wrap; }

@@ -169,8 +169,13 @@ function ParticipantCard({ member, summary, now }) {
   );
 
   return (
-    <article className="cp-card" data-testid={`monitoring-${identity}`}>
-      <h3>{member.name || "Unknown participant"}</h3>
+    <details className="cr-monitor-card" data-testid={`monitoring-${identity}`}>
+      <summary>
+        <h3>{member.name || "Unknown participant"}</h3>
+        <span className="cr-monitor-summary">
+          {riskLabel(risk)} · {baselineLabel(summary?.behavioral_baseline_status)} · Deepfake model {deepfakeModelAvailability(deepfake).toLowerCase()}
+        </span>
+      </summary>
       <dl>
         <dt>LiveKit participant identity</dt>
         <dd>{identity}</dd>
@@ -245,7 +250,7 @@ function ParticipantCard({ member, summary, now }) {
         <dt>Last processed frame</dt>
         <dd>{timestamp || "UNAVAILABLE"} ({fresh ? "FRESH" : "STALE / UNAVAILABLE"})</dd>
       </dl>
-    </article>
+    </details>
   );
 }
 
@@ -258,7 +263,7 @@ export default function ParticipantMonitoringPanel({ members, monitoring, roomId
   const effectiveNow = now ?? clock;
 
   return (
-    <section aria-label="Participant monitoring">
+    <section aria-label="Participant monitoring" className="cr-monitor-panel">
       <h2>Participant monitoring</h2>
       {members.map(member => {
         const candidate = monitoring[member.member_id];

@@ -1,14 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
 import styles from "./NavBar.module.css";
-import logoVideo from "../../HackProof (1).mp4";
-
-const MiniAvatar = () => (
-  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" style={{ display: "block" }}>
-    <circle cx="12" cy="8" r="5" fill="rgba(0,188,212,.6)"/>
-    <path d="M4 22c0-4.42 3.58-8 8-8s8 3.58 8 8" fill="rgba(0,188,212,.35)"/>
-  </svg>
-);
+import { ShieldIcon, UserIcon } from "./icons";
 
 function NavBar() {
   const location = useLocation();
@@ -34,13 +27,11 @@ function NavBar() {
   const isActive = (path) => location.pathname === path;
 
   return (
-    <div className={styles.navbar}>
+    <nav className={styles.navbar} aria-label="Main">
 
       {/* LEFT: LOGO */}
       <div className={styles.logoSection}>
-        <video className={styles.logo} autoPlay muted loop playsInline aria-hidden="true">
-          <source src={logoVideo} type="video/mp4" />
-        </video>
+        <span className={styles.logo}><ShieldIcon size={18} strokeWidth={2} /></span>
         <span className={styles.brand}>DeepShield</span>
       </div>
 
@@ -61,17 +52,17 @@ function NavBar() {
 
       {/* RIGHT: BUTTON */}
       {isLoggedIn ? (
-        <Link to="/profile" className={styles.loginBtn} style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-          <MiniAvatar />
+        <Link to="/profile" className={styles.loginBtn}>
+          <UserIcon size={16} />
           Profile
         </Link>
       ) : (
-        <Link to="/login" className={styles.loginBtn}>
+        <Link to="/login" className={`${styles.loginBtn} ${styles.loginPrimary}`}>
           Log In
         </Link>
       )}
 
-    </div>
+    </nav>
   );
 }
 

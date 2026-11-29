@@ -2,106 +2,63 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useState } from "react";
 import NavBar from "../components/NavBar";
 import { jwtHeaders } from "../utils/callApi";
+import { ActivityIcon, CheckIcon, CloseIcon, EyeIcon, ScanFaceIcon } from "../components/icons";
 
 const styles = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
+  .pp { flex: 1; background: var(--ds-bg); color: var(--ds-text); font-family: var(--font-sans); }
+  .pp-inner { max-width: 1080px; margin: 0 auto; padding: var(--sp-8) var(--sp-6) var(--sp-16); }
 
-  :root {
-    --bg: #060d16;
-    --card: rgba(13,21,36,0.9);
-    --border: rgba(255,255,255,0.08);
-    --cyan: #00bcd4;
-    --green: #00e676;
-    --red: #e53935;
-    --amber: #ffb74d;
-    --text: #e8eaf0;
-    --muted: #7a8fa8;
-    --dimmer: #3d5068;
-  }
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  /* Header card: avatar, name, masked phone, primary actions. */
+  .pp-header { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap;
+               padding: var(--sp-6); margin-bottom: var(--sp-6);
+               background: var(--ds-surface); border: 1px solid var(--ds-border); border-radius: var(--r-lg); }
+  .avatar { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; flex-shrink: 0;
+            background: var(--ds-accent-soft); color: var(--ds-accent); font-size: var(--fs-20); font-weight: 600; }
+  .pp-who { flex: 1; min-width: 180px; }
+  .user-name { font-size: var(--fs-20); font-weight: 600; letter-spacing: -0.01em; color: var(--ds-text); }
+  .user-id { font-size: var(--fs-14); color: var(--ds-muted); font-variant-numeric: tabular-nums; }
+  .pp-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
 
-  .pp { min-height: 100vh; background: var(--bg); color: var(--text);
-        font-family: 'Crimson Pro', Georgia, serif; overflow-x: hidden; }
-  .pp::before {
-    content: '';
-    position: fixed; top: -10%; left: 50%; transform: translateX(-50%);
-    width: 80%; height: 50%;
-    background: radial-gradient(ellipse, rgba(0,212,255,.08) 0%, transparent 70%);
-    pointer-events: none; z-index: 0;
-  }
+  .pp-section-title { margin: 0 0 var(--sp-3); font-size: var(--fs-16); font-weight: 600; }
 
-  .pp-inner { position: relative; z-index: 1;
-              max-width: 560px; margin: 0 auto; padding: 40px 24px 80px; }
+  .pp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-4); align-items: start; }
+  @media (max-width: 900px) { .pp-grid { grid-template-columns: 1fr; } }
 
-  .avatar-wrap { text-align: center; margin-bottom: 24px; }
-  .avatar {
-    width: 80px; height: 80px; border-radius: 50%;
-    background: rgba(0,188,212,.1); border: 2px solid rgba(0,188,212,.3);
-    display: inline-flex; align-items: center; justify-content: center;
-    margin-bottom: 14px;
-  }
-  .user-name {
-    font-family: 'Cinzel', serif; font-size: 22px; font-weight: 600;
-    color: #fff; margin-bottom: 4px;
-  }
-  .user-id { font-size: 14px; color: var(--muted); letter-spacing: .04em; }
+  .status-card { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-6);
+                 background: var(--ds-surface); border: 1px solid var(--ds-border); border-radius: var(--r-lg); }
+  .status-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+  .status-kicker { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-14); color: var(--ds-muted); font-weight: 500; }
+  .status-kicker svg { color: var(--ds-muted); }
+  .status-label { font-size: var(--fs-16); font-weight: 600; line-height: 1.35; color: var(--ds-text); }
+  .status-score { font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.5; }
+  .status-score.error { color: var(--ds-danger); }
+  .progress { height: 6px; border-radius: 3px; background: var(--ds-elevated); overflow: hidden; }
+  .progress > span { display: block; height: 100%; border-radius: 3px; background: var(--ds-accent); transition: width .3s ease; }
+  .progress.ok > span { background: var(--ds-success); }
 
-  .status-card {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 28px 24px; margin-bottom: 20px;
-  }
-  .status-header {
-    display: flex; align-items: center; gap: 10px; margin-bottom: 16px;
-  }
-  .status-dot { width: 10px; height: 10px; border-radius: 50%; }
-  .status-dot.green { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .status-dot.amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-  .status-label { font-family: 'Cinzel', serif; font-size: 16px; font-weight: 600; }
-  .status-label.green { color: var(--green); }
-  .status-label.amber { color: var(--amber); }
-  .status-score { font-size: 14px; color: var(--muted); margin-bottom: 14px; }
-
-  .prompt-list { list-style: none; padding: 0; }
-  .prompt-list li {
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,.04);
-    font-size: 14px;
-  }
+  .prompt-list { list-style: none; margin: 0; padding: 0; }
+  .prompt-list li { display: flex; align-items: center; gap: var(--sp-2); padding: 6px 0;
+                    border-bottom: 1px solid var(--ds-border); font-size: var(--fs-14); }
   .prompt-list li:last-child { border-bottom: none; }
-  .p-icon { font-size: 14px; }
-  .p-icon.ok { color: var(--green); }
-  .p-icon.fail { color: var(--red); }
+  .p-icon { display: inline-flex; }
+  .p-icon.ok { color: var(--ds-success); }
+  .p-icon.fail { color: var(--ds-danger); }
+  .integrity { padding-top: var(--sp-3); border-top: 1px solid var(--ds-border); font-size: var(--fs-14); }
+  .integrity.ok { color: var(--ds-success); }
+  .integrity.fail { color: var(--ds-danger); }
 
-  .action-btn {
-    display: block; width: 100%;
-    padding: 14px; border: none; border-radius: 8px; cursor: pointer;
-    font-family: 'Cinzel', serif; font-size: 14px; font-weight: 600;
-    letter-spacing: .08em; transition: all .2s; margin-bottom: 12px;
-    background: var(--cyan); color: #020d14;
-  }
-  .action-btn:hover { background: #00e5ff; box-shadow: 0 4px 20px rgba(0,188,212,.3); }
-
-  .action-btn.disabled {
-    background: rgba(255,255,255,.06); color: var(--dimmer);
-    cursor: not-allowed; border: 1px solid var(--border);
-  }
-  .action-btn.disabled:hover { background: rgba(255,255,255,.06); box-shadow: none; }
-
-  .logout-link {
-    display: block; text-align: center; margin-top: 20px;
-    font-size: 13px; color: var(--dimmer); cursor: pointer;
-    background: none; border: none; font-family: 'Crimson Pro', serif;
-    letter-spacing: .03em; transition: color .2s;
-  }
-  .logout-link:hover { color: var(--muted); }
+  .pp-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+               flex-wrap: wrap; margin-top: var(--sp-6); }
+  .pp-footer .btn { padding-left: 0; }
+  .logout-link { background: none; border: none; padding: 0; cursor: pointer; font-size: var(--fs-14);
+                 color: var(--ds-muted); font-family: var(--font-sans); transition: color var(--ease); }
+  .logout-link:hover { color: var(--ds-text); }
 `;
 
-const AvatarSvg = () => (
-  <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
-    <circle cx="20" cy="14" r="8" fill="rgba(0,188,212,.5)"/>
-    <path d="M6 36c0-7.73 6.27-14 14-14s14 6.27 14 14" fill="rgba(0,188,212,.3)"/>
-  </svg>
-);
+function initialOf(name) {
+  const first = String(name || "").trim()[0];
+  return first ? first.toUpperCase() : "?";
+}
 
 function maskPhone(raw) {
   if (!raw || raw.length < 4) return "•••• ••••";
@@ -177,6 +134,18 @@ export default function ProfilePage() {
 
   if (!name || !phone || !token) return null;
 
+  const pct = (part, whole) => (
+    Number.isFinite(part) && Number.isFinite(whole) && whole > 0
+      ? `${Math.max(0, Math.min(100, (part / whole) * 100))}%`
+      : "0%"
+  );
+  const identityPill = profileLoading
+    ? ["pill-neutral", "Loading"]
+    : identityVerified ? ["pill-success", "Verified"] : ["pill-warning", "Incomplete"];
+  const baselinePill = profileLoading
+    ? ["pill-neutral", "Loading"]
+    : baseline?.status === "established" ? ["pill-success", "Established"] : ["pill-warning", baselineLabel];
+
   return (
     <>
       <style>{styles}</style>
@@ -184,122 +153,139 @@ export default function ProfilePage() {
         <NavBar />
         <div className="pp-inner">
 
-          {/* Avatar + info */}
-          <div className="avatar-wrap">
-            <div className="avatar"><AvatarSvg /></div>
-            <div className="user-name">{name || "User"}</div>
-            <div className="user-id">{maskPhone(phone)}</div>
+          {/* Avatar + info + primary actions */}
+          <div className="pp-header">
+            <div className="avatar" aria-hidden="true">{initialOf(name)}</div>
+            <div className="pp-who">
+              <div className="user-name">{name || "User"}</div>
+              <div className="user-id">{maskPhone(phone)}</div>
+            </div>
+            <div className="pp-actions">
+              <button className="btn btn-secondary btn-lg action-btn" onClick={() => navigate("/verify")}>
+                Redo verification
+              </button>
+              <button
+                className="btn btn-primary btn-lg action-btn"
+                onClick={() => navigate("/call/join")}
+                disabled={!identityCallEligible || profileLoading || Boolean(profileError)}
+              >
+                Join a call
+              </button>
+            </div>
           </div>
 
-          {/* Identity verification status */}
-          <div className="status-card">
-            <div className="status-header">
-              <div className={`status-dot ${identityVerified ? "green" : "amber"}`} />
-              <div className={`status-label ${identityVerified ? "green" : "amber"}`}>
+          <h2 className="pp-section-title">Verification status</h2>
+          <div className="pp-grid">
+            {/* Identity verification status */}
+            <div className="status-card">
+              <div className="status-top">
+                <div className="status-kicker"><ScanFaceIcon size={18} />Identity</div>
+                <span className={`pill ${identityPill[0]}`}>{identityPill[1]}</span>
+              </div>
+              <div className="status-label">
                 {profileLoading
                   ? "Loading identity status"
                   : identityVerified
                     ? "Identity verified"
                     : "Identity verification incomplete"}
               </div>
-            </div>
-            {profileError && (
-              <div className="status-score" role="alert">
-                Could not load verification status: {profileError}
-              </div>
-            )}
-            {identity && (
-              <div className="status-score">
-                {identity.checks_passed} / {identity.checks_required} identity checks passed
-              </div>
-            )}
-            {identity?.development_partial_access && (
-              <div className="status-score" role="status">
-                Development-only call access is enabled after {identity.call_checks_required} of {identity.checks_required} checks;
-                identity remains incomplete until all checks pass.
-              </div>
-            )}
-            {promptResults.length > 0 && (
-              <>
-                <div className="status-score">Latest enrollment attempt</div>
-                <ul className="prompt-list">
-                  {promptResults.map((r, i) => (
-                    <li key={i}>
-                      <span className={`p-icon ${r.ok ? "ok" : "fail"}`}>
-                        {r.ok ? "✓" : "✗"}
-                      </span>
-                      {(r.prompt || "").replace(/_/g, " ")}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-            {!profileLoading && !profileError && !identity && (
-              <div className="status-score">Identity status is unavailable.</div>
-            )}
-            {sessionInfo && (
-              <div style={{
-                marginTop: 14, paddingTop: 12, borderTop: "1px solid rgba(255,255,255,.06)",
-                fontSize: 13, letterSpacing: ".03em"
-              }}>
-                {sessionInfo.continuity_ok && sessionInfo.identity_consistent ? (
-                  <span style={{ color: "var(--green)" }}>Latest attempt integrity: OK</span>
+              {profileLoading && <div className="progress skeleton" aria-hidden="true" />}
+              {profileError && (
+                <div className="status-score error" role="alert">
+                  Could not load verification status: {profileError}
+                </div>
+              )}
+              {identity && (
+                <>
+                  <div className={`progress ${identityVerified ? "ok" : ""}`} aria-hidden="true">
+                    <span style={{ width: pct(identity.checks_passed, identity.checks_required) }} />
+                  </div>
+                  <div className="status-score">
+                    {identity.checks_passed} / {identity.checks_required} identity checks passed
+                  </div>
+                </>
+              )}
+              {identity?.development_partial_access && (
+                <div className="status-score" role="status">
+                  Development-only call access is enabled after {identity.call_checks_required} of {identity.checks_required} checks;
+                  identity remains incomplete until all checks pass.
+                </div>
+              )}
+              {promptResults.length > 0 && (
+                <>
+                  <div className="status-score">Latest enrollment attempt</div>
+                  <ul className="prompt-list">
+                    {promptResults.map((r, i) => (
+                      <li key={i}>
+                        <span className={`p-icon ${r.ok ? "ok" : "fail"}`}>
+                          {r.ok ? <CheckIcon size={16} /> : <CloseIcon size={16} />}
+                        </span>
+                        {(r.prompt || "").replace(/_/g, " ")}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {!profileLoading && !profileError && !identity && (
+                <div className="status-score">Identity status is unavailable.</div>
+              )}
+              {sessionInfo && (
+                sessionInfo.continuity_ok && sessionInfo.identity_consistent ? (
+                  <div className="integrity ok">Latest attempt integrity: OK</div>
                 ) : (
-                  <span style={{ color: "var(--red)" }}>Latest attempt integrity: FAILED (possible replay)</span>
-                )}
+                  <div className="integrity fail">Latest attempt integrity: FAILED (possible replay)</div>
+                )
+              )}
+            </div>
+
+            {/* Gaze verification is performed for each call. */}
+            <div className="status-card">
+              <div className="status-top">
+                <div className="status-kicker"><EyeIcon size={18} />Gaze check</div>
+                <span className="pill pill-accent">Every call</span>
               </div>
-            )}
-          </div>
-
-          {/* Gaze verification is performed for each call. */}
-          <div className="status-card">
-            <div className="status-header">
-              <div className="status-dot amber" />
-              <div className="status-label amber">Gaze verification</div>
+              <div className="status-label">Gaze verification</div>
+              <div className="status-score">
+                {gaze?.required_dots ?? 2} gaze checks are required for every call.
+                Completion is evaluated when joining.
+              </div>
             </div>
-            <div className="status-score">
-              {gaze?.required_dots ?? 2} gaze checks are required for every call.
-              Completion is evaluated when joining.
-            </div>
-          </div>
 
-          {/* Behavioral baseline status is independent of identity eligibility. */}
-          <div className="status-card">
-            <div className="status-header">
-              <div className={`status-dot ${baseline?.status === "established" ? "green" : "amber"}`} />
-              <div className={`status-label ${baseline?.status === "established" ? "green" : "amber"}`}>
+            {/* Behavioral baseline status is independent of identity eligibility. */}
+            <div className="status-card">
+              <div className="status-top">
+                <div className="status-kicker"><ActivityIcon size={18} />Behaviour baseline</div>
+                <span className={`pill ${baselinePill[0]}`}>{baselinePill[1]}</span>
+              </div>
+              <div className="status-label">
                 Behavioral baseline: {profileLoading ? "Loading" : baselineLabel}
               </div>
-            </div>
-            {baseline && (
+              {profileLoading && <div className="progress skeleton" aria-hidden="true" />}
+              {baseline && (
+                <>
+                  <div className={`progress ${baseline.status === "established" ? "ok" : ""}`} aria-hidden="true">
+                    <span style={{ width: pct(baseline.eligible_sessions, baseline.required_sessions) }} />
+                  </div>
+                  <div className="status-score">
+                    {baseline.eligible_sessions} / {baseline.required_sessions} eligible sessions
+                  </div>
+                </>
+              )}
               <div className="status-score">
-                {baseline.eligible_sessions} / {baseline.required_sessions} eligible sessions
+                This status is separate from identity verification and does not by itself block joining a call.
               </div>
-            )}
-            <div className="status-score">
-              This status is separate from identity verification and does not by itself block joining a call.
             </div>
           </div>
 
-          {/* Actions */}
-          <button className="action-btn" onClick={() => navigate("/verify")}>
-            Redo verification
-          </button>
-          <button
-            className={`action-btn${identityCallEligible && !profileLoading ? "" : " disabled"}`}
-            onClick={() => navigate("/call/join")}
-            disabled={!identityCallEligible || profileLoading || Boolean(profileError)}
-          >
-            Join a call
-          </button>
-          <button className="action-btn disabled" disabled>
-            Meeting history (coming soon)
-          </button>
-
-          {/* Logout */}
-          <button className="logout-link" onClick={handleLogout}>
-            Log out
-          </button>
+          <div className="pp-footer">
+            <button className="btn btn-ghost action-btn disabled" disabled>
+              Meeting history (coming soon)
+            </button>
+            {/* Logout */}
+            <button className="logout-link" onClick={handleLogout}>
+              Log out
+            </button>
+          </div>
 
         </div>
       </div>

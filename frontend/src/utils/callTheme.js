@@ -1,90 +1,69 @@
-// Shared dark/cyan styling for the call pages, matching LoginPage,
-// VerificationPage and ProfilePage (Cinzel headings, Crimson Pro body).
+// Shared styling for the call pages. Colours, type and spacing come from
+// src/styles/theme.css; the legacy variable names (--cyan, --card, …) are
+// kept as aliases so existing selectors keep working.
 export const callTheme = `
-  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,300;0,400;0,600&display=swap');
-
   :root {
-    --bg: #060d16;
-    --card: rgba(13,21,36,0.9);
-    --border: rgba(255,255,255,0.08);
-    --cyan: #00bcd4;
-    --green: #00e676;
-    --red: #e53935;
-    --amber: #ffb74d;
-    --text: #e8eaf0;
-    --muted: #7a8fa8;
-    --dimmer: #3d5068;
+    --bg: var(--ds-bg);
+    --card: var(--ds-surface);
+    --border: var(--ds-border);
+    --cyan: var(--ds-accent);
+    --green: var(--ds-success);
+    --red: var(--ds-danger);
+    --amber: var(--ds-warning);
+    --text: var(--ds-text);
+    --muted: var(--ds-muted);
+    --dimmer: var(--ds-faint);
   }
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
-  .cp { min-height: 100vh; background: var(--bg); color: var(--text);
-        font-family: 'Crimson Pro', Georgia, serif; overflow-x: hidden; }
-  .cp::before {
-    content: ''; position: fixed; top: -10%; left: 50%; transform: translateX(-50%);
-    width: 80%; height: 50%;
-    background: radial-gradient(ellipse, rgba(0,212,255,.1) 0%, transparent 70%);
-    pointer-events: none; z-index: 0;
+  .cp { flex: 1; min-height: 100%; background: var(--ds-bg); color: var(--ds-text);
+        font-family: var(--font-sans); overflow-x: hidden; }
+  .cp-inner { max-width: 1040px; margin: 0 auto; padding: var(--sp-12) var(--sp-6) var(--sp-16); }
+
+  .cp-hero { text-align: center; margin-bottom: var(--sp-8); }
+  .cp-hero h1 { font-size: var(--fs-32); line-height: 1.2; font-weight: 600;
+                letter-spacing: -0.02em; color: var(--ds-text); margin: 0 0 var(--sp-2); }
+  .cp-hero p { font-size: var(--fs-16); color: var(--ds-muted); margin: 0; }
+
+  .cp-card { background: var(--ds-surface); border: 1px solid var(--ds-border);
+             border-radius: var(--r-lg); padding: var(--sp-6); }
+  .cp-label { font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted);
+              margin-bottom: var(--sp-2); }
+  .cp-title { font-size: var(--fs-20); font-weight: 600; color: var(--ds-text);
+              line-height: 1.3; margin: 0 0 var(--sp-2); }
+  .cp-text { font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.6; margin: 0; }
+
+  .cp-btn, .cp-btn-ghost, .cp-btn-danger {
+    display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2);
+    min-height: 44px; padding: 0 var(--sp-6); border: 1px solid transparent;
+    border-radius: var(--r-sm); cursor: pointer; text-decoration: none;
+    font-family: var(--font-sans); font-size: var(--fs-14); font-weight: 500; line-height: 1;
+    transition: background-color var(--ease), border-color var(--ease), color var(--ease);
   }
-  .cp-inner { position: relative; z-index: 1; max-width: 960px; margin: 0 auto;
-              padding: 32px 24px 64px; }
+  .cp-btn { background: var(--ds-accent); color: var(--ds-on-accent); }
+  .cp-btn:hover:not(:disabled) { background: var(--ds-accent-hover); }
+  .cp-btn:disabled, .cp-btn-ghost:disabled, .cp-btn-danger:disabled { opacity: .45; cursor: not-allowed; }
 
-  .cp-hero { text-align: center; margin-bottom: 28px; }
-  .cp-hero h1 { font-family: 'Cinzel', serif; font-size: clamp(24px,3.4vw,34px);
-                font-weight: 600; color: #fff; margin-bottom: 8px; }
-  .cp-hero p { font-size: 15px; color: var(--muted); font-weight: 300; }
+  .cp-btn-ghost { background: transparent; border-color: var(--ds-border); color: var(--ds-text); }
+  .cp-btn-ghost:hover:not(:disabled) { background: var(--ds-elevated); border-color: var(--ds-border-strong); }
 
-  .cp-card { background: var(--card); border: 1px solid var(--border);
-             border-radius: 14px; padding: 26px 24px; }
-  .cp-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
-              color: var(--cyan); margin-bottom: 10px; }
-  .cp-title { font-family: 'Cinzel', serif; font-size: 19px; color: #fff;
-              line-height: 1.3; margin-bottom: 10px; }
-  .cp-text { font-size: 14px; color: var(--muted); line-height: 1.6;
-             font-weight: 300; }
-
-  .cp-btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    padding: 13px 28px; border: none; border-radius: 8px; cursor: pointer;
-    font-family: 'Cinzel', serif; font-size: 14px; font-weight: 600;
-    letter-spacing: .08em; transition: all .2s; background: var(--cyan); color: #020d14;
-  }
-  .cp-btn:hover:not(:disabled) { background: #00e5ff; box-shadow: 0 6px 24px rgba(0,188,212,.4); transform: translateY(-1px); }
-  .cp-btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
-
-  .cp-btn-ghost {
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    padding: 11px 24px; border: 1px solid var(--dimmer); border-radius: 8px;
-    background: transparent; color: var(--muted); cursor: pointer;
-    font-family: 'Cinzel', serif; font-size: 13px; font-weight: 600;
-    letter-spacing: .06em; transition: all .2s;
-  }
-  .cp-btn-ghost:hover { background: rgba(255,255,255,.04); color: var(--text); }
-
-  .cp-btn-danger {
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    padding: 11px 24px; border: 1px solid var(--red); border-radius: 8px;
-    background: transparent; color: var(--red); cursor: pointer;
-    font-family: 'Cinzel', serif; font-size: 13px; font-weight: 600;
-    letter-spacing: .06em; transition: all .2s;
-  }
-  .cp-btn-danger:hover { background: rgba(229,57,53,.1); }
+  .cp-btn-danger { background: var(--ds-danger); color: #fff; }
+  .cp-btn-danger:hover:not(:disabled) { background: var(--ds-danger-hover); }
 
   .cp-input {
-    width: 100%; padding: 13px 16px; border-radius: 8px;
-    border: 1px solid var(--border); background: rgba(255,255,255,.03);
-    color: var(--text); font-family: 'Cinzel', serif; font-size: 20px;
-    letter-spacing: .36em; text-align: center; text-transform: uppercase;
-    outline: none; transition: border-color .2s;
+    width: 100%; height: 48px; padding: 0 var(--sp-4); border-radius: var(--r-sm);
+    border: 1px solid var(--ds-border); background: var(--ds-bg);
+    color: var(--ds-text); font-family: var(--font-mono); font-size: var(--fs-20);
+    letter-spacing: .12em; text-align: center;
+    outline: none; transition: border-color var(--ease), box-shadow var(--ease);
   }
-  .cp-input:focus { border-color: var(--cyan); }
-  .cp-input::placeholder { color: var(--dimmer); letter-spacing: .2em; }
+  .cp-input:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 3px var(--ds-accent-soft); }
+  .cp-input::placeholder { color: var(--ds-faint); letter-spacing: .08em; }
 
-  .cp-error { color: var(--red); font-size: 14px; margin-top: 12px; line-height: 1.5; }
-  .cp-link { color: var(--cyan); text-decoration: none; border-bottom: 1px solid rgba(0,188,212,.4); }
-  .cp-link:hover { color: #00e5ff; }
+  .cp-error { color: var(--ds-danger); font-size: var(--fs-14); margin-top: var(--sp-3); line-height: 1.5; }
+  .cp-link { color: var(--ds-accent); text-decoration: none; }
+  .cp-link:hover { text-decoration: underline; }
 
-  .cp-spinner { width: 30px; height: 30px; border: 3px solid var(--dimmer);
-                border-top-color: var(--cyan); border-radius: 50%;
-                animation: cpspin .8s linear infinite; margin: 0 auto 12px; }
-  @keyframes cpspin { to { transform: rotate(360deg); } }
+  .cp-spinner { width: 28px; height: 28px; border: 3px solid var(--ds-border);
+                border-top-color: var(--ds-accent); border-radius: 50%;
+                animation: ds-spin .8s linear infinite; margin: 0 auto var(--sp-3); }
 `;
