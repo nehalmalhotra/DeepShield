@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 /*
  * Fixed "TEST MODE" strip on every page while the backend runs with
  * LIVENESS_TEST_MODE on (GET /config), so nobody records trials with
- * relaxed liveness checks and unenforced gaze face checks by accident.
+ * relaxed liveness thresholds by accident.
  *
  * Fixed to the bottom edge above every overlay (challenge modals included)
  * and pointer-events: none, so it is always in view but never blocks a
@@ -42,8 +42,8 @@ export default function TestModeBanner() {
   if (!testMode) return null;
   return (
     <div role="alert" data-testid="test-mode-banner" style={bannerStyle}>
-      TEST MODE — LIVENESS_TEST_MODE is on: liveness checks are relaxed and
-      gaze face matching is not enforced. Do not record trials.
+      TEST MODE — LIVENESS_TEST_MODE is on: liveness action-prompt thresholds
+      are relaxed. Do not record trials.
     </div>
   );
 }

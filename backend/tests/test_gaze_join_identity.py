@@ -2,9 +2,11 @@
 
 Driven through the real /enroll/gaze-challenge, /enroll/gaze-reveal,
 /enroll/gaze-verify and /call/join-verify endpoints. Only the CV leaves are
-stubbed: frame decoding, MediaPipe landmarks, the gaze decision and dlib's
-encoding. Each fake frame string names the person in it ("A", "B", ...), so a
-test can put a different person in front of the camera for a single step.
+stubbed: frame decoding, MediaPipe landmarks + face count, the gaze decision
+and dlib's encoding. Each fake frame string names the person in it ("A",
+"B", ...; "nobody" = no face, "crowd" = two faces), optionally with a "#n"
+tag, so a test can put a different person in front of the camera for a
+single frame or step and see which frames dlib was run on.
 """
 from datetime import datetime, timezone
 from itertools import count
@@ -54,23 +56,32 @@ def gaze_env(monkeypatch):
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
 
     def decode(data):
-        # Carry the person label through on the array object itself.
+        # Carry the label through on the array object itself.
         frame = np.zeros((8, 8, 3), dtype=np.uint8).view(_LabelledFrame)
-        frame.person = data
+        frame.label = data
+        frame.person = data.split("#")[0]
         return frame
 
     def encode(frame):
+        dlib_calls.append(frame.label)
         person = frame.person
-        if person == "nobody":
+        if person in ("nobody", "dlib_miss"):
             raise FaceEncodingError("no_face_detected")
         if person == "crowd":
             raise FaceEncodingError("multiple_faces_detected")
         return PEOPLE[person]
 
-    gaze_outcome = {"passed": True}
+    def landmarks_with_count(frame):
+        faces = {"nobody": 0, "crowd": 2}.get(frame.person, 1)
+        return ([object()] if faces else None), faces
+
+    gaze_outcome = {"passed": True, "dlib_calls": []}
+    dlib_calls = gaze_outcome["dlib_calls"]
     monkeypatch.setattr(main, "_decode_frame", decode)
     monkeypatch.setattr(main.ml_signals, "compute_encoding", encode)
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: [object()])
+    monkeypatch.setattr(
+        main.cv_engine, "extract_landmarks_with_face_count", landmarks_with_count,
+    )
     monkeypatch.setattr(
         main.cv_engine,
         "gaze_check_detail",
@@ -91,6 +102,7 @@ def gaze_env(monkeypatch):
 
 
 class _LabelledFrame(np.ndarray):
+    label = None
     person = None
 
 
@@ -234,6 +246,7 @@ def test_a_step_that_mixes_two_people_fails(gaze_env):
     session_id = driver.challenge(phone)
 
     driver.reveal(phone, session_id, 0)
+    # Of 4 single-face frames, dlib samples positions 0, 2 and 3.
     mixed = driver.verify(phone, session_id, 0, ["A", "A", "B", "A"])
     assert mixed["ok"] is False
     assert mixed["detail"] == "face_mismatch"
@@ -400,17 +413,34 @@ def test_every_attempt_is_logged(gaze_env, caplog):
     assert phone not in " ".join(attempts + reveals)
 
 
-# ── test mode ───────────────────────────────────────────────────────────────
+# ── rule 1: test mode does not relax face matching ─────────────────────────
 
-def test_test_mode_logs_but_does_not_enforce_the_face_chain(gaze_env, monkeypatch):
+def test_test_mode_still_kills_a_session_with_another_persons_step(gaze_env, monkeypatch):
     driver, _ = gaze_env
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone, dot_count=2)
 
     assert driver.step(phone, session_id, 0, "A")["ok"] is True
-    assert driver.step(phone, session_id, 1, "B")["ok"] is True
-    assert driver.join(phone, session_id, person="A")["ok"] is True
+    impostor = driver.step(phone, session_id, 1, "B")
+    assert impostor["detail"] == "face_mismatch"
+    assert impostor["session_dead"] is True
+    assert driver.join(phone, session_id, person="A")["ok"] is False
+
+
+def test_test_mode_still_enforces_the_join_identity_chain(gaze_env, monkeypatch):
+    driver, _ = gaze_env
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
+    phone = driver.enrolled_user()
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
+    sessions.reveal_gaze(session_id, 0)
+    sessions.record_gaze_result(session, 0, True, step_encoding=PEOPLE["A_PLUS"])
+    sessions.reveal_gaze(session_id, 1)
+    sessions.record_gaze_result(session, 1, True, step_encoding=PEOPLE["A_MINUS"])
+
+    assert driver.join(phone, session_id) == {
+        "ok": False, "detail": "gaze_steps_different_faces",
+    }
 
 
 def test_test_mode_still_caps_retries(gaze_env, monkeypatch):
@@ -422,3 +452,98 @@ def test_test_mode_still_caps_retries(gaze_env, monkeypatch):
 
     driver.step(phone, session_id, 0, "A")
     assert driver.step(phone, session_id, 0, "A")["session_dead"] is True
+
+
+# ── rule 2: per-frame face rules ────────────────────────────────────────────
+
+def test_a_mismatching_face_on_a_sampled_frame_kills_the_session(gaze_env):
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone)
+
+    driver.reveal(phone, session_id, 0)
+    # 10 single-face frames: dlib samples positions 0, 5 and 9.
+    frames = ["A"] * 10
+    frames[9] = "B"
+    result = driver.verify(phone, session_id, 0, frames)
+    assert (result["detail"], result["session_dead"]) == ("face_mismatch", True)
+
+
+@pytest.mark.parametrize("no_face_frames, ok", [(1, True), (2, True), (3, False)])
+def test_no_face_frames_are_tolerated_down_to_80_percent(gaze_env, no_face_frames, ok):
+    """10 frames: 9 or 8 with one matching face (90%, 80%) pass; 7 (70%) fail
+    the attempt without killing the session."""
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone)
+
+    driver.reveal(phone, session_id, 0)
+    frames = ["nobody"] * no_face_frames + ["A"] * (10 - no_face_frames)
+    result = driver.verify(phone, session_id, 0, frames)
+    assert result["ok"] is ok, result
+    if not ok:
+        assert result["detail"] == "no_face_detected"
+        assert result["session_dead"] is False
+        assert result["attempts_remaining"] == 1
+
+
+def test_a_frame_with_several_faces_fails_the_attempt_but_not_the_session(gaze_env):
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+
+    driver.reveal(phone, session_id, 0)
+    crowded = driver.verify(phone, session_id, 0, ["A"] * 9 + ["crowd"])
+    assert crowded["detail"] == "multiple_faces_detected"
+    assert crowded["session_dead"] is False
+
+    # The retry on the same session can still pass and join.
+    assert driver.step(phone, session_id, 0, "A")["ok"] is True
+    assert driver.step(phone, session_id, 1, "A")["ok"] is True
+    assert driver.join(phone, session_id)["ok"] is True
+
+
+def test_a_sample_dlib_finds_no_face_in_fails_the_attempt(gaze_env):
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone)
+
+    driver.reveal(phone, session_id, 0)
+    # MediaPipe sees a face in every frame; dlib misses the middle sample.
+    frames = [f"A#{i}" for i in range(10)]
+    frames[5] = "dlib_miss#5"
+    result = driver.verify(phone, session_id, 0, frames)
+    assert (result["detail"], result["session_dead"]) == ("no_face_detected", False)
+
+
+# ── rule 3: dlib on 3 evenly spaced frames per step, plus the join frames ───
+
+def test_dlib_runs_on_three_evenly_spaced_single_face_frames_per_step(gaze_env):
+    driver, gaze = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+
+    driver.reveal(phone, session_id, 0)
+    frames = [f"A#{i}" for i in range(11)]
+    assert driver.verify(phone, session_id, 0, frames)["ok"] is True
+    assert gaze["dlib_calls"] == ["A#0", "A#5", "A#10"]
+
+    # No-face frames are skipped: samples come from single-face frames only.
+    gaze["dlib_calls"].clear()
+    driver.reveal(phone, session_id, 1)
+    frames = ["nobody#0"] + [f"A#{i}" for i in range(1, 10)]
+    assert driver.verify(phone, session_id, 1, frames)["ok"] is True
+    assert gaze["dlib_calls"] == ["A#1", "A#5", "A#9"]
+
+    # join-verify still encodes every join frame (3 here).
+    gaze["dlib_calls"].clear()
+    assert driver.join(phone, session_id)["ok"] is True
+    assert len(gaze["dlib_calls"]) == 3
+
+
+def test_evenly_spaced_positions():
+    assert main._evenly_spaced(0, 3) == []
+    assert main._evenly_spaced(2, 3) == [0, 1]
+    assert main._evenly_spaced(4, 3) == [0, 2, 3]
+    assert main._evenly_spaced(10, 3) == [0, 5, 9]
+    assert main._evenly_spaced(11, 3) == [0, 5, 10]
