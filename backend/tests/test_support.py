@@ -32,3 +32,29 @@ def stub_face_pipeline(monkeypatch, main_module, encode):
         "compute_encoding_at",
         lambda frame, _location: encode(frame),
     )
+
+
+def reveal_for_verify(main_module, phone, session_id, index, frame_count,
+                      reveal_monotonic_ms=1000.0, frame_interval_ms=140.0):
+    """Reveal action step `index` as the client would and return the
+    verify-prompt keyword arguments for an on-time capture of `frame_count`
+    frames inside the response window.
+
+    The server's reveal time is back-dated by the capture span, as if the
+    user had just spent that long performing the action.
+    """
+    import sessions
+
+    revealed = main_module._do_reveal(session_id, index, phone)
+    assert "error" not in revealed, revealed
+    span_ms = frame_interval_ms * max(0, frame_count - 1)
+    session = sessions.SESSIONS[session_id]
+    session["action_revealed_at"][index] -= span_ms + 100.0
+    return {
+        "attempt_number": revealed["attempt"],
+        "reveal_received_monotonic_ms": reveal_monotonic_ms,
+        "monotonic_timestamps": [
+            reveal_monotonic_ms + frame_interval_ms * position
+            for position in range(frame_count)
+        ],
+    }

@@ -21,6 +21,7 @@ import database.mongo as mongo
 import sessions
 from api import face_utils
 from auth_jwt import issue_token
+from test_support import reveal_for_verify
 
 
 PHONE = "9000000071"
@@ -104,12 +105,15 @@ def test_verify_prompt_does_not_hold_the_session_lock_across_face_mesh(monkeypat
 
     client, headers = _client(monkeypatch, landmarks)
     try:
-        sessions.reveal(session_id, 0)
+        timing = reveal_for_verify(main, PHONE, session_id, 0, 3)
         client.post("/enroll/verify-prompt", headers=headers, json={
             "session_id": session_id, "prompt_index": 0,
             "frames": ["a", "b", "c"], "timestamps": [0, 150, 300],
             "monitor_frames": [], "monitor_timestamps": [],
             "reveal_shown_at": None,
+            "monotonic_timestamps": timing["monotonic_timestamps"],
+            "reveal_received_monotonic_ms": timing["reveal_received_monotonic_ms"],
+            "attempt_number": timing["attempt_number"],
         })
     finally:
         sessions.SESSIONS.pop(session_id, None)

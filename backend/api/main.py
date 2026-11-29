@@ -521,6 +521,13 @@ FramePayload = Annotated[
 ]
 
 
+class SkipPromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    prompt_index: int
+
+
 class VerifyPromptRequest(BaseModel):
     session_id: str
     prompt_index: int
@@ -547,6 +554,9 @@ class VerifyPromptRequest(BaseModel):
         default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
     )
     reveal_shown_at: Optional[float] = None
+    # performance.now() on the client when the /enroll/reveal response
+    # arrived; frame monotonic_timestamps are checked against it.
+    reveal_received_monotonic_ms: Optional[float] = None
 
     @model_validator(mode="after")
     def validate_frame_metadata(self):
@@ -1069,10 +1079,15 @@ def _do_challenge(phone):
     participant_id = ensure_member_id(user, phone)
     session_id, session = sessions.create_session(phone=phone, prompt_count=DEFAULT_PROMPT_COUNT)
     session["participant_id"] = participant_id
-    prompts_meta = [_prompt_meta(p, i) for i, p in enumerate(session["prompts"])]
+    # Actions are revealed one at a time by /enroll/reveal, never up front.
     return {
         "session_id": session_id,
-        "prompts": prompts_meta,
+        "prompt_count": len(session["prompts"]),
+        "countdown_seconds": sessions.ACTION_COUNTDOWN_SECONDS,
+        "response_window_ms": sessions.ACTION_RESPONSE_WINDOW_MS,
+        "network_grace_ms": sessions.ACTION_NETWORK_GRACE_MS,
+        "max_attempts": sessions.ACTION_MAX_ATTEMPTS_PER_STEP,
+        "skip_allowed": _action_skip_allowed(),
         "evidence_retention_seconds": PROVISIONAL_EVIDENCE_TTL_SECONDS,
     }
 
@@ -1239,11 +1254,106 @@ def _do_reveal(session_id, index, phone):
     if session is not None:
         sessions.assert_owner(session, phone)
     result = sessions.reveal(session_id, index)
-    if session is not None and 0 <= index < len(session["prompts"]):
-        result["next_attempt_number"] = sessions.next_behavioral_attempt_number(
-            session, index
-        )
+    if result.get("prompt"):
+        meta = _prompt_meta(result["prompt"], index)
+        result["instruction"] = meta["instruction"]
+        result["type"] = meta["type"]
+        # The behavioral attempt number IS the reveal attempt number.
+        result["next_attempt_number"] = result["attempt"]
     return result
+
+
+def _action_skip_allowed():
+    """Skip exists only for local development, never in production."""
+    return (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+    )
+
+
+def _action_timing_error(timing, frame_count, monotonic_timestamps, reveal_monotonic_ms):
+    """Server-side response-window rules for one action attempt.
+
+    - Submitted too late: the server received the verify more than the
+      window plus ACTION_NETWORK_GRACE_MS after its own reveal time. This
+      uses only the server clock, so it holds whatever the client claims.
+    - Frames captured outside the window: every frame's monotonic time,
+      relative to the client's monotonic time when the reveal arrived, must
+      lie within [0, window] (+/- ACTION_CAPTURE_TOLERANCE_MS), and no frame
+      may claim to be later than the server saw time pass since the reveal.
+    """
+    window = timing["window_ms"]
+    tolerance = sessions.ACTION_CAPTURE_TOLERANCE_MS
+    if timing["elapsed_ms"] > window + sessions.ACTION_NETWORK_GRACE_MS:
+        return "response_window_expired"
+    if (
+        reveal_monotonic_ms is None
+        or monotonic_timestamps is None
+        or len(monotonic_timestamps) != frame_count
+    ):
+        return "capture_timing_required"
+    offsets = [value - reveal_monotonic_ms for value in monotonic_timestamps]
+    if any(not math.isfinite(offset) for offset in offsets):
+        return "capture_timing_required"
+    if offsets and (
+        min(offsets) < -tolerance
+        or max(offsets) > window + tolerance
+        or max(offsets) > timing["elapsed_ms"] + tolerance
+    ):
+        return "frames_outside_response_window"
+    return None
+
+
+def _action_attempt_fields(session, index):
+    attempts = session.get("action_attempts") or []
+    used = attempts[index] if 0 <= index < len(attempts) else 0
+    dead_reason = session.get("dead_reason")
+    return {
+        "attempt": used,
+        "max_attempts": sessions.ACTION_MAX_ATTEMPTS_PER_STEP,
+        "attempts_remaining": (
+            0 if dead_reason else max(0, sessions.ACTION_MAX_ATTEMPTS_PER_STEP - used)
+        ),
+        "session_dead": dead_reason is not None,
+        "dead_reason": dead_reason,
+    }
+
+
+def _log_action_attempt(session_id, session, index, attempt, ok, detail,
+                        frame_count, elapsed_ms=None):
+    sessions.ACTION_LOGGER.info(
+        "ACTION_ATTEMPT session=%s index=%d attempt=%s/%d action=%s result=%s "
+        "detail=%s elapsed_ms=%s window_ms=%s frames=%d dead_reason=%s",
+        sessions.gaze_session_tag(session_id),
+        index,
+        attempt if attempt is not None else "-",
+        sessions.ACTION_MAX_ATTEMPTS_PER_STEP,
+        session["prompts"][index],
+        "PASS" if ok else "FAIL",
+        str(detail).replace(" ", "_"),
+        _log_number(elapsed_ms),
+        _log_number((session.get("action_window_ms") or [None] * (index + 1))[index]),
+        frame_count,
+        session.get("dead_reason") or "-",
+    )
+
+
+def _do_skip_prompt(session_id, index, phone):
+    if not _action_skip_allowed():
+        raise HTTPException(status_code=404, detail="not_found")
+    session = sessions.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="invalid_session")
+    sessions.assert_owner(session, phone)
+    if not 0 <= index < len(session["prompts"]):
+        raise HTTPException(status_code=400, detail="invalid_index")
+    sessions.skip_action(session, index)
+    sessions.ACTION_LOGGER.info(
+        "ACTION_SKIP session=%s index=%d action=%s result=FAIL commit_blocked=%s",
+        sessions.gaze_session_tag(session_id), index, session["prompts"][index],
+        session["commit_blocked"],
+    )
+    return {"ok": False, "detail": "skipped", "commit_blocked": True}
 
 
 def _validate_prompt_frame_metadata(
@@ -1665,6 +1775,65 @@ def _do_verify_prompt(
     phone, session_id, prompt_index, frames, timestamps,
     monitor_frames, monitor_timestamps, reveal_shown_at,
     monotonic_timestamps=None, frame_ids=None, frame_indices=None,
+    attempt_number=None, reveal_received_monotonic_ms=None, received_ms=None,
+):
+    """One action-prompt attempt, gated server-side before any CV runs:
+    it must answer this step's latest reveal (one verify per reveal), arrive
+    within the response window + network grace of the server's reveal time,
+    and carry frames captured inside that window. Any failure counts as the
+    attempt; failing the last allowed attempt kills the session."""
+    received_ms = time.time() * 1000 if received_ms is None else received_ms
+    session = sessions.get_session(session_id) if session_id else None
+    if (
+        session is None
+        or type(prompt_index) is not int
+        or not 0 <= prompt_index < len(session.get("prompts", []))
+    ):
+        return _verify_prompt_with_evidence(
+            phone, session_id, prompt_index, frames, timestamps,
+            monitor_frames, monitor_timestamps, reveal_shown_at,
+            monotonic_timestamps, frame_ids, frame_indices, attempt_number,
+        )
+    sessions.assert_owner(session, phone)
+    if session.get("profile_committed"):
+        return {"ok": False, "detail": "enrollment_already_completed"}
+
+    timing, refusal = sessions.begin_action_verify(
+        session, prompt_index, attempt_number, received_ms,
+    )
+    if refusal is not None:
+        _log_action_attempt(session_id, session, prompt_index, None, False,
+                            refusal, len(frames))
+        return {"ok": False, "detail": refusal,
+                **_action_attempt_fields(session, prompt_index)}
+
+    timing_error = _action_timing_error(
+        timing, len(frames), monotonic_timestamps, reveal_received_monotonic_ms,
+    )
+    if timing_error is not None:
+        sessions.record_prompt_result(
+            session, session["prompts"][prompt_index], False, None, prompt_index,
+            attempt_number=timing["attempt"],
+        )
+        result = {"ok": False, "detail": timing_error}
+    else:
+        result = _verify_prompt_with_evidence(
+            phone, session_id, prompt_index, frames, timestamps,
+            monitor_frames, monitor_timestamps, reveal_shown_at,
+            monotonic_timestamps, frame_ids, frame_indices, timing["attempt"],
+        )
+    sessions.finish_action_attempt(session, prompt_index, bool(result.get("ok")))
+    result.update(_action_attempt_fields(session, prompt_index))
+    _log_action_attempt(session_id, session, prompt_index, timing["attempt"],
+                        bool(result.get("ok")), result.get("detail"), len(frames),
+                        timing["elapsed_ms"])
+    return result
+
+
+def _verify_prompt_with_evidence(
+    phone, session_id, prompt_index, frames, timestamps,
+    monitor_frames, monitor_timestamps, reveal_shown_at,
+    monotonic_timestamps=None, frame_ids=None, frame_indices=None,
     attempt_number=None,
 ):
     session = sessions.get_session(session_id) if session_id else None
@@ -1942,6 +2111,10 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
 
 def _commit_enrollment_face_encoding(session, phone, prompt_index):
     """Persist eligible face identity; build behavior profile only after full checks."""
+    if session.get("commit_blocked") or session.get("dead_reason"):
+        # A skipped step (development) or a dead session never commits,
+        # not even a development partial enrollment.
+        return False
     with session["behavioral_lock"]:
         consent = session.get("enrollment_consent")
         if (
@@ -2818,7 +2991,10 @@ def public_config():
     The frontend shows a TEST MODE banner while liveness_test_mode is on, so
     nobody records trials with relaxed liveness thresholds by accident.
     """
-    return {"liveness_test_mode": bool(liveness_thresholds.LIVENESS_TEST_MODE)}
+    return {
+        "liveness_test_mode": bool(liveness_thresholds.LIVENESS_TEST_MODE),
+        "action_skip_allowed": _action_skip_allowed(),
+    }
 
 
 @app.get("/profile")
@@ -2891,8 +3067,19 @@ def enroll_reveal(session_id: str = Query(...), index: int = Query(...),
         raise HTTPException(status_code=403, detail="session_not_owned")
 
 
+@app.post("/enroll/skip-prompt")
+def enroll_skip_prompt(request: SkipPromptRequest, payload: dict = Depends(require_auth)):
+    """Development only (404 otherwise): the step counts as FAILED and the
+    session can no longer complete an enrollment."""
+    try:
+        return _do_skip_prompt(request.session_id, request.prompt_index, payload["phone"])
+    except sessions.SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="session_not_owned")
+
+
 @app.post("/enroll/verify-prompt")
 def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(require_auth)):
+    received_ms = time.time() * 1000
     frame_count = len(request.frames) + len(request.monitor_frames)
     _consume_http_frame_budget(f"jwt:{payload['phone']}", frame_count)
     with _enrollment_stage(
@@ -2908,6 +3095,8 @@ def enroll_verify_prompt(request: VerifyPromptRequest, payload: dict = Depends(r
                     request.monitor_frames, request.monitor_timestamps,
                     request.reveal_shown_at, request.monotonic_timestamps,
                     request.frame_ids, request.frame_indices, request.attempt_number,
+                    reveal_received_monotonic_ms=request.reveal_received_monotonic_ms,
+                    received_ms=received_ms,
                 )
         except sessions.SessionOwnershipError:
             raise HTTPException(status_code=403, detail="session_not_owned")

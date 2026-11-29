@@ -2,11 +2,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import GazeChallenge from "../components/GazeChallenge";
-import { promptDuration } from "../utils/promptLabels";
-import {
-  getEnrollmentCaptureSize,
-  reusesAttemptAfterResponse,
-} from "../utils/enrollmentCapture";
+import { promptLabel } from "../utils/promptLabels";
+import { getEnrollmentCaptureSize } from "../utils/enrollmentCapture";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
@@ -159,9 +156,29 @@ const styles = `
   @keyframes gazepulse { 0%{ transform:scale(.6); opacity:1; } 100%{ transform:scale(1.8); opacity:0; } }
 `;
 
+// Per step: COUNTDOWN ("Get ready", the action is not known yet) ->
+// /enroll/reveal -> CAPTURING at once for the server's response window ->
+// CHECKING -> RESULT. There is no Ready button; the server enforces the
+// window, so the capture must start the moment the action is revealed.
 const PHASE = {
-  INTRO: "intro", INSTRUCTIONS: "instructions", COUNTDOWN: "countdown", REVEAL: "reveal",
+  INTRO: "intro", COUNTDOWN: "countdown",
   CAPTURING: "capturing", CHECKING: "checking", RESULT: "result", DONE: "done",
+};
+
+// Reveal / verify errors after which this enrollment session can't go on.
+const DEAD_SESSION_ERRORS = new Set(["session_dead", "attempts_exhausted"]);
+// Stop capturing slightly before the window ends so the upload lands in it.
+const CAPTURE_MARGIN_MS = 150;
+
+const ACTION_FAILURE_MESSAGES = {
+  "No face landmarks detected": "Face not detected. Move closer, face the camera, and use bright, even lighting.",
+  response_window_expired: "Too slow — the response window closed before the capture arrived.",
+  frames_outside_response_window: "The capture did not line up with the response window.",
+  capture_timing_required: "The capture was missing timing data.",
+  not_revealed: "That action had already been answered.",
+  attempts_exhausted: "Both attempts on this step were used.",
+  session_dead: "This verification session has ended.",
+  skipped: "Skipped (development only) — counted as a failure.",
 };
 
 const createEnrollmentRequestId = () => (
@@ -179,7 +196,15 @@ export default function VerificationPage() {
   const token = typeof window !== "undefined" ? localStorage.getItem("ds_token") : null;
 
   const [sessionId, setSessionId] = useState(null);
-  const [prompts, setPrompts] = useState([]);
+  const [promptCount, setPromptCount] = useState(0);
+  const [countdownSeconds, setCountdownSeconds] = useState(3);
+  const [skipAllowed, setSkipAllowed] = useState(false);
+  // The action revealed for the current attempt: {prompt, instruction,
+  // param, attempt, max_attempts, response_window_ms}.
+  const [currentAction, setCurrentAction] = useState(null);
+  const [sessionDead, setSessionDead] = useState(false);
+  // Bumped by "Start over" to throw the dead session away and load a fresh one.
+  const [challengeRound, setChallengeRound] = useState(0);
   const [loading, setLoading] = useState(true);
   const [evidenceRetentionSeconds, setEvidenceRetentionSeconds] = useState(null);
   const [consentGiven, setConsentGiven] = useState(false);
@@ -205,7 +230,6 @@ export default function VerificationPage() {
   // finished, regardless of render/closure timing.
   const resultsRef = useRef([]);
   const [lastResult, setLastResult] = useState(null);
-  const [revealDirection, setRevealDirection] = useState(null);
   const [revealShownAt, setRevealShownAt] = useState(null);
   const [sessionIntegrity, setSessionIntegrity] = useState(null);
 
@@ -221,8 +245,12 @@ export default function VerificationPage() {
   const monotonicTimestampsRef = useRef([]);
   const frameSequenceIndicesRef = useRef([]);
   const frameSequenceRef = useRef(0);
-  const attemptsByPromptRef = useRef({});
   const currentAttemptRef = useRef(0);
+  // performance.now() when the reveal response arrived; frame monotonic
+  // times are checked against it server-side.
+  const revealMonotonicRef = useRef(null);
+  const captureEndTimerRef = useRef(null);
+  const revealInFlightRef = useRef(false);
   const lastCaptureRef = useRef(0);
   const animRef = useRef(null);
   const streamRef = useRef(null);
@@ -262,7 +290,9 @@ export default function VerificationPage() {
           return;
         }
         setSessionId(d.session_id || null);
-        setPrompts(d.prompts || []);
+        setPromptCount(d.prompt_count || 0);
+        setCountdownSeconds(d.countdown_seconds || 3);
+        setSkipAllowed(d.skip_allowed === true);
         setEvidenceRetentionSeconds(d.evidence_retention_seconds || null);
       })
       .catch(error => {
@@ -270,7 +300,7 @@ export default function VerificationPage() {
         setChallengeError("Could not load the enrollment challenge. Please try again.");
       })
       .finally(() => setLoading(false));
-  }, [navigate, token]);
+  }, [navigate, token, challengeRound]);
 
   /* ── Camera + canvas loop (action prompts only — the gaze step runs its
         own camera inside <GazeChallenge>, so only one stream is ever live) ── */
@@ -386,65 +416,68 @@ export default function VerificationPage() {
     return () => clearInterval(id);
   }, [monitoring, stage, sessionId]);
 
-  /* ── 3-2-1 countdown ── */
+  /* ── "Get ready" countdown, then late reveal, then capture at once ── */
   useEffect(() => {
     if (phase !== PHASE.COUNTDOWN) return;
-    if (countdownVal <= 0) {
-      const startCapture = serverAttemptNumber => {
+    if (countdownVal > 0) {
+      const id = setTimeout(() => setCountdownVal(v => v - 1), 1000);
+      return () => clearTimeout(id);
+    }
+
+    // Each reveal costs one of the step's two attempts, so it must never
+    // fire twice (an effect re-run, StrictMode's double invoke).
+    if (revealInFlightRef.current) return;
+    revealInFlightRef.current = true;
+    fetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
+      .then(r => r.json())
+      .then(d => {
+        revealInFlightRef.current = false;
+        if (d.error) {
+          const dead = DEAD_SESSION_ERRORS.has(d.error);
+          console.warn(`[verify] reveal refused index=${index}: ${d.error} (${d.dead_reason || ""})`);
+          setSessionDead(dead);
+          setLastResult({ ok: false, detail: d.dead_reason || d.error, dead });
+          setPhase(PHASE.RESULT);
+          return;
+        }
+        // Capture starts now: the server's response window is running.
+        revealMonotonicRef.current = performance.now();
         framesRef.current = [];
         timestampsRef.current = [];
         monotonicTimestampsRef.current = [];
         frameSequenceIndicesRef.current = [];
         frameSequenceRef.current = 0;
-        const attemptNumber = Number.isInteger(serverAttemptNumber)
-          && serverAttemptNumber > 0
-          ? serverAttemptNumber
-          : (attemptsByPromptRef.current[index] || 0) + 1;
-        attemptsByPromptRef.current[index] = attemptNumber;
-        currentAttemptRef.current = attemptNumber;
+        currentAttemptRef.current = d.attempt;
         lastCaptureRef.current = 0;
         capturingRef.current = true;
-        setCaptureTimer(promptDuration(prompts[index]));
+        setCurrentAction(d);
+        setRevealShownAt(d.revealed_at || Date.now());
+        const windowMs = d.response_window_ms || 4000;
+        setCaptureTimer(Math.ceil(windowMs / 1000));
         setPhase(PHASE.CAPTURING);
-      };
+        captureEndTimerRef.current = setTimeout(() => {
+          capturingRef.current = false;
+          submitFramesRef.current();
+        }, Math.max(500, windowMs - CAPTURE_MARGIN_MS));
+      })
+      .catch(() => {
+        revealInFlightRef.current = false;
+        setLastResult({ ok: false, detail: "Could not reach the server to reveal the action." });
+        setPhase(PHASE.RESULT);
+      });
+  }, [phase, countdownVal, index, sessionId]);
 
-      fetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
-          .then(r => r.json())
-          .then(d => {
-            if (d.error) {
-              startCapture();
-            } else if (d.param) {
-              setRevealDirection(d.param);
-              setRevealShownAt(Date.now());
-              setPhase(PHASE.REVEAL);
-              setTimeout(() => startCapture(d.next_attempt_number), 1500);
-            } else {
-              setRevealShownAt(d.revealed_at || Date.now());
-              startCapture(d.next_attempt_number);
-            }
-          })
-          .catch(startCapture);
-      return;
-    }
-    const id = setTimeout(() => setCountdownVal(v => v - 1), 1000);
-    return () => clearTimeout(id);
-  }, [phase, countdownVal, index, sessionId, prompts]);
-
-  /* ── Capture timer ── */
+  /* ── Seconds left in the response window (display only) ── */
   useEffect(() => {
-    if (phase !== PHASE.CAPTURING) return;
-    if (captureTimer <= 0) {
-      capturingRef.current = false;
-      submitFrames();
-      return;
-    }
+    if (phase !== PHASE.CAPTURING || captureTimer <= 0) return;
     const id = setTimeout(() => setCaptureTimer(v => v - 1), 1000);
     return () => clearTimeout(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, captureTimer]);
 
+  useEffect(() => () => clearTimeout(captureEndTimerRef.current), []);
+
   const submitFrames = useCallback(() => {
-    const key = prompts[index]?.instruction || "Liveness challenge";
+    const key = currentAction ? promptLabel(currentAction.prompt) : "Liveness challenge";
     const frames = [...framesRef.current];
     const timestamps = [...timestampsRef.current];
     const monotonicTimestamps = [...monotonicTimestampsRef.current];
@@ -470,6 +503,7 @@ export default function VerificationPage() {
       session_id: sessionId,
       prompt_index: index,
       reveal_shown_at: revealShownAt,
+      reveal_received_monotonic_ms: revealMonotonicRef.current,
     };
 
     fetch("/enroll/verify-prompt", {
@@ -498,12 +532,26 @@ export default function VerificationPage() {
       })
       .then(data => {
         const ok = !!data.ok;
-        setLastResult({ ok, detail: data.detail || "" });
+        const dead = !!data.session_dead;
+        console.log(
+          `[verify] step=${index} attempt=${data.attempt}/${data.max_attempts} ok=${ok} ` +
+          `detail=${data.detail || ""} session_dead=${dead}`
+        );
+        setSessionDead(dead);
+        setLastResult({
+          ok,
+          dead,
+          detail: (dead && data.dead_reason) ? data.dead_reason : (data.detail || ""),
+          attemptsRemaining: data.attempts_remaining,
+        });
         // Update the ref synchronously (source of truth for finalization)
         // alongside the state (source of truth for rendering) — see the
         // resultsRef declaration above for why the ref is what
-        // advanceOrFinish() must read from.
-        resultsRef.current = [...resultsRef.current, { prompt: key, ok }];
+        // advanceOrFinish() must read from. A retried step replaces its row.
+        resultsRef.current = [
+          ...resultsRef.current.filter(r => r.index !== index),
+          { index, prompt: key, ok },
+        ];
         setResults(resultsRef.current);
         if (data.session) setSessionIntegrity(data.session);
         setPhase(PHASE.RESULT);
@@ -516,27 +564,32 @@ export default function VerificationPage() {
           status: error.status || null,
           message: error.message,
         });
-        if (reusesAttemptAfterResponse(error.status)) {
-          attemptsByPromptRef.current[index] = Math.max(0, attemptNumber - 1);
-        }
         const detail = error.status === 413
-          ? "The captured request exceeded the upload limit. This attempt was not counted; retry."
+          ? "The captured request exceeded the upload limit."
           : error.status === 422
-            ? "The captured frame data was rejected. This attempt was not counted; retry."
+            ? "The captured frame data was rejected."
             : error.status
               ? `Verification request failed (${error.status}): ${error.message}. Request ID: ${failedRequestId}`
-              : `Connection failed before a response. Retry this prompt; the server will resynchronize its attempt number. Request ID: ${failedRequestId}`;
-        resultsRef.current = [...resultsRef.current, { prompt: key, ok: false }];
+              : `Connection failed before a response. Request ID: ${failedRequestId}`;
+        resultsRef.current = [
+          ...resultsRef.current.filter(r => r.index !== index),
+          { index, prompt: key, ok: false },
+        ];
         setLastResult({ ok: false, detail });
         setResults(resultsRef.current);
         setPhase(PHASE.RESULT);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, prompts, sessionId, revealShownAt]);
+  }, [index, currentAction, sessionId, revealShownAt]);
+
+  // The capture-end timeout fires from the closure that existed at reveal
+  // time; read the current submitFrames through a ref.
+  const submitFramesRef = useRef(submitFrames);
+  useEffect(() => { submitFramesRef.current = submitFrames; }, [submitFrames]);
 
   const advanceOrFinish = useCallback(() => {
     const nextIndex = index + 1;
-    if (nextIndex >= prompts.length) {
+    if (nextIndex >= promptCount) {
       setMonitoring(false);
       setPhase(PHASE.DONE);
       setTimeout(() => {
@@ -546,37 +599,78 @@ export default function VerificationPage() {
         const allResults = resultsRef.current;
         const passed = allResults.filter(r => r.ok).length;
 
-        if (allResults.length !== prompts.length) {
+        if (allResults.length !== promptCount) {
           // Should be structurally impossible (advanceOrFinish only ever
           // runs after a result was just recorded for the current index,
           // or after a Skip of an already-recorded failure), but log
           // loudly rather than silently shipping a mismatched profile.
           console.warn(
-            `[verify] results count (${allResults.length}) does not match prompt count (${prompts.length}) before navigating to /profile`,
+            `[verify] results count (${allResults.length}) does not match prompt count (${promptCount}) before navigating to /profile`,
             allResults
           );
         }
         console.log("[verify] finalized results before navigating to /profile:", allResults);
 
-        navigate("/profile", { state: { total: prompts.length, passed, prompts: allResults, session: sessionIntegrity } });
+        navigate("/profile", { state: { total: promptCount, passed, prompts: allResults, session: sessionIntegrity } });
       }, 1500);
     } else {
       setIndex(nextIndex);
-      setRevealDirection(null);
+      setCurrentAction(null);
       setRevealShownAt(null);
-      setPhase(PHASE.INSTRUCTIONS);
       setLastResult(null);
+      setCountdownVal(countdownSeconds);
+      setPhase(PHASE.COUNTDOWN);
     }
-  }, [index, prompts, navigate, sessionIntegrity]);
+  }, [index, promptCount, countdownSeconds, navigate, sessionIntegrity]);
 
-  const handleReady = () => { setCountdownVal(3); setPhase(PHASE.COUNTDOWN); };
+  // A failed step with an attempt left: a new countdown, then the server
+  // reveals a NEW action for the same step.
   const handleRetry = () => {
-    resultsRef.current = resultsRef.current.slice(0, -1);
-    setResults(resultsRef.current);
     setLastResult(null);
-    setPhase(PHASE.INSTRUCTIONS);
+    setCurrentAction(null);
+    setCountdownVal(countdownSeconds);
+    setPhase(PHASE.COUNTDOWN);
   };
-  const handleSkip = () => { advanceOrFinish(); };
+
+  // Development only (the server refuses it otherwise): the step is
+  // recorded as failed and this session can no longer complete enrollment.
+  const handleSkip = () => {
+    fetch("/enroll/skip-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ session_id: sessionId, prompt_index: index }),
+    })
+      .catch(() => {})
+      .finally(() => {
+        resultsRef.current = [
+          ...resultsRef.current.filter(r => r.index !== index),
+          { index, prompt: `Step ${index + 1} (skipped)`, ok: false },
+        ];
+        setResults(resultsRef.current);
+        advanceOrFinish();
+      });
+  };
+
+  // A dead session can't be retried: start a whole new enrollment session
+  // (consent, gaze and a fresh set of actions).
+  const handleStartOver = () => {
+    clearTimeout(captureEndTimerRef.current);
+    capturingRef.current = false;
+    resultsRef.current = [];
+    setResults([]);
+    setIndex(0);
+    setCurrentAction(null);
+    setLastResult(null);
+    setSessionDead(false);
+    setSessionIntegrity(null);
+    setMonitoring(false);
+    setConsentGiven(false);
+    setSessionId(null);
+    setLoading(true);
+    setStage("consent");
+    setPhase(PHASE.INTRO);
+    setChallengeRound(n => n + 1);
+  };
 
   const handleStartVerification = async () => {
     if (!consentGiven || !sessionId) return;
@@ -593,7 +687,6 @@ export default function VerificationPage() {
         throw new Error(data.detail || "Could not record enrollment consent.");
       }
       setStage("gaze");
-      setPhase(PHASE.INSTRUCTIONS);
     } catch (error) {
       setConsentError(error.message || "Could not record enrollment consent.");
     } finally {
@@ -604,8 +697,9 @@ export default function VerificationPage() {
   const startActionPrompts = useCallback(() => {
     setMonitoring(true);
     setStage("actions");
-    setPhase(PHASE.INSTRUCTIONS);
-  }, []);
+    setCountdownVal(countdownSeconds);
+    setPhase(PHASE.COUNTDOWN);
+  }, [countdownSeconds]);
 
   // Enrollment discards the gaze session id: here the dots only have to be
   // followed. It is /call/join-verify (not /enroll/*) that later takes a
@@ -622,12 +716,12 @@ export default function VerificationPage() {
   /* ─── Render ── */
   if (loading) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading">Preparing liveness check…</div></div>);
   if (challengeError) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" role="alert" style={{ color: "#e53935" }}>{challengeError}</div></div>);
-  if (!prompts.length) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" style={{ color: "#e53935" }}>No prompts available — is the backend running?</div></div>);
+  if (!promptCount) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" style={{ color: "#e53935" }}>No prompts available — is the backend running?</div></div>);
 
-  const currentPrompt = prompts[index] || {};
-  const currentLabel = currentPrompt.instruction || "Liveness challenge";
-  const instruction = { title: currentLabel, text: "Perform the action clearly while facing the camera." };
+  // The action stays hidden until the server reveals it.
+  const currentLabel = currentAction ? promptLabel(currentAction.prompt) : "Get ready";
   const passed = results.filter(r => r.ok).length;
+  const failureText = detail => ACTION_FAILURE_MESSAGES[detail] || detail;
 
   return (
     <div className={`vp ${stage === "gaze" ? "vp--gaze" : ""}`}>
@@ -690,32 +784,34 @@ export default function VerificationPage() {
               <div className="prompt-card">
                 <div style={{ color: "var(--green)", fontSize: 40, marginBottom: 12 }}>✓</div>
                 <div className="prompt-text">Verification Complete</div>
-                <p style={{ color: "var(--muted)", fontSize: 15 }}>{passed} / {prompts.length} checks passed. Redirecting…</p>
+                <p style={{ color: "var(--muted)", fontSize: 15 }}>{passed} / {promptCount} checks passed. Redirecting…</p>
               </div>
             ) : (
               <div className="prompt-card">
-                <div className="prompt-label">Step {index + 1} of {prompts.length}</div>
-                <div className="prompt-text">{currentLabel}</div>
+                <div className="prompt-label">
+                  Step {index + 1} of {promptCount}
+                  {currentAction?.attempt > 1 ? ` · attempt ${currentAction.attempt} of ${currentAction.max_attempts}` : ""}
+                </div>
+                <div className="prompt-text">{phase === PHASE.COUNTDOWN ? "Get ready" : currentLabel}</div>
 
-                {phase === PHASE.INSTRUCTIONS && (
+                {phase === PHASE.COUNTDOWN && (
                   <>
-                    <div className="prompt-instruction"><strong>{instruction.title}</strong><br />{instruction.text}</div>
-                    <button className="ready-btn" onClick={handleReady}>Ready</button>
+                    <div className="countdown">{countdownVal > 0 ? countdownVal : "…"}</div>
+                    <div className="countdown-sub">Face the camera — the action appears when the countdown ends</div>
                   </>
                 )}
 
-                {phase === PHASE.COUNTDOWN && (<><div className="countdown">{countdownVal}</div><div className="countdown-sub">Get ready…</div></>)}
-
-                {phase === PHASE.REVEAL && revealDirection && (
-                  <div style={{ padding: "16px 0" }}>
-                    <div className="direction-reveal">
-                      {revealDirection === "left" ? "← YOUR LEFT" : "YOUR RIGHT →"}
-                    </div>
-                    <div className="countdown-sub">Turn now!</div>
-                  </div>
+                {phase === PHASE.CAPTURING && (
+                  <>
+                    {currentAction?.param && (
+                      <div className="direction-reveal">
+                        {currentAction.param === "left" ? "← YOUR LEFT" : "YOUR RIGHT →"}
+                      </div>
+                    )}
+                    <div className="countdown">{captureTimer}</div>
+                    <div className="countdown-sub">Do it now</div>
+                  </>
                 )}
-
-                {phase === PHASE.CAPTURING && (<><div className="countdown">{captureTimer}</div><div className="countdown-sub">Perform the action now</div></>)}
 
                 {phase === PHASE.CHECKING && (<div style={{ padding: "20px 0" }}><div className="spinner" /><div className="countdown-sub">Checking…</div></div>)}
 
@@ -724,18 +820,26 @@ export default function VerificationPage() {
                     <div className="icon" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "✓" : "✗"}</div>
                     <div className="msg" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "Passed!" : "Not detected — try again"}</div>
                     {lastResult.detail && !lastResult.ok && (
-                      <div className="detail">
-                        {lastResult.detail === "No face landmarks detected"
-                          ? "Face not detected. Move closer, face the camera, and use bright, even lighting before retrying."
-                          : lastResult.detail}
-                      </div>
+                      <div className="detail">{failureText(lastResult.detail)}</div>
                     )}
-                    {!lastResult.ok && (
+                    {!lastResult.ok && (sessionDead || lastResult.dead ? (
                       <div style={{ marginTop: 12 }}>
-                        <button className="retry-btn" onClick={handleRetry}>Retry</button>
-                        <button className="skip-btn" onClick={handleSkip}>Skip</button>
+                        <div className="detail">This verification session has ended. Start again with a new set of actions.</div>
+                        <button className="retry-btn" onClick={handleStartOver}>Start over</button>
                       </div>
-                    )}
+                    ) : (
+                      <div style={{ marginTop: 12 }}>
+                        <button className="retry-btn" onClick={handleRetry}>
+                          Try again{typeof lastResult.attemptsRemaining === "number"
+                            ? ` (${lastResult.attemptsRemaining} left, new action)` : ""}
+                        </button>
+                        {skipAllowed && (
+                          <button className="skip-btn" onClick={handleSkip} title="Development only: counts as a failure">
+                            Skip (dev)
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

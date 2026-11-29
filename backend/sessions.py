@@ -17,6 +17,7 @@ landmarks-present flags, timestamps, and encodings.
 """
 import logging
 import math
+import os
 import random
 import threading
 import time
@@ -24,8 +25,34 @@ from uuid import uuid4
 
 from validators.behavioralFeatures import BehavioralFeatureExtractor
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
+from validators.thresholds import THRESHOLDS
 
 SESSION_TIMEOUT_SECONDS = 600
+
+
+def _positive_float_env(name, default):
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise RuntimeError(f"{name} must be a positive number")
+    return value
+
+
+# ── Action-prompt timing and retries (enrollment liveness steps) ────────────
+# Per step: the client shows a "Get ready" countdown that reveals nothing,
+# then asks the server to reveal the action, starts capturing at once, and
+# must submit within the response window (plus a network grace) of the
+# server's reveal time.
+ACTION_COUNTDOWN_SECONDS = 3
+ACTION_RESPONSE_WINDOW_MS = _positive_float_env("ACTION_RESPONSE_WINDOW_MS", 4000)
+ACTION_NETWORK_GRACE_MS = _positive_float_env("ACTION_NETWORK_GRACE_MS", 1500)
+# Frame capture times may stray this far either side of [reveal, reveal +
+# window] (client clock jitter, the frame being captured on the next tick).
+ACTION_CAPTURE_TOLERANCE_MS = 250
+# One attempt = one reveal (a fresh action) + at most one verify of it.
+ACTION_MAX_ATTEMPTS_PER_STEP = 2
 
 # Gaze challenge attempts (reveal + verify) are logged one line each. The
 # server has no logging config, so without its own handler logger.info is
@@ -38,6 +65,16 @@ if not GAZE_LOGGER.handlers:
     )
     GAZE_LOGGER.addHandler(_gaze_handler)
     GAZE_LOGGER.setLevel(logging.INFO)
+
+# Action-prompt reveals and attempts, one line each (same reason as above).
+ACTION_LOGGER = logging.getLogger("deepshield.liveness_action")
+if not ACTION_LOGGER.handlers:
+    _action_handler = logging.StreamHandler()
+    _action_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    ACTION_LOGGER.addHandler(_action_handler)
+    ACTION_LOGGER.setLevel(logging.INFO)
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 3
 IDENTITY_MAX_DISTANCE = 0.6
@@ -140,6 +177,17 @@ def create_session(phone=None, prompt_count=3):
         "prompt_results": [],
         "prompt_results_by_index": [None] * prompt_count,
         "reveal_params": [None] * prompt_count,
+        # Action-prompt attempt state, per step (see reveal()).
+        "action_attempts": [0] * prompt_count,
+        "action_awaiting_verify": [False] * prompt_count,
+        "action_revealed_at": [None] * prompt_count,
+        "action_window_ms": [None] * prompt_count,
+        "action_history": [[] for _ in range(prompt_count)],
+        "action_passed": [False] * prompt_count,
+        "dead_reason": None,
+        # Set when a step was skipped (development only): such a session
+        # can never commit an enrollment, full or partial.
+        "commit_blocked": None,
         "last_monitor_ts": None,
         "monitor_consecutive_no_face": 0,
         "continuity_broken": False,
@@ -173,7 +221,7 @@ def begin_behavioral_attempt(session, session_id, prompt_index, attempt_number=N
         key = (prompt_index, attempt_number)
         if key in attempts:
             raise ValueError("duplicate_attempt")
-        if attempt_number != latest_number + 1:
+        if attempt_number <= latest_number:
             raise ValueError("invalid_attempt_number")
 
         attempt = {
@@ -347,8 +395,57 @@ def get_session(session_id):
     return session
 
 
-def reveal(session_id, index):
-    """Late-reveal a directional prompt's param, resolved server-side."""
+def action_response_window_ms(prompt_key):
+    """The response window for one action. Time-based prompts whose own
+    definition needs a longer hold (slow_smile 4 s, continuous_blink_5sec
+    5 s) get that duration plus 1 s; everything else ACTION_RESPONSE_WINDOW_MS."""
+    required = THRESHOLDS.get(prompt_key, {}).get("duration")
+    if prompt_key in TIME_BASED_PROMPTS and required:
+        return max(ACTION_RESPONSE_WINDOW_MS, float(required) + 1000.0)
+    return ACTION_RESPONSE_WINDOW_MS
+
+
+def _action_list(session, key, default):
+    count = len(session.get("prompts") or [])
+    values = session.get(key)
+    if not isinstance(values, list) or len(values) != count:
+        values = [default() if callable(default) else default for _ in range(count)]
+        session[key] = values
+    return values
+
+
+def _base_action(prompt_key):
+    return make_unresolved(prompt_key) if prompt_key else None
+
+
+def _retry_action(session, index, previous):
+    """A new random action for a retried step: never the previous action at
+    this step (left/right variants count as the same action), and not one
+    another step is already using when the pool allows."""
+    previous_base = _base_action(previous)
+    taken = {
+        _base_action(prompt)
+        for position, prompt in enumerate(session["prompts"])
+        if position != index
+    }
+    choices = [
+        prompt for prompt in PROMPTS
+        if _base_action(prompt) != previous_base and _base_action(prompt) not in taken
+    ] or [prompt for prompt in PROMPTS if _base_action(prompt) != previous_base]
+    return random.choice(choices)
+
+
+def reveal(session_id, index, now_ms=None):
+    """Late-reveal step `index`'s action; the client learns it only now.
+
+    Each reveal is one attempt (ACTION_MAX_ATTEMPTS_PER_STEP per step). The
+    first attempt uses the action drawn when the session was created; a
+    retry draws a NEW random action, never the one just failed. Directional
+    actions get their left/right resolved here, server-side. The server's
+    reveal time and the action's response window are recorded for the one
+    verify this reveal allows. Asking for one attempt too many kills the
+    session; so does a reveal of a dead session (refused).
+    """
     session = SESSIONS.get(session_id)
     if not session:
         return {"param": None, "revealed_at": None, "error": "invalid_session"}
@@ -359,17 +456,133 @@ def reveal(session_id, index):
     if index < 0 or index >= len(session["prompts"]):
         return {"param": None, "revealed_at": None, "error": "invalid_index"}
 
-    full_prompt = session["prompts"][index]
-    if not is_directional(full_prompt):
-        return {"param": None, "revealed_at": time.time() * 1000}
+    tag = gaze_session_tag(session_id)
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if session.get("dead_reason") is not None:
+            ACTION_LOGGER.info(
+                "ACTION_REVEAL session=%s index=%d result=REFUSED "
+                "error=session_dead dead_reason=%s",
+                tag, index, session["dead_reason"],
+            )
+            return {"param": None, "revealed_at": None, "error": "session_dead",
+                    "dead_reason": session["dead_reason"]}
+        if session.get("profile_committed"):
+            return {"param": None, "revealed_at": None,
+                    "error": "enrollment_already_completed"}
+        passed = _action_list(session, "action_passed", False)
+        if passed[index]:
+            return {"param": None, "revealed_at": None, "error": "step_already_passed"}
+        attempts = _action_list(session, "action_attempts", 0)
+        if attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP:
+            session["dead_reason"] = "attempts_exhausted"
+            ACTION_LOGGER.info(
+                "ACTION_REVEAL session=%s index=%d attempt=%d/%d result=REFUSED "
+                "error=attempts_exhausted",
+                tag, index, attempts[index] + 1, ACTION_MAX_ATTEMPTS_PER_STEP,
+            )
+            return {"param": None, "revealed_at": None, "error": "attempts_exhausted",
+                    "dead_reason": "attempts_exhausted"}
 
-    direction = random.choice(["left", "right"])
-    session["reveal_params"][index] = direction
+        history = _action_list(session, "action_history", list)
+        previous = history[index][-1] if history[index] else None
+        attempts[index] += 1
+        action = (
+            session["prompts"][index] if previous is None
+            else _retry_action(session, index, previous)
+        )
+        direction = None
+        if is_directional(action):
+            direction = random.choice(["left", "right"])
+            action = resolve_direction(make_unresolved(action), direction)
+        session["prompts"][index] = action
+        session["reveal_params"][index] = direction
+        history[index].append(action)
 
-    unresolved = make_unresolved(full_prompt)
-    session["prompts"][index] = resolve_direction(unresolved, direction)
+        revealed_at = time.time() * 1000 if now_ms is None else float(now_ms)
+        window_ms = action_response_window_ms(action)
+        _action_list(session, "action_revealed_at", None)[index] = revealed_at
+        _action_list(session, "action_window_ms", None)[index] = window_ms
+        _action_list(session, "action_awaiting_verify", False)[index] = True
+        session["prompt_results_by_index"][index] = None
+        session["candidate_encodings"][index] = None
+        attempt = attempts[index]
 
-    return {"param": direction, "revealed_at": time.time() * 1000}
+    ACTION_LOGGER.info(
+        "ACTION_REVEAL session=%s index=%d attempt=%d/%d action=%s window_ms=%.0f",
+        tag, index, attempt, ACTION_MAX_ATTEMPTS_PER_STEP, action, window_ms,
+    )
+    return {
+        "param": direction,
+        "revealed_at": revealed_at,
+        "prompt": action,
+        "attempt": attempt,
+        "max_attempts": ACTION_MAX_ATTEMPTS_PER_STEP,
+        "response_window_ms": window_ms,
+        "network_grace_ms": ACTION_NETWORK_GRACE_MS,
+    }
+
+
+def begin_action_verify(session, index, attempt_number, received_ms):
+    """Consume the one verify the latest reveal of step `index` allows.
+
+    Returns (timing, None) or (None, error). `timing` carries the attempt
+    number, the server reveal time, the window, and how long after the
+    reveal the server received this verify.
+    """
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if session.get("dead_reason") is not None:
+            return None, "session_dead"
+        attempts = _action_list(session, "action_attempts", 0)
+        awaiting = _action_list(session, "action_awaiting_verify", False)
+        if not awaiting[index]:
+            if attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP:
+                session["dead_reason"] = "attempts_exhausted"
+                return None, "attempts_exhausted"
+            return None, "not_revealed"
+        if attempt_number is not None and attempt_number != attempts[index]:
+            return None, "stale_attempt"
+        awaiting[index] = False
+        revealed_at = session["action_revealed_at"][index]
+        return {
+            "attempt": attempts[index],
+            "revealed_at": revealed_at,
+            "window_ms": session["action_window_ms"][index],
+            "elapsed_ms": float(received_ms) - revealed_at,
+        }, None
+
+
+def finish_action_attempt(session, index, passed):
+    """Record a step attempt's outcome. A failure on the last allowed
+    attempt kills the session. Returns the dead_reason (None while alive)."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        _action_list(session, "action_passed", False)[index] = bool(passed)
+        attempts = _action_list(session, "action_attempts", 0)
+        if (
+            not passed
+            and attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP
+            and session.get("dead_reason") is None
+        ):
+            session["dead_reason"] = "attempts_exhausted"
+        return session.get("dead_reason")
+
+
+def skip_action(session, index):
+    """Development-only skip: the step is recorded as FAILED and the session
+    can never commit an enrollment (full or partial)."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        _action_list(session, "action_awaiting_verify", False)[index] = False
+        _action_list(session, "action_passed", False)[index] = False
+        session["commit_blocked"] = "skipped_step"
+    result = {
+        "prompt": session["prompts"][index],
+        "ok": False,
+        "reaction_ms": None,
+        "attempt_number": None,
+        "skipped": True,
+    }
+    session["prompt_results"].append(result)
+    session["prompt_results_by_index"][index] = result
+    return result
 
 
 def _break_continuity(session, reason):

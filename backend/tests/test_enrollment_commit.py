@@ -10,6 +10,7 @@ import api.main as main
 import database.mongo as mongo
 import ml_signals
 import sessions
+from test_support import reveal_for_verify
 
 
 PHONE = "9876543210"
@@ -132,7 +133,11 @@ def _verify(
     frame_data=None,
     include_monotonic=True,
     monitor_data=None,
+    reveal=True,
+    frame_interval_ms=140.0,
 ):
+    """Reveal step `index` (a new attempt) and submit an on-time capture.
+    reveal=False re-submits against the previous reveal instead."""
     frame_data = frame_data or [
         f"prompt-{index}-attempt-{attempt_number}-frame-{frame_index}"
         for frame_index in range(1)
@@ -146,11 +151,17 @@ def _verify(
         "frame_indices": frame_indices,
         "attempt_number": attempt_number,
     }
-    if include_monotonic:
-        kwargs["monotonic_timestamps"] = [
-            float(index * 10000 + attempt_number * 1000 + frame_index * 140)
-            for frame_index in frame_indices
-        ]
+    if reveal:
+        timing = reveal_for_verify(
+            main, PHONE, session_id, index, len(frame_data),
+            reveal_monotonic_ms=float(index * 10000 + attempt_number * 1000),
+            frame_interval_ms=frame_interval_ms,
+        )
+        assert timing["attempt_number"] == attempt_number
+        kwargs.update(timing)
+    if not include_monotonic:
+        kwargs.pop("monotonic_timestamps", None)
+        kwargs.pop("reveal_received_monotonic_ms", None)
     return main._do_verify_prompt(
         PHONE,
         session_id,
@@ -403,7 +414,7 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     try:
         first = _verify(session_id, 0)
         final = _verify(session_id, 1)
-        replay = _verify(session_id, 1)
+        replay = _verify(session_id, 1, reveal=False)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
@@ -638,7 +649,7 @@ def test_missing_consent_blocks_capture_and_face_commit(monkeypatch):
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert result == {"ok": False, "detail": "enrollment_consent_required"}
+    assert (result["ok"], result["detail"]) == (False, "enrollment_consent_required")
     assert not decoded
     assert "face_encoding" not in collection.document
     assert main.provisional_evidence_collection.find({}) == []
@@ -656,6 +667,7 @@ def test_oversized_frame_count_consumes_attempt_and_retry_uses_next_number(monke
         attempt_number=1,
         frame_data=[f"frame-{index}" for index in range(main.MAX_FRAMES_PER_REQUEST)],
         monitor_data=["monitor-frame"],
+        frame_interval_ms=30.0,   # 120 frames inside the 4 s window
     )
 
     try:
@@ -696,11 +708,13 @@ def test_replayed_attempt_cannot_reprocess_or_replace_evidence(monkeypatch):
 
     try:
         failed = _verify(session_id, 0, attempt_number=1)
+        # A second verify against the same reveal is refused outright.
         replay = _verify(
             session_id,
             0,
             attempt_number=1,
             frame_data=["replayed-with-new-content"],
+            reveal=False,
         )
         retry = _verify(session_id, 0, attempt_number=2)
     finally:
@@ -708,38 +722,31 @@ def test_replayed_attempt_cannot_reprocess_or_replace_evidence(monkeypatch):
 
     evidence = main.provisional_evidence_collection.find({})
     assert failed["ok"] is False
-    assert replay["detail"] == "duplicate_attempt"
+    assert replay["detail"] == "not_revealed"
     assert retry["ok"] is True
     assert len(evidence) == 2
     first = next(item for item in evidence if item["attempt_number"] == 1)
     assert first["failure_reasons"] == ["liveness_failed"]
 
 
-def test_missing_behavioral_features_are_saved_as_null_without_dummy_values(
-    monkeypatch,
-):
-    session_id, _session, collection = _setup_enrollment(
+def test_a_capture_without_timing_is_refused_and_costs_the_attempt(monkeypatch):
+    """Capture timing (frame monotonic times + the reveal's arrival time) is
+    required now: without it the response window cannot be checked."""
+    session_id, session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
-        embeddings=[[0.0] * 128, [0.01] * 128],
+        embeddings=[[0.0] * 128],
     )
 
     try:
-        first = _verify(session_id, 0, include_monotonic=False)
-        final = _verify(session_id, 1, include_monotonic=False)
+        result = _verify(session_id, 0, include_monotonic=False)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    profile = collection.document["behavioral_profile"]
-    assert first["ok"] is True
-    assert final["ok"] is True
-    assert profile["total_observations"] == 0
-    assert profile["features"]["eye"]["normalized_ear"] == {
-        "mean": None,
-        "standard_deviation": None,
-        "count": 0,
-    }
-    assert "baseline" not in collection.document
+    assert result["ok"] is False
+    assert result["detail"] == "capture_timing_required"
+    assert result["attempts_remaining"] == 1
+    assert "face_encoding" not in collection.document
 
 
 def test_persistence_failure_does_not_report_enrollment_success(monkeypatch):

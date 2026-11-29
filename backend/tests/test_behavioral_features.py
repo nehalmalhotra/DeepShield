@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 import api.main as main
 import sessions
+from test_support import reveal_for_verify
 from validators.behavioralFeatures import (
     BehavioralFeatureExtractor,
     validate_frame_quality,
@@ -382,6 +383,9 @@ def test_concurrent_requests_for_same_session_serialize_behavioral_collection(mo
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
 
+    timing = reveal_for_verify(main, "9876543210", session_id, 0, 1,
+                               reveal_monotonic_ms=5.0)
+
     def submit():
         return main._do_verify_prompt(
             "9876543210", session_id, 0, ["frame"], [1000.0], [], [], None,
@@ -389,6 +393,7 @@ def test_concurrent_requests_for_same_session_serialize_behavioral_collection(mo
             frame_ids=["shared-frame-id"],
             frame_indices=[0],
             attempt_number=1,
+            reveal_received_monotonic_ms=timing["reveal_received_monotonic_ms"],
         )
 
     try:
@@ -403,10 +408,9 @@ def test_concurrent_requests_for_same_session_serialize_behavioral_collection(mo
     assert attempt["valid_frames"] == 1
     assert attempt["duplicate_frames"] == 0
     assert attempt["invalid_frames"] == 0
-    assert any(
-        result["detail"] in {"attempt_in_progress", "duplicate_attempt"}
-        for result in results
-    )
+    # One reveal allows one verify: the second request is refused before
+    # it can touch the behavioral attempt.
+    assert sorted(result["detail"] for result in results)[-1] == "not_revealed"
 
 
 def test_enrollment_captures_timestamped_features_in_memory_only(monkeypatch):
@@ -441,12 +445,15 @@ def test_enrollment_captures_timestamped_features_in_memory_only(monkeypatch):
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
 
     try:
+        timing = reveal_for_verify(main, phone, session_id, 0, 1,
+                                   reveal_monotonic_ms=123400.0)
         result = main._do_verify_prompt(
             phone, session_id, 0, ["frame"], [999999.0], [], [], None,
             monotonic_timestamps=[123456.0],
             frame_ids=["capture-1"],
             frame_indices=[0],
             attempt_number=1,
+            reveal_received_monotonic_ms=timing["reveal_received_monotonic_ms"],
         )
     finally:
         sessions.SESSIONS.pop(session_id, None)

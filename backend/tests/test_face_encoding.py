@@ -11,6 +11,7 @@ import api.main as main
 import database.mongo as mongo
 import ml_signals
 import sessions
+from test_support import reveal_for_verify
 
 
 def _valid_encoding(offset=0.0):
@@ -221,7 +222,8 @@ def test_enrollment_stores_only_a_valid_real_embedding(
 
     try:
         result = main._do_verify_prompt(
-            phone, session_id, 0, ["frame"], [], [], [], None
+            phone, session_id, 0, ["frame"], [], [], [], None,
+            **reveal_for_verify(main, phone, session_id, 0, 1),
         )
     finally:
         sessions.SESSIONS.pop(session_id, None)
@@ -274,6 +276,7 @@ def test_enrollment_skips_individual_frames_without_a_dlib_face(
                 [],
                 [],
                 None,
+                **reveal_for_verify(main, phone, session_id, 0, 2),
             )
     finally:
         sessions.SESSIONS.pop(session_id, None)

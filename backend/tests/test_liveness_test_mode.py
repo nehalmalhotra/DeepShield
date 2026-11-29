@@ -70,6 +70,6 @@ def test_config_endpoint_reports_liveness_test_mode_without_auth(monkeypatch):
 
     client = TestClient(main.app)
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
-    assert client.get("/config").json() == {"liveness_test_mode": True}
+    assert client.get("/config").json()["liveness_test_mode"] is True
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
-    assert client.get("/config").json() == {"liveness_test_mode": False}
+    assert client.get("/config").json()["liveness_test_mode"] is False
