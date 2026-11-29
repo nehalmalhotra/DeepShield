@@ -58,3 +58,27 @@ def reveal_for_verify(main_module, phone, session_id, index, frame_count,
             for position in range(frame_count)
         ],
     }
+
+
+def stub_mediapipe(monkeypatch, landmarks_fn):
+    """Both MediaPipe entry points from one landmarks stub: a face count of
+    1 whenever it returns landmarks, else 0."""
+    import cv_engine
+
+    monkeypatch.setattr(cv_engine, "extract_landmarks", landmarks_fn)
+
+    def with_count(frame):
+        landmarks = landmarks_fn(frame)
+        return landmarks, (0 if landmarks is None else 1)
+
+    monkeypatch.setattr(cv_engine, "extract_landmarks_with_face_count", with_count)
+
+
+def stub_encoder(monkeypatch, encode_fn):
+    """dlib stub for both encoder paths; the known-box one ignores the box."""
+    import ml_signals
+
+    monkeypatch.setattr(ml_signals, "compute_encoding", encode_fn)
+    monkeypatch.setattr(
+        ml_signals, "compute_encoding_at", lambda frame, _box: encode_fn(frame),
+    )

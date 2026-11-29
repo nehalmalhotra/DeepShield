@@ -19,9 +19,8 @@ from fastapi.testclient import TestClient
 import api.main as main
 import database.mongo as mongo
 import sessions
-from api import face_utils
 from auth_jwt import issue_token
-from test_support import reveal_for_verify
+from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
 PHONE = "9000000071"
@@ -37,13 +36,19 @@ def _session():
     return session_id, session
 
 
-def _client(monkeypatch, landmarks=lambda _frame: [object()]):
+def _face_points(_frame=None):
+    import cv_engine
+
+    return [cv_engine.Point(0.2, 0.2, 0.0), cv_engine.Point(0.8, 0.8, 0.0)]
+
+
+def _client(monkeypatch, landmarks=_face_points):
     users = mongo._InMemoryCollection()
     users.insert_one({"phone": PHONE, "member_id": "member-continuity"})
     monkeypatch.setattr(main, "users_collection", users)
     monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), np.uint8))
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", landmarks)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128)
+    stub_mediapipe(monkeypatch, landmarks)
+    stub_encoder(monkeypatch, lambda _frame: [0.0] * 128)
     return TestClient(main.app), {"Authorization": f"Bearer {issue_token(PHONE)}"}
 
 
@@ -121,24 +126,60 @@ def test_verify_prompt_does_not_hold_the_session_lock_across_face_mesh(monkeypat
     assert lock_free_during_mesh and all(lock_free_during_mesh)
 
 
-def test_the_monitor_skips_its_identity_sample_while_dlib_is_busy(monkeypatch):
+def test_a_heartbeat_never_waits_for_its_dlib_identity_sample(monkeypatch):
+    """The identity sample runs on the face worker: even while dlib is stuck
+    the heartbeat answers at once, and the sample lands afterwards, encoded
+    at MediaPipe's box."""
     session_id, session = _session()
     client, headers = _client(monkeypatch)
-    encoded = []
-    monkeypatch.setattr(main.ml_signals, "compute_encoding",
-                        lambda _frame: encoded.append(1) or [0.0] * 128)
+    release = threading.Event()
+    boxes = []
+
+    def slow_encoder(_frame, box):
+        assert release.wait(5)
+        boxes.append(box)
+        return [0.0] * 128
+
+    monkeypatch.setattr(main.ml_signals, "compute_encoding_at", slow_encoder)
     try:
-        with face_utils._FACE_ENCODING_LOCK:
-            started = time.perf_counter()
-            flags = _heartbeat(client, headers, session_id)
-            elapsed = time.perf_counter() - started
-        assert encoded == []           # skipped, not waited for
+        started = time.perf_counter()
+        flags = _heartbeat(client, headers, session_id)
+        elapsed = time.perf_counter() - started
         assert elapsed < 1.0
         assert flags["face_present"] is True
+        assert session["monitor_encodings"] == []
+        # The session lock is free while the worker is blocked in dlib.
+        assert session["behavioral_lock"].acquire(timeout=0.5)
+        session["behavioral_lock"].release()
+
+        release.set()
+        main._FACE_WORK_EXECUTOR.submit(lambda: None).result(timeout=5)
+        assert session["monitor_encodings"] == [[0.0] * 128]
+        assert boxes == [(1, 7, 7, 1)]
+    finally:
+        release.set()
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_heartbeats_log_a_visible_timing_line(monkeypatch, caplog):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch)
+    caplog.set_level("INFO", logger="deepshield.enrollment")
+    try:
         _heartbeat(client, headers, session_id)
-        assert encoded == [1]          # taken on the next heartbeat
+        _heartbeat(client, headers, session_id)
     finally:
         sessions.SESSIONS.pop(session_id, None)
+
+    lines = [r for r in caplog.records if "ENROLL_MONITOR " in r.getMessage()]
+    assert len(lines) == 2
+    assert lines[0].levelname == "INFO"
+    assert "gap_ms=-" in lines[0].getMessage()
+    assert "gap_ms=" in lines[1].getMessage() and "continuity_ok=True" in lines[1].getMessage()
+    # It goes through a logger with its own stderr handler, so it reaches
+    # server.log under uvicorn's default logging config.
+    assert sessions.ENROLL_LOGGER.handlers
+    assert sessions.ENROLL_LOGGER.getEffectiveLevel() <= 20
 
 
 def test_a_real_camera_gap_still_breaks_continuity_and_says_why(monkeypatch, caplog):

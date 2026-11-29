@@ -43,12 +43,13 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from config import APP_ENV, settings
 import cv_engine
+import log_hygiene
 import ml_signals
 import sessions
 import rooms
 import livekit_monitoring
 from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
-from api.face_utils import FaceEncodingError, face_encoder_busy, validate_face_encoding
+from api.face_utils import FaceEncodingError, validate_face_encoding
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import (
     PyMongoError,
@@ -97,6 +98,7 @@ from provisional_evidence import (
 )
 
 logger = logging.getLogger("deepshield")
+log_hygiene.install()
 _ENROLLMENT_REQUEST_ID = ContextVar("enrollment_request_id", default="-")
 
 
@@ -1387,45 +1389,68 @@ def _validate_prompt_frame_metadata(
     return None
 
 
+# The heartbeat samples a face encoding at most this often.
+MONITOR_IDENTITY_SAMPLE_INTERVAL_MS = 5000
+
+
 def _process_monitor_frame(session, frame, timestamp_ms):
+    """MediaPipe on the heartbeat frame (face presence for continuity). Every
+    MONITOR_IDENTITY_SAMPLE_INTERVAL_MS a single-face frame is also queued for
+    a dlib identity sample at its MediaPipe box, on the face worker: the
+    heartbeat never waits for dlib. Returns (face_present, face_count,
+    sample_queued)."""
     if timestamp_ms is None:
         timestamp_ms = time.time() * 1000
     with _enrollment_stage("monitor.face_mesh"):
-        landmarks = cv_engine.extract_landmarks(frame)
+        landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
     face_present = landmarks is not None
+    box = (
+        cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
+        if face_count == 1 else None
+    )
     last_encoding_ts = session.get("last_monitor_encoding_ts")
-    should_sample_encoding = (
-        face_present
+    sample_queued = False
+    if (
+        box is not None
+        and not session.get("monitor_identity_pending")
         and (
             last_encoding_ts is None
-            or timestamp_ms - last_encoding_ts >= 5000
+            or timestamp_ms - last_encoding_ts >= MONITOR_IDENTITY_SAMPLE_INTERVAL_MS
         )
-        # A verify-prompt may hold the encoder for tens of seconds; waiting
-        # here would stall the client's heartbeat (it sends the next frame
-        # only after this one returns) and break continuity. The sample is
-        # taken on a later heartbeat instead.
-        and not face_encoder_busy()
-    )
-    if should_sample_encoding:
-        try:
-            with _enrollment_stage("monitor.face_encoding"):
-                encoding = ml_signals.compute_encoding(frame)
-        except FaceEncodingError:
-            face_present = False
-        else:
-            monitor_encodings = session.setdefault("monitor_encodings", [])
-            if len(monitor_encodings) >= 16:
-                del monitor_encodings[0]
-            monitor_encodings.append(encoding)
-            session["last_monitor_encoding_ts"] = timestamp_ms
-            with _enrollment_stage("monitor.identity_consistency"):
-                sessions.check_identity_consistency(session)
+    ):
+        session["monitor_identity_pending"] = True
+        session["last_monitor_encoding_ts"] = timestamp_ms
+        _FACE_WORK_EXECUTOR.submit(_monitor_identity_sample, session, frame.copy(), box)
+        sample_queued = True
 
     with _enrollment_stage("monitor.continuity"):
         sessions.check_monitor_continuity(
             session, [timestamp_ms], [face_present]
         )
-    return face_present
+    return face_present, face_count, sample_queued
+
+
+def _monitor_identity_sample(session, frame, box):
+    """Face worker: encode one heartbeat frame and fold it into the session's
+    identity-consistency check (briefly under the session lock)."""
+    try:
+        ((_position, encoding, error),) = _encode_face_samples([(0, frame, box)])
+        if encoding is None:
+            sessions.ENROLL_LOGGER.info(
+                "ENROLL_MONITOR_SAMPLE session=%s status=%s",
+                sessions.gaze_session_tag(session.get("session_id")), error,
+            )
+            return
+        with session["behavioral_lock"]:
+            monitor_encodings = session.setdefault("monitor_encodings", [])
+            if len(monitor_encodings) >= 16:
+                del monitor_encodings[0]
+            monitor_encodings.append(encoding)
+            sessions.check_identity_consistency(session)
+    except Exception:
+        logger.exception("Enrollment monitor identity sample failed.")
+    finally:
+        session["monitor_identity_pending"] = False
 
 
 def _do_enrollment_monitor_frame(phone, session_id, frame_data):
@@ -1456,13 +1481,33 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
     if frame is None:
         raise HTTPException(status_code=400, detail="invalid_frame")
 
+    previous_ts = session.get("last_monitor_ts")
+    lock_started = time.perf_counter()
     with session["behavioral_lock"]:
+        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
         with _enrollment_stage("monitor.frame_processing"):
-            face_present = _process_monitor_frame(session, frame, arrived_ms)
+            face_present, face_count, sample_queued = _process_monitor_frame(
+                session, frame, arrived_ms
+            )
+    flags = sessions.session_flags(session)
+    sessions.ENROLL_LOGGER.info(
+        "ENROLL_MONITOR session=%s gap_ms=%s faces=%d face_present=%s "
+        "lock_wait_ms=%.0f processing_ms=%.0f identity_sample=%s "
+        "continuity_ok=%s continuity_reason=%s",
+        sessions.gaze_session_tag(session_id),
+        "-" if previous_ts is None else f"{arrived_ms - previous_ts:.0f}",
+        face_count,
+        face_present,
+        lock_wait_ms,
+        time.time() * 1000 - arrived_ms,
+        "queued" if sample_queued else "-",
+        flags["continuity_ok"],
+        session.get("continuity_broken_reason") or "-",
+    )
     return {
         "ok": True,
         "face_present": face_present,
-        **sessions.session_flags(session),
+        **flags,
     }
 
 
@@ -1549,6 +1594,8 @@ def _process_verify_prompt(
     landmarks_sequence = []
     candidate_frames = []
     ts_sequence = []
+    face_counts = []
+    face_boxes = []
     # The session's behavioral lock is held per frame only, around the
     # behavioral bookkeeping: holding it across ~40 MediaPipe calls blocked
     # /enroll/monitor for seconds and broke enrollment continuity.
@@ -1584,7 +1631,12 @@ def _process_verify_prompt(
             with _enrollment_stage(
                 "verify_prompt.face_mesh", frame_index=idx
             ):
-                landmarks = cv_engine.extract_landmarks(frame)
+                landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+            face_counts.append(face_count)
+            face_boxes.append(
+                cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
+                if face_count == 1 else None
+            )
 
             with session["behavioral_lock"], _enrollment_stage(
                 "verify_prompt.behavioral_features", frame_index=idx
@@ -1650,33 +1702,37 @@ def _process_verify_prompt(
         )
         return _finalize_response(False, f"Liveness failed for prompt: {prompt}", session, prompt_index, phone)
 
-    # ── Generate and validate real face encodings ────────────────────────────
+    # ── Face encodings: dlib on sampled frames at MediaPipe's box ───────────
+    # Same encoder path as gaze/join (no dlib detector), so enrollment
+    # templates and join checks are comparable. Samples: 3 evenly spaced
+    # single-face frames plus both frames around any face-box jump. Runs on
+    # the face worker, never under the session lock.
     try:
-        encodings = []
-        no_face_frame_count = 0
-        for frame_index, frame in enumerate(candidate_frames):
-            try:
-                with _enrollment_stage(
-                    "verify_prompt.face_encoding", frame_index=frame_index
-                ):
-                    encoding = ml_signals.compute_encoding(frame)
-            except FaceEncodingError as exc:
-                if str(exc) != "no_face_detected":
-                    raise
-                no_face_frame_count += 1
-                continue
-            encodings.append(encoding)
-
-        logger.info(
-            "Enrollment face encoding summary id=%s candidate_frames=%s "
-            "valid_encodings=%s no_face_frames=%s",
-            _ENROLLMENT_REQUEST_ID.get(),
-            len(candidate_frames),
-            len(encodings),
-            no_face_frame_count,
+        if any(count >= 2 for count in face_counts):
+            raise FaceEncodingError("multiple_faces_detected")
+        positions, face_jumps = _face_sample_positions(
+            face_boxes, ENROLLMENT_IDENTITY_SAMPLE_FRAMES,
         )
-        if not encodings:
+        if not positions:
             raise FaceEncodingError("no_face_detected")
+        samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
+        dlib_started = time.perf_counter()
+        with _enrollment_stage(
+            "verify_prompt.face_encoding", sampled=len(samples),
+        ):
+            encoded = _FACE_WORK_EXECUTOR.submit(_encode_face_samples, samples).result()
+        dlib_ms = (time.perf_counter() - dlib_started) * 1000
+        failure = next((error for _p, _e, error in encoded if error), None)
+        encodings = [encoding for _p, encoding, _error in encoded if encoding is not None]
+        sessions.ENROLL_LOGGER.info(
+            "ENROLL_FACE_SAMPLES session=%s index=%d attempt=%s frames=%d "
+            "single_face_frames=%d sampled=%d face_jumps=%d dlib_ms=%.0f status=%s",
+            sessions.gaze_session_tag(session_id), prompt_index, attempt_number_used,
+            len(frames), sum(1 for box in face_boxes if box is not None),
+            len(samples), face_jumps, dlib_ms, failure or "encoded",
+        )
+        if failure is not None:
+            raise FaceEncodingError(failure)
 
         with _enrollment_stage(
             "verify_prompt.mean_face_encoding",
@@ -1718,7 +1774,14 @@ def _process_verify_prompt(
                 session, prompt_index, phone,
             )
         distance = sessions.l2_distance(stored, mean_enc)
-        face_match = bool(distance < sessions.IDENTITY_MAX_DISTANCE)
+        # Any sampled frame that does not match the stored face fails.
+        face_match = bool(
+            distance < sessions.IDENTITY_MAX_DISTANCE
+            and all(
+                sessions.l2_distance(stored, encoding) < sessions.IDENTITY_MAX_DISTANCE
+                for encoding in encodings
+            )
+        )
         final_ok = bool(face_match and liveness_ok)
         attempt["verification"]["face_match_passed"] = face_match
 
@@ -1741,6 +1804,12 @@ def _process_verify_prompt(
         })
 
     else:
+        if any(
+            sessions.l2_distance(a, b) >= sessions.IDENTITY_MAX_DISTANCE
+            for i, a in enumerate(encodings) for b in encodings[i + 1:]
+        ):
+            # Two sampled frames of this step are different faces.
+            session["identity_inconsistent"] = True
         sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
         sessions.check_identity_consistency(session)
         identity_consistent = not session["identity_inconsistent"]
@@ -2675,11 +2744,29 @@ JOIN_REPORTED_DEAD_REASONS = frozenset({
     "face_mismatch", "face_inconsistent_across_steps", "gaze_identity_unverified",
 })
 
-# One worker: dlib calls serialize on face_utils' lock anyway. A step's
-# check runs while the user is shown the next dot.
-_GAZE_IDENTITY_EXECUTOR = ThreadPoolExecutor(
-    max_workers=1, thread_name_prefix="gaze-identity",
+# Enrollment steps sample dlib like the gaze check.
+ENROLLMENT_IDENTITY_SAMPLE_FRAMES = 3
+
+# One worker runs ALL dlib work (gaze/join identity, enrollment step
+# samples, enrollment monitor samples): dlib calls serialize on face_utils'
+# lock anyway, and keeping them off request threads and session locks means
+# an enrollment heartbeat never waits behind an encode.
+_FACE_WORK_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="face-work",
 )
+
+
+def _encode_face_samples(samples):
+    """dlib at MediaPipe's box for each (position, frame, box): a list of
+    (position, encoding or None, error or None). Runs on the face worker."""
+    out = []
+    for position, frame, box in samples:
+        try:
+            out.append((position, validate_face_encoding(
+                ml_signals.compute_encoding_at(frame, box)), None))
+        except FaceEncodingError as exc:
+            out.append((position, None, str(exc)))
+    return out
 
 
 def _evenly_spaced(count, samples):
@@ -2761,7 +2848,7 @@ def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phon
 
 
 def _start_gaze_identity_job(session_id, session, index, attempt, passed, check):
-    job = _GAZE_IDENTITY_EXECUTOR.submit(
+    job = _FACE_WORK_EXECUTOR.submit(
         _run_gaze_identity_job,
         session_id, session, index, attempt, passed,
         check["enrolled"], check["samples"], check["face_jumps"],

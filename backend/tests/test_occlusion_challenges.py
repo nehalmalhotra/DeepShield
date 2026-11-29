@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import api.main as main
+from test_support import stub_mediapipe
 import escalation
 from validators.occlusionChallenge import (
     OCCLUSION_PROMPTS,
@@ -363,7 +364,7 @@ def test_occlusion_frame_content_replay_is_not_accepted(monkeypatch, client):
     record["occlusion_challenge"] = challenge
     image = np.full((16, 16, 3), 100, dtype=np.uint8)
     monkeypatch.setattr(main, "_decode_frame", lambda _data: image)
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: _face())
+    stub_mediapipe(monkeypatch, lambda _frame: _face())
     monkeypatch.setattr(main.cv_engine, "extract_hand_landmarks", lambda _frame: [])
     monkeypatch.setattr(main.cv_engine, "occlusion_frame_quality", lambda _frame: True)
 

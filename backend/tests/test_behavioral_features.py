@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 import api.main as main
 import sessions
-from test_support import reveal_for_verify
+from test_support import reveal_for_verify, stub_mediapipe
 from validators.behavioralFeatures import (
     BehavioralFeatureExtractor,
     validate_frame_quality,
@@ -378,7 +378,7 @@ def test_concurrent_requests_for_same_session_serialize_behavioral_collection(mo
     monkeypatch.setattr(
         main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8)
     )
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: _landmarks())
+    stub_mediapipe(monkeypatch, lambda _frame: _landmarks())
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: False)
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
@@ -439,7 +439,7 @@ def test_enrollment_captures_timestamped_features_in_memory_only(monkeypatch):
     monkeypatch.setattr(
         main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8)
     )
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: _landmarks())
+    stub_mediapipe(monkeypatch, lambda _frame: _landmarks())
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: False)
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)

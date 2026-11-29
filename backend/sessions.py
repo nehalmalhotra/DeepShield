@@ -57,24 +57,27 @@ ACTION_MAX_ATTEMPTS_PER_STEP = 2
 # Gaze challenge attempts (reveal + verify) are logged one line each. The
 # server has no logging config, so without its own handler logger.info is
 # dropped under uvicorn; give this logger one so every attempt reaches stderr.
-GAZE_LOGGER = logging.getLogger("deepshield.gaze")
-if not GAZE_LOGGER.handlers:
-    _gaze_handler = logging.StreamHandler()
-    _gaze_handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-    )
-    GAZE_LOGGER.addHandler(_gaze_handler)
-    GAZE_LOGGER.setLevel(logging.INFO)
+def stderr_logger(name):
+    """A logger that writes INFO+ to stderr with a timestamp, so its lines
+    reach the console and a teed server.log under uvicorn's default config
+    (which leaves application loggers without a handler)."""
+    logger = logging.getLogger(name)
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+    return logger
+
+
+GAZE_LOGGER = stderr_logger("deepshield.gaze")
+# Enrollment monitor heartbeats, per-step face sampling, continuity breaks.
+ENROLL_LOGGER = stderr_logger("deepshield.enrollment")
 
 # Action-prompt reveals and attempts, one line each (same reason as above).
-ACTION_LOGGER = logging.getLogger("deepshield.liveness_action")
-if not ACTION_LOGGER.handlers:
-    _action_handler = logging.StreamHandler()
-    _action_handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-    )
-    ACTION_LOGGER.addHandler(_action_handler)
-    ACTION_LOGGER.setLevel(logging.INFO)
+ACTION_LOGGER = stderr_logger("deepshield.liveness_action")
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 3
 IDENTITY_MAX_DISTANCE = 0.6
@@ -589,7 +592,7 @@ def _break_continuity(session, reason):
     """Mark enrollment continuity broken (sticky) and log why, once."""
     if not session.get("continuity_broken"):
         session["continuity_broken_reason"] = reason
-        logging.getLogger("deepshield.enrollment").warning(
+        ENROLL_LOGGER.warning(
             "Enrollment continuity broken session=%s reason=%s",
             gaze_session_tag(session.get("session_id")),
             reason,

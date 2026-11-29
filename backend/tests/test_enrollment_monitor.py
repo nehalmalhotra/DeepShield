@@ -8,6 +8,7 @@ from pydantic import ValidationError
 import api.main as main
 import database.mongo as mongo
 import sessions
+from test_support import stub_mediapipe
 from auth_jwt import issue_token
 
 
@@ -56,7 +57,7 @@ def test_monitor_heartbeat_uses_server_time_and_tracks_face_presence(monkeypatch
     users.insert_one({"phone": PHONE_A, "member_id": "member-a"})
     monkeypatch.setattr(main, "users_collection", users)
     monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3)))
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: None)
+    stub_mediapipe(monkeypatch, lambda _frame: None)
     client = TestClient(main.app)
     token = issue_token(PHONE_A)
     headers = {"Authorization": f"Bearer {token}"}

@@ -11,7 +11,7 @@ import api.main as main
 import database.mongo as mongo
 import ml_signals
 import sessions
-from test_support import reveal_for_verify
+from test_support import reveal_for_verify, stub_mediapipe
 
 
 def _valid_encoding(offset=0.0):
@@ -187,6 +187,12 @@ class _MemoryCollection:
             document.setdefault(key, []).append(value)
 
 
+def _face_points():
+    import cv_engine
+
+    return [cv_engine.Point(0.2, 0.2, 0.0), cv_engine.Point(0.8, 0.8, 0.0)]
+
+
 @pytest.mark.parametrize(
     ("model_output", "expected_ok"),
     [
@@ -210,14 +216,20 @@ def test_enrollment_stores_only_a_valid_real_embedding(
 
     monkeypatch.setattr(main, "users_collection", collection)
     monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), np.uint8))
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: [object()])
+    stub_mediapipe(monkeypatch, lambda _frame: _face_points())
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: True)
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
+    calls = []
+
+    def face_encodings(_image, known_face_locations=None, **_kwargs):
+        calls.append(known_face_locations)
+        return model_output
+
+    monkeypatch.setattr(face_utils.face_recognition, "face_encodings", face_encodings)
     monkeypatch.setattr(
-        face_utils.face_recognition,
-        "face_encodings",
-        lambda _image: model_output,
+        face_utils.face_recognition, "face_locations",
+        lambda *_a, **_k: pytest.fail("dlib's face detector must not run"),
     )
 
     try:
@@ -229,6 +241,8 @@ def test_enrollment_stores_only_a_valid_real_embedding(
         sessions.SESSIONS.pop(session_id, None)
 
     assert result["ok"] is expected_ok
+    # The same known-box encoder as gaze/join: MediaPipe's box, dlib order.
+    assert calls == [[(1, 7, 7, 1)]]
     if expected_ok:
         assert collection.document["face_encoding"] == _valid_encoding().tolist()
         assert len(collection.document["face_encoding"]) == face_utils.ENCODING_DIM
@@ -236,9 +250,7 @@ def test_enrollment_stores_only_a_valid_real_embedding(
         assert collection.document is None
 
 
-def test_enrollment_skips_individual_frames_without_a_dlib_face(
-    monkeypatch, caplog
-):
+def test_enrollment_frames_without_a_mediapipe_face_never_reach_dlib(monkeypatch):
     phone = "9876543210"
     session_id, session = sessions.create_session(phone=phone, prompt_count=1)
     session["prompts"][0] = "blink_smile"
@@ -248,42 +260,39 @@ def test_enrollment_skips_individual_frames_without_a_dlib_face(
         "consented_at": datetime.now(timezone.utc),
     }
     collection = _MemoryCollection()
-    face_outputs = iter([[_valid_encoding()], []])
 
     monkeypatch.setattr(main, "users_collection", collection)
     monkeypatch.setattr(
         main, "provisional_evidence_collection", mongo._InMemoryCollection()
     )
-    monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), np.uint8))
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: [object()])
+    monkeypatch.setattr(
+        main, "_decode_frame",
+        lambda data: np.full((8, 8, 3), 1 if data == "frame-with-face" else 2, np.uint8),
+    )
+    stub_mediapipe(
+        monkeypatch,
+        lambda frame: _face_points() if frame[0, 0, 0] == 1 else None,
+    )
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: True)
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
-    monkeypatch.setattr(
-        face_utils.face_recognition,
-        "face_encodings",
-        lambda _image: next(face_outputs),
-    )
+    encoded = []
+
+    def face_encodings(image, **_kwargs):
+        encoded.append(int(image[0, 0, 0]))
+        return [_valid_encoding()]
+
+    monkeypatch.setattr(face_utils.face_recognition, "face_encodings", face_encodings)
 
     try:
-        with caplog.at_level("INFO", logger="deepshield"):
-            result = main._do_verify_prompt(
-                phone,
-                session_id,
-                0,
-                ["frame-with-face", "frame-without-dlib-face"],
-                [1000.0, 1150.0],
-                [],
-                [],
-                None,
-                **reveal_for_verify(main, phone, session_id, 0, 2),
-            )
+        result = main._do_verify_prompt(
+            phone, session_id, 0,
+            ["frame-with-face", "frame-without-face"], [1000.0, 1150.0], [], [], None,
+            **reveal_for_verify(main, phone, session_id, 0, 2),
+        )
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
     assert result["ok"] is True
+    assert encoded == [1]
     assert collection.document["face_encoding"] == _valid_encoding().tolist()
-    assert any(
-        "candidate_frames=2 valid_encodings=1 no_face_frames=1" in record.getMessage()
-        for record in caplog.records
-    )

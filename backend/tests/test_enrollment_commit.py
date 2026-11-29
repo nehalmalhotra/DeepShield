@@ -10,7 +10,7 @@ import api.main as main
 import database.mongo as mongo
 import ml_signals
 import sessions
-from test_support import reveal_for_verify
+from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
 PHONE = "9876543210"
@@ -118,11 +118,11 @@ def _setup_enrollment(
 
     monkeypatch.setattr(main, "users_collection", collection)
     monkeypatch.setattr(main, "_decode_frame", decode_frame)
-    monkeypatch.setattr(main.cv_engine, "extract_landmarks", lambda _frame: _landmarks())
+    stub_mediapipe(monkeypatch, lambda _frame: _landmarks())
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: next(prompt_results))
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
-    monkeypatch.setattr(ml_signals, "compute_encoding", lambda _frame: next(frames))
+    stub_encoder(monkeypatch, lambda _frame: next(frames))
     return session_id, session, collection
 
 
