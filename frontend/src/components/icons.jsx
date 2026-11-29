@@ -43,6 +43,14 @@ export const PhoneOffIcon = (p) => (
     </g>
   </Icon>
 );
+export const PhoneIcon = (p) => (
+  <Icon {...p}>
+    <path d="M21 16.4v2.7a1.8 1.8 0 0 1-2 1.8 17.8 17.8 0 0 1-7.8-2.8 17.5 17.5 0 0 1-5.4-5.4A17.8 17.8 0 0 1 3 4.9 1.8 1.8 0 0 1 4.8 3h2.7a1.8 1.8 0 0 1 1.8 1.5c.1.9.3 1.7.6 2.5a1.8 1.8 0 0 1-.4 1.9L8.3 10a14.4 14.4 0 0 0 5.4 5.4l1.1-1.1a1.8 1.8 0 0 1 1.9-.4c.8.3 1.6.5 2.5.6a1.8 1.8 0 0 1 1.5 1.8z" />
+  </Icon>
+);
+export const ArrowLeftIcon = (p) => (
+  <Icon {...p}><path d="M19 12H5M11 18l-6-6 6-6" /></Icon>
+);
 export const UsersIcon = (p) => (
   <Icon {...p}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7" /><path d="M18 14.5a6.5 6.5 0 0 1 3.5 5.5" /></Icon>
 );
