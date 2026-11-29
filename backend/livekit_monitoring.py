@@ -1153,8 +1153,14 @@ class RoomMonitor:
     def _schedule(self, coroutine):
         self.loop.call_soon_threadsafe(self.spawn, coroutine)
 
-    async def start(self):
-        self.loop = asyncio.get_running_loop()
+    def _register_room_handlers(self):
+        # Argument order follows what livekit.rtc.Room._on_room_event emits
+        # (livekit 1.1.7). It is NOT uniform: every track event passes
+        # (publication, participant) except track_muted / track_unmuted,
+        # which pass (participant, publication).
+        # tests/test_livekit_monitoring.py derives the order from the
+        # installed SDK source and drives these lambdas through a real
+        # rtc.EventEmitter, so a mismatch fails there.
         self.room.on(
             "track_published",
             lambda publication, participant: self._schedule(
@@ -1181,13 +1187,13 @@ class RoomMonitor:
         )
         self.room.on(
             "track_muted",
-            lambda publication, participant: self._schedule(
+            lambda participant, publication: self._schedule(
                 self._on_track_muted(publication, participant)
             ),
         )
         self.room.on(
             "track_unmuted",
-            lambda publication, participant: self._schedule(
+            lambda participant, publication: self._schedule(
                 self._on_track_unmuted(publication, participant)
             ),
         )
@@ -1211,6 +1217,10 @@ class RoomMonitor:
             "reconnected",
             lambda: self._schedule(self._on_reconnected()),
         )
+
+    async def start(self):
+        self.loop = asyncio.get_running_loop()
+        self._register_room_handlers()
         self.connection_attempted = True
         await self.room.connect(
             settings.livekit_url,

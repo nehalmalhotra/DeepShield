@@ -1,10 +1,13 @@
+import ast
 import asyncio
+import inspect
 from collections import namedtuple
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from livekit import rtc
+from livekit.rtc import room as sdk_room_module
 
 import livekit_monitoring as monitoring
 import rooms
@@ -76,6 +79,92 @@ def _fake_publication(sid, track=None):
     )
 
 
+def _emit_arg_role(node):
+    name = ast.unparse(node).lower()
+    for role in ("participant", "publication", "track"):
+        if role in name:
+            return role
+    return name
+
+
+def _sdk_emit_orders():
+    """Map each Room event to the argument roles the installed SDK emits.
+
+    Parsed from livekit/rtc/room.py itself, so the fakes below cannot drift
+    from the real SDK. livekit 1.1.7 emits track_muted/track_unmuted as
+    (participant, publication) but every other track event as
+    (publication, participant).
+    """
+    tree = ast.parse(inspect.getsource(sdk_room_module))
+    orders = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "emit"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            roles = tuple(_emit_arg_role(arg) for arg in node.args[1:])
+            orders.setdefault(node.args[0].value, set()).add(roles)
+    return orders
+
+
+SDK_EMIT_ORDERS = _sdk_emit_orders()
+
+
+def _sdk_order(event):
+    orders = SDK_EMIT_ORDERS.get(event)
+    assert orders, f"installed livekit SDK never emits {event!r}"
+    assert len(orders) == 1, f"SDK emits {event!r} with several shapes: {orders}"
+    return next(iter(orders))
+
+
+class SdkShapedRoom(rtc.EventEmitter):
+    """A real rtc.EventEmitter that emits with the SDK's argument order."""
+
+    def __init__(self, remote_participants=None):
+        super().__init__()
+        self.remote_participants = remote_participants or {}
+        self.registered = {}
+        self.spawned = []
+        self.connect_calls = []
+
+    def on(self, event, callback=None):
+        self.registered[event] = callback
+        return super().on(event, callback)
+
+    async def connect(self, url, token, options=None):
+        self.connect_calls.append((url, token, options))
+
+    async def fire(self, event, **objects):
+        order = _sdk_order(event)
+        assert set(order) == set(objects), (event, order, sorted(objects))
+        self.emit(event, *(objects[role] for role in order))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        while self.spawned:
+            # Awaiting re-raises whatever the handler coroutine raised, so an
+            # argument mix-up fails the test instead of only being logged.
+            await self.spawned.pop(0)
+
+
+def _wire_sdk_room(room_monitor, remote_participants=None):
+    room = SdkShapedRoom(remote_participants)
+    room_monitor.room = room
+    original_spawn = room_monitor.spawn
+
+    def spawn(coroutine):
+        task = original_spawn(coroutine)
+        room.spawned.append(task)
+        return task
+
+    room_monitor.spawn = spawn
+    room_monitor._register_room_handlers()
+    return room
+
+
 def _install_fake_track_lifecycle(monkeypatch, started, stopped):
     async def start_track(self, track):
         if self.track_sid == track.sid and self.track is not None:
@@ -115,6 +204,7 @@ def test_two_remote_participants_subscribe_to_independent_attributed_pipelines(m
 
     async def run():
         room_monitor = _room_monitor_in_loop(service, room_id)
+        room = _wire_sdk_room(room_monitor)
         publications = {}
         for identity in ("member-a", "member-b"):
             track = _fake_track(f"track-{identity}")
@@ -124,9 +214,16 @@ def test_two_remote_participants_subscribe_to_independent_attributed_pipelines(m
                 track_publications={publication.sid: publication},
             )
             publications[identity] = (publication, participant)
-            await room_monitor._on_track_published(publication, participant)
+            await room.fire(
+                "track_published", publication=publication, participant=participant
+            )
             assert publication.subscribed_values == [True]
-            await room_monitor._on_track_subscribed(track, publication, participant)
+            await room.fire(
+                "track_subscribed",
+                track=track,
+                publication=publication,
+                participant=participant,
+            )
 
         assert room_monitor.requested_publications == {
             "member-a": "track-member-a",
@@ -165,39 +262,101 @@ def test_track_replacement_unsubscribe_mute_unmute_and_departure_cleanup(monkeyp
 
     async def run():
         room_monitor = _room_monitor_in_loop(service, room_id)
+        room = _wire_sdk_room(room_monitor)
         participant = SimpleNamespace(identity="member-a", track_publications={})
+
+        async def published(publication):
+            await room.fire(
+                "track_published", publication=publication, participant=participant
+            )
+
+        async def subscribed(track, publication):
+            await room.fire(
+                "track_subscribed",
+                track=track,
+                publication=publication,
+                participant=participant,
+            )
+
         old_track = _fake_track("track-old")
         old_publication = _fake_publication(old_track.sid, old_track)
-        await room_monitor._on_track_published(old_publication, participant)
-        await room_monitor._on_track_subscribed(old_track, old_publication, participant)
+        await published(old_publication)
+        await subscribed(old_track, old_publication)
 
         new_track = _fake_track("track-new")
         new_publication = _fake_publication(new_track.sid, new_track)
-        await room_monitor._on_track_published(new_publication, participant)
-        await room_monitor._on_track_subscribed(new_track, new_publication, participant)
+        await published(new_publication)
+        await subscribed(new_track, new_publication)
         assert room_monitor.active_track_sids["member-a"] == "track-new"
         assert started["member-a"] == ["track-old", "track-new"]
 
-        await room_monitor._on_track_unsubscribed(old_publication, participant)
+        await room.fire(
+            "track_unsubscribed",
+            track=old_track,
+            publication=old_publication,
+            participant=participant,
+        )
         assert room_monitor.active_track_sids["member-a"] == "track-new"
 
-        await room_monitor._on_track_muted(new_publication, participant)
+        await room.fire(
+            "track_muted", participant=participant, publication=new_publication
+        )
         assert room_monitor.pipelines["member-a"].video_track_status == "muted"
-        await room_monitor._on_track_unmuted(new_publication, participant)
+        await room.fire(
+            "track_unmuted", participant=participant, publication=new_publication
+        )
         assert room_monitor.pipelines["member-a"].video_track_status == "subscribed"
 
-        await room_monitor._on_track_unsubscribed(new_publication, participant)
+        await room.fire(
+            "track_unsubscribed",
+            track=new_track,
+            publication=new_publication,
+            participant=participant,
+        )
         assert "member-a" not in room_monitor.active_track_sids
         assert room_monitor.pipelines["member-a"].video_track_status == "unsubscribed"
 
-        await room_monitor._on_track_subscribed(new_track, new_publication, participant)
-        await room_monitor._on_participant_disconnected(participant)
+        await subscribed(new_track, new_publication)
+        await room.fire("participant_disconnected", participant=participant)
         assert "member-a" not in room_monitor.pipelines
         assert "member-a" not in room_monitor.requested_publications
         await service.close()
 
     asyncio.run(run())
     assert stopped["member-a"] >= 4
+
+
+def test_sdk_emits_track_mute_events_participant_first():
+    # Pin the asymmetry the live two-laptop run hit, so an SDK upgrade that
+    # changes it is noticed here rather than in a call.
+    assert _sdk_order("track_muted") == ("participant", "publication")
+    assert _sdk_order("track_unmuted") == ("participant", "publication")
+    assert _sdk_order("track_published") == ("publication", "participant")
+    assert _sdk_order("track_subscribed") == ("track", "publication", "participant")
+
+
+def test_every_registered_room_handler_matches_the_installed_sdk_signature(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+    monkeypatch.setattr(service, "worker_token", lambda _room_id, _identity: "token")
+    monkeypatch.setattr(monitoring.users_collection, "find_one", lambda _query: None)
+
+    async def run():
+        room_monitor = monitoring.RoomMonitor(service, room_id)
+        room = SdkShapedRoom()
+        room_monitor.room = room
+        await room_monitor.start()
+        assert len(room.connect_calls) == 1
+        assert room.registered, "start() registered no room handlers"
+        for event, callback in room.registered.items():
+            parameters = tuple(inspect.signature(callback).parameters)
+            assert parameters == _sdk_order(event), (
+                f"handler for {event!r} takes {parameters}, "
+                f"SDK emits {_sdk_order(event)}"
+            )
+        await service.close()
+
+    asyncio.run(run())
 
 
 def test_worker_shutdown_stops_each_pipeline(monkeypatch):
@@ -238,25 +397,33 @@ def test_worker_reconnect_resubscribes_existing_participant_track(monkeypatch):
             identity="member-a",
             track_publications={publication.sid: publication},
         )
-        room_monitor.room = SimpleNamespace(
-            remote_participants={"member-a": participant},
-        )
+        room = _wire_sdk_room(room_monitor, {"member-a": participant})
 
-        await room_monitor._on_participant_connected(participant)
-        await room_monitor._on_track_subscribed(track, publication, participant)
+        await room.fire("participant_connected", participant=participant)
+        await room.fire(
+            "track_subscribed",
+            track=track,
+            publication=publication,
+            participant=participant,
+        )
         pipeline = room_monitor.pipelines["member-a"]
         assert pipeline.track_sid == track.sid
 
-        await room_monitor._on_reconnecting()
+        await room.fire("reconnecting")
         assert pipeline.video_track_status == "reconnecting"
         assert pipeline.track is None
         assert room_monitor.active_track_sids == {}
         assert room_monitor.requested_publications == {}
 
-        await room_monitor._on_reconnected()
+        await room.fire("reconnected")
         assert publication.subscribed_values == [True, True]
         assert room_monitor.requested_publications == {"member-a": "track-a"}
-        await room_monitor._on_track_subscribed(track, publication, participant)
+        await room.fire(
+            "track_subscribed",
+            track=track,
+            publication=publication,
+            participant=participant,
+        )
         assert pipeline.track_sid == track.sid
         assert started["member-a"] == ["track-a", "track-a"]
         await service.close()
