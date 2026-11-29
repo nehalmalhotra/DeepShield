@@ -117,9 +117,19 @@ def main(argv=None):
     parser.add_argument("log")
     parser.add_argument("--format", choices=("attempt", "debug"))
     args = parser.parse_args(argv)
-    with open(args.log, encoding="utf-8", errors="replace") as handle:
-        rows, attempts = parse(handle, args.format)
+    rows, attempts = parse(read_log_lines(args.log), args.format)
     report(rows, attempts)
+
+
+def read_log_lines(path):
+    """Log lines, whatever encoding the capture used: Windows PowerShell 5.1's
+    Tee-Object writes UTF-16 LE with a BOM, PowerShell 7 and shells UTF-8."""
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+    return text.splitlines()
 
 
 if __name__ == "__main__":

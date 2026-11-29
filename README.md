@@ -111,6 +111,30 @@ and `LIVEKIT_API_SECRET` in `backend/.env` to match a running LiveKit server.
 The API can start without LiveKit credentials in development, but calls will
 not connect to the SFU until those values are configured.
 
+#### Saving backend output to a file (Windows)
+
+Gaze attempts (`GAZE_REVEAL` / `GAZE_ATTEMPT`), join results (`JOIN_VERIFY`),
+LiveKit monitor errors and uvicorn's own lines are written to stderr. To keep
+them for a trial while still seeing them live, run from `backend` in
+PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force logs | Out-Null
+$env:PYTHONUNBUFFERED = "1"   # flush print() lines immediately
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload 2>&1 |
+  ForEach-Object { "$_" } | Tee-Object -FilePath logs\server.log
+```
+
+`ForEach-Object { "$_" }` turns Windows PowerShell 5.1's stderr error records
+back into plain lines; on PowerShell 7 `2>&1 | Tee-Object logs\server.log`
+is enough. Use `-Append` on `Tee-Object` to keep earlier runs. `backend/logs/`
+is gitignored (the `logs/` rule in the root `.gitignore`), so logs, which hold
+room ids and member ids, are never committed. Then summarize gaze movement:
+
+```powershell
+python scripts\gaze_dx_distribution.py logs\server.log --format attempt
+```
+
 Enrollment requires explicit consent before the gaze or action camera flow
 starts. Incomplete and failed attempts are stored separately from trusted user
 profiles in MongoDB's `provisional_verification_evidence` collection. Records

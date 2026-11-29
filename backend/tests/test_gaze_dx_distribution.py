@@ -66,3 +66,34 @@ def test_report_counts_near_misses_on_the_required_axis():
     assert "fails with 0.054 <= dx < 0.06: 0" in text
     assert "fails with 0.048 <= dx < 0.06: 1" in text
     assert "fails with 0.042 <= dx < 0.06: 2" in text
+
+
+def test_reads_powershell_utf16_and_utf8_bom_captures(tmp_path):
+    text = "\n".join(ATTEMPT_LINES) + "\n"
+    for name, data in (
+        ("ps51.log", "\ufeff".encode("utf-16-le") + text.encode("utf-16-le")),
+        ("ps7.log", b"\xef\xbb\xbf" + text.encode("utf-8")),
+        ("plain.log", text.encode("utf-8")),
+    ):
+        path = tmp_path / name
+        path.write_bytes(data)
+        rows, _ = dist.parse(dist.read_log_lines(path))
+        assert len(rows) == 3, name
+
+
+def test_backend_logs_directory_is_gitignored():
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    backend = Path(__file__).resolve().parents[1]
+    for path in ("logs/server.log", "logs/verification_results.csv"):
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", path], cwd=backend, capture_output=True,
+        )
+        if result.returncode == 128:
+            pytest.skip("not a git checkout")
+        assert result.returncode == 0, f"backend/{path} must stay gitignored"
