@@ -126,12 +126,44 @@ describe("LiveKitCallMedia", () => {
     );
 
     expect((await screen.findByTestId("verification-member-bob")).textContent).toBe("Verified");
-    expect(screen.getByTestId("verification-member-carol").textContent).toBe("Checking…");
+    expect(screen.getByTestId("verification-member-carol").textContent).toBe("Checking");
     // No server result yet, but the identity gate already applies.
-    expect(screen.getByTestId("verification-member-dave").textContent).toBe("Unverified");
+    expect(screen.getByTestId("verification-member-dave").textContent).toBe("High risk");
     expect(screen.queryByTestId("verification-member-local")).toBeNull();
     expect(screen.getAllByRole("status").filter(el => el.dataset.status)).toHaveLength(3);
     expect(screen.queryByText(/0\.12|%/)).toBeNull();
+  });
+
+  it("colours and labels the tile pill from the trust dashboard badge", async () => {
+    mocks.participants = [
+      { identity: "member-local", isLocal: true, name: "Local" },
+      { identity: "member-bob", isLocal: false, name: "Bob" },
+    ];
+    render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[
+          { member_id: "member-local", name: "Alice", identity_verification_status: "verified" },
+          { member_id: "member-bob", name: "Bob", identity_verification_status: "verified" },
+        ]}
+        monitoring={{
+          "member-bob": {
+            // The dashboard wins over the coarser status.
+            verification_result: { status: "verified", reason: "fused_score_passed" },
+            trust_dashboard: { overall: 0.64, badge: "yellow", label: "Uncertain", signals: {} },
+          },
+        }}
+        onError={vi.fn()}
+        onRoomReady={vi.fn()}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+
+    const pill = await screen.findByTestId("verification-member-bob");
+    expect(pill.textContent).toBe("Uncertain");
+    expect(pill.dataset.status).toBe("yellow");
+    expect(pill.className).toContain("pill-warning");
+    expect(screen.queryByText(/64/)).toBeNull();
   });
 
   it("never renders a tile for the server-side monitoring bot", async () => {

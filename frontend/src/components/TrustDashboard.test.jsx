@@ -1,0 +1,109 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import TrustDashboard from "./TrustDashboard";
+
+afterEach(cleanup);
+
+const members = [
+  { member_id: "member-bob", name: "Bob", identity_verification_status: "verified" },
+  { member_id: "member-me", name: "Alice", identity_verification_status: "verified" },
+  { member_id: "member-cara", name: "Cara", identity_verification_status: "verified" },
+];
+
+const dashboard = (overrides = {}) => ({
+  overall: 0.87,
+  badge: "green",
+  label: "Verified",
+  reason: "fused_score_passed",
+  signals: {
+    face_match: { score: 0.8, available: true, weight: 0.3 },
+    behavioral: { score: 0.9, available: true, weight: 0.35 },
+    deepfake: { score: null, available: false, weight: 0.15 },
+    liveness: { score: 1.0, available: true, weight: 0.2 },
+  },
+  updated_at: "2026-11-29T12:00:00+00:00",
+  ...overrides,
+});
+
+const monitoring = {
+  "member-me": {
+    trust_dashboard: dashboard(),
+    visual_deepfake_detection: { model_available: false },
+    behavioral_baseline_status: "established",
+  },
+  "member-bob": {
+    trust_dashboard: dashboard({
+      overall: null,
+      badge: "red",
+      label: "High risk",
+      reason: "liveness_challenge_failed",
+      signals: {
+        ...dashboard().signals,
+        behavioral: { score: null, available: false, weight: 0.35 },
+        liveness: { score: 0.33, available: true, weight: 0.2 },
+      },
+    }),
+    behavioral_baseline_status: "established",
+  },
+};
+
+function renderDashboard() {
+  return render(
+    <TrustDashboard members={members} monitoring={monitoring} selfMemberId="member-me" />,
+  );
+}
+
+describe("TrustDashboard", () => {
+  it("renders one card per participant, you first", () => {
+    renderDashboard();
+    const cards = screen.getAllByTestId(/^trust-card-/);
+    expect(cards.map(card => card.dataset.testid)).toEqual([
+      "trust-card-member-me", "trust-card-member-bob", "trust-card-member-cara",
+    ]);
+    expect(within(cards[0]).getByText("(you)")).toBeTruthy();
+  });
+
+  it("shows the overall score, badge and the four weighted signals", () => {
+    renderDashboard();
+    const me = within(screen.getByTestId("trust-card-member-me"));
+    expect(screen.getByTestId("trust-overall-member-me").textContent).toBe("87");
+    expect(screen.getByTestId("trust-badge-member-me").textContent).toBe("Verified");
+    expect(screen.getByTestId("trust-badge-member-me").className).toContain("pill-success");
+
+    const face = within(screen.getByTestId("trust-signal-member-me-face_match"));
+    expect(face.getByText("Face match")).toBeTruthy();
+    expect(face.getByText("weight 30%")).toBeTruthy();
+    expect(face.getByText("80%")).toBeTruthy();
+    expect(me.getByText("Behaviour baseline")).toBeTruthy();
+    expect(me.getByText("Liveness")).toBeTruthy();
+    expect(me.getByRole("meter", { name: "Alice overall trust" }).getAttribute("aria-valuenow"))
+      .toBe("87");
+  });
+
+  it("renders a missing signal as Unavailable or Not enough data, never 0%", () => {
+    renderDashboard();
+    const deepfake = within(screen.getByTestId("trust-signal-member-me-deepfake"));
+    expect(deepfake.getByText("Unavailable")).toBeTruthy();
+    expect(deepfake.queryByText("0%")).toBeNull();
+    expect(deepfake.getByRole("meter").getAttribute("aria-valuetext")).toBe("No score");
+
+    const behaviour = within(screen.getByTestId("trust-signal-member-bob-behavioral"));
+    expect(behaviour.getByText("Not enough data")).toBeTruthy();
+  });
+
+  it("shows High risk without a score under a hard override, and Checking without data", () => {
+    renderDashboard();
+    expect(screen.getByTestId("trust-badge-member-bob").textContent).toBe("High risk");
+    expect(screen.getByTestId("trust-overall-member-bob").textContent).toBe("—");
+    expect(screen.getByTestId("trust-badge-member-cara").textContent).toBe("Checking");
+    const cara = within(screen.getByTestId("trust-card-member-cara"));
+    expect(cara.getAllByText("Unavailable").length).toBeGreaterThan(0);
+  });
+
+  it("explains the colours and the overall score", () => {
+    renderDashboard();
+    expect(screen.getByText(/Overall = weighted average of available scores/)).toBeTruthy();
+  });
+});
