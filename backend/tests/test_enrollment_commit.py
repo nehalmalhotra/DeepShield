@@ -384,7 +384,10 @@ def test_inconsistent_prompt_encodings_do_not_commit_profile(monkeypatch):
 
     assert first["ok"] is True
     assert final["ok"] is False
-    assert session["identity_inconsistent"] is True
+    assert final["face_match"] is False
+    # One mismatched step fails only that step; it is retried.
+    assert session["consecutive_face_mismatches"] == 1
+    assert session["dead_reason"] is None
     assert "face_encoding" not in collection.document
 
 
@@ -392,7 +395,8 @@ def test_inconsistent_prompt_encodings_do_not_commit_profile(monkeypatch):
     "embeddings, expected_ok, expected_dead",
     [
         ([[0.0] * 128] * 6, True, False),
-        ([[0.0] * 128] * 3 + [[1.0] * 128] * 3, False, True),
+        # A different face after the hand: the step fails, the session goes on.
+        ([[0.0] * 128] * 3 + [[1.0] * 128] * 3, False, False),
     ],
 )
 def test_occlusion_requires_the_same_face_before_and_after(
@@ -421,9 +425,10 @@ def test_occlusion_requires_the_same_face_before_and_after(
 
     assert result["ok"] is expected_ok
     assert result["session_dead"] is expected_dead
-    if expected_dead:
-        assert result["dead_reason"] == "face_mismatch"
-        assert session["dead_reason"] == "face_mismatch"
+    if not expected_ok:
+        assert result["face_match"] is False
+        assert session["consecutive_face_mismatches"] == 1
+        assert session["dead_reason"] is None
         assert "face_encoding" not in collection.document
         assert "identity_verification" not in collection.document
 

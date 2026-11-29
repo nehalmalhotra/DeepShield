@@ -88,11 +88,24 @@ ENROLL_LOGGER = stderr_logger("deepshield.enrollment")
 
 # Action-prompt reveals and attempts, one line each (same reason as above).
 ACTION_LOGGER = stderr_logger("deepshield.liveness_action")
+# A heartbeat gap longer than this, or this many heartbeats in a row
+# without a face, is a continuity break. A break fails only the step in
+# progress (it is retried with a new action, completed steps are kept); the
+# session ends only once the cumulative no-face + gap time passes
+# ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS.
 CONTINUITY_GAP_MS = 4000
-CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 3
-# dead_reason of an enrollment session whose continuity broke.
+CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 5
+ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS = _positive_float_env(
+    "ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS", 15,
+)
+# Step detail of an attempt failed by a continuity break.
+CONTINUITY_STEP_DETAIL = "continuity_lost"
+# dead_reason of an enrollment session whose continuity broke for good.
 CONTINUITY_DEAD_REASON = "continuity_broken"
 IDENTITY_MAX_DISTANCE = 0.6
+# A face mismatch fails the step; this many mismatched steps in a row
+# (no matched step in between) end the session.
+ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES = 3
 # Head-turn / nod actions: MediaPipe may lose the face at extreme yaw or
 # pitch. Up to this long a face loss inside the action's response window is
 # excused (step frames and heartbeats); identity before vs after the loss is
@@ -217,6 +230,14 @@ def create_session(phone=None, prompt_count=3):
         # that in-flight submission may excuse a heartbeat gap (None: idle).
         "action_verify_started_ms": None,
         "action_verify_gap_cap_ms": None,
+        "action_verify_index": None,
+        # Per step: why the current attempt lost continuity (None: it did
+        # not). Such an attempt can never pass.
+        "step_continuity_lost": [None] * prompt_count,
+        # Cumulative time without a face / in unexcused heartbeat gaps.
+        "continuity_no_face_ms": 0.0,
+        "continuity_gap_ms": 0.0,
+        "consecutive_face_mismatches": 0,
         "action_history": [[] for _ in range(prompt_count)],
         "action_passed": [False] * prompt_count,
         "dead_reason": None,
@@ -525,8 +546,10 @@ def reveal(session_id, index, now_ms=None):
             # never leave the step stuck.
             previous_revealed = _action_list(session, "action_revealed_at", None)[index]
             previous_window = _action_list(session, "action_window_ms", None)[index]
+            lost = _action_list(session, "step_continuity_lost", None)[index]
             if (
-                previous_revealed is not None
+                lost is None
+                and previous_revealed is not None
                 and previous_window is not None
                 and revealed_at
                 <= previous_revealed + previous_window + ACTION_NETWORK_GRACE_MS
@@ -557,6 +580,7 @@ def reveal(session_id, index, now_ms=None):
         _action_list(session, "action_revealed_at", None)[index] = revealed_at
         _action_list(session, "action_window_ms", None)[index] = window_ms
         awaiting[index] = True
+        _action_list(session, "step_continuity_lost", None)[index] = None
         session["prompt_results_by_index"][index] = None
         session["candidate_encodings"][index] = None
         if action == "occlusion" or is_head_movement_prompt(action):
@@ -605,6 +629,7 @@ def begin_action_verify(session, index, attempt_number, received_ms):
         awaiting[index] = False
         revealed_at = session["action_revealed_at"][index]
         window_ms = session["action_window_ms"][index]
+        session["action_verify_index"] = index
         session["action_verify_started_ms"] = float(received_ms)
         session["action_verify_gap_cap_ms"] = min(
             float(window_ms or ACTION_RESPONSE_WINDOW_MS) + ACTION_NETWORK_GRACE_MS,
@@ -629,6 +654,79 @@ def finish_action_attempt(session, index, passed):
 def _clear_submission_in_flight(session):
     session["action_verify_started_ms"] = None
     session["action_verify_gap_cap_ms"] = None
+    session["action_verify_index"] = None
+
+
+def step_continuity_failure(session, index):
+    """Why step `index`'s current attempt lost continuity, or None."""
+    lost = session.get("step_continuity_lost")
+    if not isinstance(lost, list) or not 0 <= index < len(lost):
+        return None
+    return lost[index]
+
+
+def _active_step_indices(session):
+    """Steps with an attempt in progress: revealed and not yet answered, or
+    whose submission is being processed right now."""
+    active = {
+        position for position, waiting in enumerate(
+            session.get("action_awaiting_verify") or []
+        ) if waiting
+    }
+    if session.get("action_verify_index") is not None:
+        active.add(session["action_verify_index"])
+    return sorted(active)
+
+
+def record_step_face_match(session, index, attempt, matched, distance, source):
+    """Count a step's face-identity result and log its distance.
+
+    A mismatch fails only that step; ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
+    mismatched steps in a row end the session (dead_reason=face_mismatch).
+    A matched step resets the count. Returns the session's dead reason.
+    """
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if matched:
+            session["consecutive_face_mismatches"] = 0
+        else:
+            session["consecutive_face_mismatches"] = (
+                session.get("consecutive_face_mismatches", 0) + 1
+            )
+        strikes = session["consecutive_face_mismatches"]
+        ended = (
+            not matched and strikes >= ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
+        )
+        if ended:
+            session["identity_inconsistent"] = True
+            if session.get("dead_reason") is None:
+                session["dead_reason"] = "face_mismatch"
+        dead_reason = session.get("dead_reason")
+    ENROLL_LOGGER.info(
+        "ENROLL_FACE_MATCH session=%s index=%d attempt=%s source=%s result=%s "
+        "distance=%s threshold=%.2f consecutive_mismatches=%d/%d session_ended=%s",
+        gaze_session_tag(session.get("session_id")), index,
+        attempt if attempt is not None else "-", source,
+        "match" if matched else "mismatch",
+        "N/A" if distance is None else f"{distance:.4f}",
+        IDENTITY_MAX_DISTANCE, strikes, ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES,
+        ended,
+    )
+    return dead_reason
+
+
+def identity_reference_distance(session, encoding, exclude_index=None):
+    """Largest distance from `encoding` to the session's identity references:
+    the heartbeat samples and every other step's staged encoding (None when
+    there are none yet)."""
+    references = list(session.get("monitor_encodings", [])) + [
+        staged for position, staged in enumerate(
+            session.get("candidate_encodings", [])
+        )
+        if position != exclude_index and staged is not None
+    ]
+    if not references:
+        return None
+    return max(l2_distance(reference, encoding) for reference in references)
 
 
 def skip_action(session, index):
@@ -650,12 +748,11 @@ def skip_action(session, index):
     return result
 
 
-def _break_continuity(session, reason):
-    """Mark enrollment continuity broken and END the session, logging why
-    once. A broken session can never commit, so offering more step retries
-    on it only burned the user's time: reveal and verify refuse it from now
-    on (session_dead, dead_reason=continuity_broken) and the client offers
-    a fresh session instead."""
+def _end_continuity(session, reason):
+    """Mark enrollment continuity broken for good and END the session,
+    logging why once: reveal and verify refuse it from now on
+    (session_dead, dead_reason=continuity_broken) and the client offers a
+    fresh session instead."""
     if not session.get("continuity_broken"):
         session["continuity_broken_reason"] = reason
         ENROLL_LOGGER.warning(
@@ -667,9 +764,56 @@ def _break_continuity(session, reason):
     kill_enrollment_session(session, CONTINUITY_DEAD_REASON)
 
 
+def continuity_lost_ms(session):
+    return (
+        float(session.get("continuity_no_face_ms") or 0.0)
+        + float(session.get("continuity_gap_ms") or 0.0)
+    )
+
+
+def _check_cumulative_continuity(session, reason):
+    """End the session once the cumulative lost time passes the limit.
+    Returns True when it did."""
+    lost_ms = continuity_lost_ms(session)
+    if lost_ms <= ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS * 1000:
+        return False
+    _end_continuity(
+        session,
+        f"{reason} cumulative_lost_ms={lost_ms:.0f} "
+        f"no_face_ms={session.get('continuity_no_face_ms', 0.0):.0f} "
+        f"gap_ms={session.get('continuity_gap_ms', 0.0):.0f} "
+        f"max_ms={ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS * 1000:.0f}",
+    )
+    return True
+
+
+def _break_step_continuity(session, reason):
+    """A continuity break (no-face streak or heartbeat gap): fail only the
+    step attempt in progress, keep completed steps, and end the session only
+    when the cumulative lost time is over the limit."""
+    if session.get("continuity_broken"):
+        return
+    if _check_cumulative_continuity(session, reason):
+        return
+    with _GAZE_SESSION_CLAIM_LOCK:
+        steps = _active_step_indices(session)
+        lost = _action_list(session, "step_continuity_lost", None)
+        for index in steps:
+            if lost[index] is None:
+                lost[index] = reason
+    ENROLL_LOGGER.warning(
+        "ENROLL_CONTINUITY_STEP_FAIL session=%s reason=%s failed_steps=%s "
+        "cumulative_lost_ms=%.0f max_ms=%.0f; step will be retried",
+        gaze_session_tag(session.get("session_id")), reason,
+        ",".join(str(index) for index in steps) or "none",
+        continuity_lost_ms(session), ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS * 1000,
+    )
+
+
 def mark_continuity_broken(session, reason):
-    """Expose the sticky continuity failure for explicit camera loss."""
-    _break_continuity(session, reason)
+    """Explicit camera loss (the client had no frame to send) ends the
+    session at once."""
+    _end_continuity(session, reason)
 
 
 def kill_enrollment_session(session, reason):
@@ -733,17 +877,20 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
 
     for i, present in enumerate(face_present_flags):
         ts = timestamps[i] if i < len(timestamps) else None
+        previous_ts = session["last_monitor_ts"]
 
-        if ts is not None and session["last_monitor_ts"] is not None:
-            previous_ts = session["last_monitor_ts"]
+        if ts is not None and previous_ts is not None:
             unexcused_gap = _unexcused_gap_ms(session, previous_ts, ts)
             if unexcused_gap > CONTINUITY_GAP_MS:
-                _break_continuity(
+                session["continuity_gap_ms"] = (
+                    session.get("continuity_gap_ms", 0.0) + unexcused_gap
+                )
+                _break_step_continuity(
                     session, f"monitor_gap gap_ms={unexcused_gap:.0f}"
                 )
 
         if ts is not None:
-            session["last_monitor_ts"] = max(ts, session["last_monitor_ts"] or ts)
+            session["last_monitor_ts"] = max(ts, previous_ts or ts)
 
         if present is None:
             pass
@@ -753,11 +900,22 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
             pass
         else:
             consecutive_no_face += 1
+            if ts is not None and previous_ts is not None and ts > previous_ts:
+                # Time since the previous heartbeat, at most one gap's worth
+                # (a longer gap is already counted as gap time above).
+                session["continuity_no_face_ms"] = (
+                    session.get("continuity_no_face_ms", 0.0)
+                    + min(ts - previous_ts, CONTINUITY_GAP_MS)
+                )
+                _check_cumulative_continuity(
+                    session, f"no_face count={consecutive_no_face}"
+                )
 
         if consecutive_no_face >= CONTINUITY_MAX_CONSECUTIVE_NO_FACE:
-            _break_continuity(
+            _break_step_continuity(
                 session, f"consecutive_no_face count={consecutive_no_face}"
             )
+            consecutive_no_face = 0
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
     if session.get("last_monitor_ts") is not None:

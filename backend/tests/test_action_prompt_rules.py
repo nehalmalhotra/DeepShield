@@ -243,23 +243,31 @@ def test_reveal_requires_verification_but_has_no_attempt_cap(enrollment):
 
 
 @pytest.mark.parametrize("test_mode", [False, True])
-def test_a_face_mismatch_on_an_action_step_kills_the_session(
+def test_a_face_mismatch_fails_the_step_and_three_in_a_row_end_the_session(
     monkeypatch, test_mode,
 ):
-    """Even on a step that failed liveness, a different face than the stored
-    one ends the session, in every mode, and nothing is persisted."""
+    """A different face than the stored one fails that step (retried with a
+    new action); only three mismatched steps in a row end the session, in
+    every mode, and nothing is persisted."""
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", test_mode)
     stored = [0.0] * 128
     session_id, session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example", "face_encoding": stored},
-        embeddings=[[1.0] * 128] * 3,
-        liveness=[True],
+        embeddings=[[1.0] * 128] * 6,
+        liveness=[True] * 3,
         prompts=["smile_nod", "slow_smile", "blink_smile"],
     )
     try:
+        for strike in (1, 2):
+            result = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
+            assert result["ok"] is False
+            assert result["face_match"] is False
+            assert result["detail"] == "Face match failed"
+            assert (result["session_dead"], result["dead_reason"]) == (False, None)
+            assert session["consecutive_face_mismatches"] == strike
+
         result = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
-        assert result["ok"] is False
         assert result["face_match"] is False
         assert (result["session_dead"], result["dead_reason"]) == (True, "face_mismatch")
         # Nothing more on this session: not this step, not the others.
@@ -352,3 +360,47 @@ def test_a_skipped_step_counts_as_failed_and_blocks_the_enrollment(enrollment):
     assert not session["profile_committed"]
     assert "face_encoding" not in collection.document
     assert "identity_verification" not in collection.document
+
+
+# ── a continuity break fails only the step in progress ─────────────────────
+
+def test_a_step_that_lost_continuity_fails_even_when_its_frames_pass(enrollment):
+    session_id, session, _ = enrollment(
+        liveness=[True] * 3, prompts=["blink_smile", "smile_nod", "slow_smile"],
+    )
+    first = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
+    assert first["ok"] is True, first
+
+    timing = reveal_for_verify(main, PHONE, session_id, 1, 2)
+    failed_action = session["prompts"][1]
+    # The face is gone for a heartbeat gap while step 1 is being done.
+    sessions.check_monitor_continuity(session, [0, 6000], [True, True])
+    result = _verify(session_id, 1, timing)
+
+    assert result["ok"] is False
+    assert result["detail"] == sessions.CONTINUITY_STEP_DETAIL == "continuity_lost"
+    assert result["continuity_reason"].startswith("monitor_gap")
+    assert result["session_dead"] is False
+    assert session["prompt_results_by_index"][1]["ok"] is False
+    assert session["candidate_encodings"][1] is None
+    # The completed step is kept; the retry is a new action with a clean slate.
+    assert session["action_passed"][0] is True
+    assert session["prompt_results_by_index"][0]["ok"] is True
+    retry = _reveal_raw(session_id, 1)
+    assert retry["attempt"] == 2
+    assert sessions._base_action(retry["prompt"]) != sessions._base_action(failed_action)
+    assert sessions.step_continuity_failure(session, 1) is None
+
+
+def test_a_last_step_that_lost_continuity_never_commits(enrollment):
+    session_id, session, collection = enrollment(
+        liveness=[True], prompts=["blink_smile"],
+    )
+    timing = reveal_for_verify(main, PHONE, session_id, 0, 2)
+    sessions.check_monitor_continuity(session, [0, 100, 200, 300, 400, 500], [False] * 6)
+    result = _verify(session_id, 0, timing)
+
+    assert result["ok"] is False
+    assert result["detail"] == "continuity_lost"
+    assert session["profile_committed"] is False
+    assert "face_encoding" not in collection.document

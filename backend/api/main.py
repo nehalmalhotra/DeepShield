@@ -983,7 +983,8 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
         print(f"GAZE[{index}] baseline=({baseline_x:.4f},{baseline_y:.4f}) "
               f"target=({target_x:.4f},{target_y:.4f}) dx={dx_str} dy={dy_str} "
               f"{mins} tolerance={_GAZE_TOLERANCE_DEFAULT} "
-              f"x_required={detail['x_required']} y_required={detail['y_required']} reason={detail['reason']}")
+              f"x_required={detail['x_required']} y_required={detail['y_required']} "
+              f"outlier_frames={detail.get('outlier_frames', 0)} reason={detail['reason']}")
     else:
         print(f"GAZE[{index}] baseline=N/A (no landmarked frames) "
               f"target=({target_x:.4f},{target_y:.4f}) {mins} "
@@ -1406,6 +1407,43 @@ def _validate_prompt_frame_metadata(
 MONITOR_IDENTITY_SAMPLE_INTERVAL_MS = 5000
 
 
+def _second_face_ratio_env():
+    raw = os.getenv("ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO", "0.5")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError("ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO must be a number") from None
+    if not math.isfinite(value) or not 0 < value <= 1:
+        raise RuntimeError("ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO must be in (0, 1]")
+    return value
+
+
+# Enrollment uses the PRIMARY (largest) face. A second face counts (the
+# step fails as multiple_faces_detected) only when its box is at least this
+# fraction of the primary face's area; anything smaller is a background
+# false detection and is ignored (live: a genuine user alone in the room
+# failed every action on multiple_faces_detected).
+ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO = _second_face_ratio_env()
+
+
+def _enrollment_face(frame):
+    """(primary face landmarks or None, face count as enrollment counts it,
+    second face's area / primary's or None). The count is 2 only for a
+    second face of at least ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO."""
+    landmarks, face_count, ratio = cv_engine.extract_primary_face(frame)
+    if (
+        face_count >= 2
+        and ratio is not None
+        and ratio < ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO
+    ):
+        face_count = 1
+    return landmarks, face_count, ratio
+
+
+def _log_ratio(value):
+    return "-" if value is None else f"{value:.3f}"
+
+
 def _process_monitor_frame(session, frame, timestamp_ms):
     """MediaPipe on the heartbeat frame (face presence for continuity). Every
     MONITOR_IDENTITY_SAMPLE_INTERVAL_MS a single-face frame is also queued for
@@ -1415,7 +1453,8 @@ def _process_monitor_frame(session, frame, timestamp_ms):
     if timestamp_ms is None:
         timestamp_ms = time.time() * 1000
     with _enrollment_stage("monitor.face_mesh"):
-        landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+        landmarks, face_count, second_ratio = _enrollment_face(frame)
+    session["last_monitor_second_face_ratio"] = second_ratio
     face_present = landmarks is not None
     box = (
         cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
@@ -1456,11 +1495,23 @@ def _monitor_identity_sample(session, frame, box):
             )
             return
         with session["behavioral_lock"]:
+            # A sample that does not match the session's references is
+            # dropped (and logged), never stored: one bad heartbeat sample
+            # must not fail every later step. The steps themselves are
+            # identity-checked on their own frames.
+            distance = sessions.identity_reference_distance(session, encoding)
+            if distance is not None and distance >= sessions.IDENTITY_MAX_DISTANCE:
+                sessions.ENROLL_LOGGER.info(
+                    "ENROLL_MONITOR_SAMPLE session=%s status=face_mismatch "
+                    "distance=%.4f threshold=%.2f stored=False",
+                    sessions.gaze_session_tag(session.get("session_id")),
+                    distance, sessions.IDENTITY_MAX_DISTANCE,
+                )
+                return
             monitor_encodings = session.setdefault("monitor_encodings", [])
             if len(monitor_encodings) >= 16:
                 del monitor_encodings[0]
             monitor_encodings.append(encoding)
-            sessions.check_identity_consistency(session)
     except Exception:
         logger.exception("Enrollment monitor identity sample failed.")
     finally:
@@ -1535,13 +1586,17 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
                 )
     state = _monitor_session_state(session)
     sessions.ENROLL_LOGGER.info(
-        "ENROLL_MONITOR session=%s gap_ms=%s faces=%d face_present=%s "
+        "ENROLL_MONITOR session=%s gap_ms=%s faces=%d second_face_ratio=%s "
+        "face_present=%s no_face_streak=%d continuity_lost_ms=%.0f "
         "lock_wait_ms=%.0f processing_ms=%.0f identity_sample=%s "
         "continuity_ok=%s continuity_reason=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         "-" if previous_ts is None else f"{arrived_ms - previous_ts:.0f}",
         face_count,
+        _log_ratio(session.get("last_monitor_second_face_ratio")),
         face_present,
+        session.get("monitor_consecutive_no_face", 0),
+        sessions.continuity_lost_ms(session),
         lock_wait_ms,
         time.time() * 1000 - arrived_ms,
         "queued" if sample_queued else "-",
@@ -1565,6 +1620,14 @@ def _monitor_session_state(session):
         "session_dead": dead_reason is not None,
         "dead_reason": dead_reason,
         "continuity_reason": session.get("continuity_broken_reason"),
+        # Steps whose current attempt lost continuity (they will fail and
+        # be retried with a new action), and the cumulative lost time.
+        "continuity_lost_steps": [
+            index for index, reason in enumerate(
+                session.get("step_continuity_lost") or []
+            ) if reason is not None
+        ],
+        "continuity_lost_ms": sessions.continuity_lost_ms(session),
     }
 
 
@@ -1667,6 +1730,7 @@ def _process_verify_prompt(
     ts_sequence = []
     face_counts = []
     face_boxes = []
+    second_face_ratios = []
     # The session's behavioral lock is held per frame only, around the
     # behavioral bookkeeping: holding it across ~40 MediaPipe calls blocked
     # /enroll/monitor for seconds and broke enrollment continuity.
@@ -1702,7 +1766,8 @@ def _process_verify_prompt(
             with _enrollment_stage(
                 "verify_prompt.face_mesh", frame_index=idx
             ):
-                landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+                landmarks, face_count, second_ratio = _enrollment_face(frame)
+            second_face_ratios.append(second_ratio)
             landmark_frames.append(landmarks)
             hands_sequence.append(
                 cv_engine.extract_hand_landmarks(frame)
@@ -1814,8 +1879,24 @@ def _process_verify_prompt(
     # templates and join checks are comparable. Samples: 3 evenly spaced
     # single-face frames plus both frames around any face-box jump. Runs on
     # the face worker, never under the session lock.
+    seen_ratios = [ratio for ratio in second_face_ratios if ratio is not None]
+    max_second_ratio = max(seen_ratios, default=None)
+    ignored_second_faces = sum(
+        1 for ratio, count in zip(second_face_ratios, face_counts)
+        if ratio is not None and count == 1
+    )
     try:
         if any(count >= 2 for count in face_counts):
+            sessions.ENROLL_LOGGER.info(
+                "ENROLL_MULTIPLE_FACES session=%s index=%d attempt=%s "
+                "frames_with_second_face=%d max_second_face_ratio=%s "
+                "min_ratio=%.2f",
+                sessions.gaze_session_tag(session_id), prompt_index,
+                attempt_number_used,
+                sum(1 for count in face_counts if count >= 2),
+                _log_ratio(max_second_ratio),
+                ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO,
+            )
             raise FaceEncodingError("multiple_faces_detected")
         identity_groups = None
         if prompt == "occlusion" and occlusion_evidence["passed"]:
@@ -1864,11 +1945,13 @@ def _process_verify_prompt(
         sessions.ENROLL_LOGGER.info(
             "ENROLL_FACE_SAMPLES session=%s index=%d attempt=%s frames=%d "
             "single_face_frames=%d frontal_frames=%d excused_face_loss=%d "
+            "ignored_second_faces=%d max_second_face_ratio=%s "
             "sampled=%d face_jumps=%d max_samples=%d dlib_ms=%.0f status=%s",
             sessions.gaze_session_tag(session_id), prompt_index, attempt_number_used,
             len(frames), sum(1 for box in face_boxes if box is not None),
             sum(1 for box, ok in zip(face_boxes, frontal) if box is not None and ok),
-            len(excused_loss), len(samples), face_jumps,
+            len(excused_loss), ignored_second_faces, _log_ratio(max_second_ratio),
+            len(samples), face_jumps,
             IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms, failure or "encoded",
         )
         if failure is not None:
@@ -1886,11 +1969,15 @@ def _process_verify_prompt(
             ]
             if not before_encodings or not after_encodings:
                 raise FaceEncodingError("occlusion_face_identity_unavailable")
-            if any(
-                sessions.l2_distance(before, after) >= sessions.IDENTITY_MAX_DISTANCE
+            occlusion_distance = max(
+                sessions.l2_distance(before, after)
                 for before in before_encodings for after in after_encodings
-            ):
-                sessions.kill_enrollment_session(session, "face_mismatch")
+            )
+            if occlusion_distance >= sessions.IDENTITY_MAX_DISTANCE:
+                sessions.record_step_face_match(
+                    session, prompt_index, attempt_number_used, False,
+                    occlusion_distance, "occlusion_before_after",
+                )
                 sessions.record_prompt_result(
                     session, prompt, False, reaction_ms, prompt_index,
                     attempt_number=attempt_number_used,
@@ -1940,16 +2027,21 @@ def _process_verify_prompt(
                 session, prompt_index, phone,
             )
         distance = sessions.l2_distance(stored, mean_enc)
-        # Any sampled frame that does not match the stored face fails.
-        face_match = bool(
-            distance < sessions.IDENTITY_MAX_DISTANCE
-            and all(
-                sessions.l2_distance(stored, encoding) < sessions.IDENTITY_MAX_DISTANCE
-                for encoding in encodings
-            )
+        # Any sampled frame that does not match the stored face fails, and so
+        # does a face that differs from this session's other steps.
+        worst = max(
+            [distance] + [sessions.l2_distance(stored, encoding) for encoding in encodings]
         )
-        if not face_match:
-            sessions.kill_enrollment_session(session, "face_mismatch")
+        reference_distance = sessions.identity_reference_distance(
+            session, mean_enc, exclude_index=prompt_index,
+        )
+        if reference_distance is not None:
+            worst = max(worst, reference_distance)
+        face_match = bool(worst < sessions.IDENTITY_MAX_DISTANCE)
+        sessions.record_step_face_match(
+            session, prompt_index, attempt_number_used, face_match, worst,
+            "stored_template",
+        )
         final_ok = bool(
             face_match and liveness_ok and not session["identity_inconsistent"]
         )
@@ -1957,10 +2049,6 @@ def _process_verify_prompt(
 
         if final_ok:
             sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
-            sessions.check_identity_consistency(session)
-            if session["identity_inconsistent"]:
-                sessions.kill_enrollment_session(session, "face_mismatch")
-                final_ok = False
 
         sessions.record_prompt_result(
             session, prompt, final_ok, reaction_ms, prompt_index,
@@ -1983,32 +2071,26 @@ def _process_verify_prompt(
         })
 
     else:
-        existing_encodings = list(session.get("monitor_encodings", [])) + [
-            encoding for position, encoding in enumerate(
-                session.get("candidate_encodings", [])
+        # Largest distance to the heartbeat samples and the other steps, and
+        # between this step's own sampled frames (two different faces).
+        distances = [
+            sessions.identity_reference_distance(
+                session, mean_enc, exclude_index=prompt_index,
             )
-            if position != prompt_index and encoding is not None
-        ]
-        identity_consistent = not any(
-            sessions.l2_distance(existing, mean_enc) >= sessions.IDENTITY_MAX_DISTANCE
-            for existing in existing_encodings
-        )
-        if any(
-            sessions.l2_distance(a, b) >= sessions.IDENTITY_MAX_DISTANCE
+        ] + [
+            sessions.l2_distance(a, b)
             for i, a in enumerate(encodings) for b in encodings[i + 1:]
-        ):
-            # Two sampled frames of this step are different faces.
-            identity_consistent = False
-        if not identity_consistent:
-            session["identity_inconsistent"] = True
-            sessions.kill_enrollment_session(session, "face_mismatch")
-        elif liveness_ok:
+        ]
+        distances = [value for value in distances if value is not None]
+        worst = max(distances, default=None)
+        identity_consistent = worst is None or worst < sessions.IDENTITY_MAX_DISTANCE
+        sessions.record_step_face_match(
+            session, prompt_index, attempt_number_used, identity_consistent,
+            worst, "session_references",
+        )
+        if identity_consistent and liveness_ok:
             sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
-            sessions.check_identity_consistency(session)
-            identity_consistent = not session["identity_inconsistent"]
-            if not identity_consistent:
-                sessions.kill_enrollment_session(session, "face_mismatch")
-        identity_consistent = not session["identity_inconsistent"]
+        identity_consistent = identity_consistent and not session["identity_inconsistent"]
         attempt["verification"]["identity_consistency_passed"] = (
             identity_consistent
         )
@@ -2095,6 +2177,11 @@ def _do_verify_prompt(
                 monotonic_timestamps, frame_ids, frame_indices,
                 timing["attempt"],
             )
+        lost = sessions.step_continuity_failure(session, prompt_index)
+        if lost is not None:
+            result = _continuity_lost_result(
+                session, prompt_index, timing["attempt"], lost, result,
+            )
         result.update(_action_attempt_fields(session, prompt_index))
         _log_action_attempt(
             session_id, session, prompt_index, timing["attempt"],
@@ -2106,6 +2193,35 @@ def _do_verify_prompt(
         sessions.finish_action_attempt(
             session, prompt_index, bool(result and result.get("ok")),
         )
+
+
+def _continuity_lost_result(session, prompt_index, attempt_number, reason, result):
+    """The step attempt lost continuity (a no-face streak or heartbeat gap
+    while it was in progress): it fails whatever its frames showed, and is
+    retried with a new action. Completed steps are kept."""
+    with session["behavioral_lock"]:
+        session["candidate_encodings"][prompt_index] = None
+        sessions.record_prompt_result(
+            session, session["prompts"][prompt_index], False, None,
+            prompt_index, attempt_number=attempt_number,
+        )
+    sessions.ENROLL_LOGGER.info(
+        "ENROLL_STEP_CONTINUITY session=%s index=%d attempt=%s reason=%s "
+        "frames_result=%s result=FAIL retry=new_action",
+        sessions.gaze_session_tag(session.get("session_id")), prompt_index,
+        attempt_number, str(reason).replace(" ", "_"),
+        "PASS" if result.get("ok") else "FAIL",
+    )
+    failed = {
+        "ok": False,
+        "detail": sessions.CONTINUITY_STEP_DETAIL,
+        "continuity_reason": reason,
+        "liveness_ok": result.get("liveness_ok", False),
+        "face_match": result.get("face_match", False),
+    }
+    if "session" in result:
+        failed["session"] = result["session"]
+    return failed
 
 
 def _verify_prompt_with_evidence(
@@ -2389,6 +2505,9 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
 
 def _commit_enrollment_face_encoding(session, phone, prompt_index):
     """Persist eligible face identity; build behavior profile only after full checks."""
+    if sessions.step_continuity_failure(session, prompt_index) is not None:
+        # This step's attempt lost continuity: it can never count as passed.
+        return False
     if session.get("commit_blocked") or session.get("dead_reason"):
         # A skipped step (development) or a dead session never commits,
         # not even a development partial enrollment.
@@ -3353,7 +3472,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
         "test_mode=%s x_min=%s y_min=%s y_opposite_max=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
-        "dead_reason=%s",
+        "outlier_frames=%s baseline=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
@@ -3389,6 +3508,11 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         gaze_detail.get("baseline_frames", cv_engine.GAZE_BASELINE_FRAMES),
         gaze_detail.get("minimum_frames", cv_engine.MIN_FRAMES_FOR_GAZE_CHECK),
         gaze_detail.get("closed_eye_frames", "N/A"),
+        gaze_detail.get("outlier_frames", "N/A"),
+        (
+            "({:.4f},{:.4f})".format(*gaze_detail["baseline"])
+            if gaze_detail.get("baseline") else "N/A"
+        ),
         sessions.gaze_session_dead_reason(session) or "-",
     )
 

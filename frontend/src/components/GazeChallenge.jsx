@@ -20,24 +20,33 @@ import { CheckIcon, CloseIcon } from "./icons";
  */
 
 const gazeStyles = `
-  /* Two columns on desktop: camera left, instruction card right. The
-     camera box stays 4:3 (the 640x480 capture) and its WIDTH is capped
-     from the viewport height (--ds-cam-chrome = everything above/below
-     it), so the box is never distorted and the dot overlay below (a plain
-     % of this same box) always lines up with what is on screen. */
-  .gz { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--sp-6);
-        align-items: start; width: 100%; font-family: var(--font-sans); }
-  @media (max-width: 900px) { .gz { grid-template-columns: 1fr; } }
+  /* One centred column, as before the redesign: the camera box is centred
+     on the page and the instruction card (with Ready) sits centred below
+     it. The dots are a % of this box, so each one is a symmetric move away
+     from where the eyes start (the Ready button). The redesign's side
+     panel put Ready ~400px right of the box's centre, so the first
+     (baseline) frames looked right of every dot and a screen-right dot
+     was a move to the LEFT.
+     The box stays 4:3 (the 640x480 capture) and its WIDTH is capped from
+     the viewport height (--ds-cam-chrome = the page around it, --gz-below
+     = the card under it), so it is never distorted and the dot overlay
+     always lines up with what is on screen. */
+  .gz { --gz-below: 132px;
+        display: flex; flex-direction: column; align-items: center; gap: var(--sp-4);
+        width: 100%; font-family: var(--font-sans); }
 
+  /* overflow stays visible so a corner/edge dot (centred ON the box edge)
+     is drawn whole instead of clipped to a quarter; the canvas rounds its
+     own corners. */
   .gz-cam {
-    position: relative; overflow: hidden; width: 100%; aspect-ratio: 4 / 3;
-    max-width: calc((100dvh - var(--ds-cam-chrome, 240px) - var(--banner-offset, 0px)) * 4 / 3);
+    position: relative; overflow: visible; width: 100%; aspect-ratio: 4 / 3;
+    max-width: min(720px, calc((100dvh - var(--ds-cam-chrome, 240px) - var(--gz-below)
+               - var(--banner-offset, 0px)) * 4 / 3));
     min-width: min(320px, 100%);
-    justify-self: center;
     background: #05080c; border: 1px solid var(--ds-border); border-radius: var(--r-lg);
   }
   .gz-cam canvas {
-    width: 100%; height: 100%; display: block;
+    width: 100%; height: 100%; display: block; border-radius: inherit;
     object-fit: cover; transform: scaleX(-1);
   }
   .gz-camlabel {
@@ -51,19 +60,21 @@ const gazeStyles = `
               border: 2px dashed rgba(255,255,255,.28); pointer-events: none; z-index: 2; }
 
   .gz-card {
+    width: 100%; max-width: 520px; text-align: center;
     background: var(--ds-surface); border: 1px solid var(--ds-border);
-    border-radius: var(--r-lg); padding: var(--sp-6);
+    border-radius: var(--r-lg); padding: var(--sp-4) var(--sp-6);
   }
   .gz-label { font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); margin-bottom: var(--sp-2); }
-  .gz-progress { display: flex; gap: 6px; margin-bottom: var(--sp-4); }
+  .gz-progress { display: flex; gap: 6px; max-width: 180px; margin: 0 auto var(--sp-3); }
   .gz-progress span { flex: 1; height: 4px; border-radius: 2px; background: var(--ds-border); }
   .gz-progress span.done { background: var(--ds-success); }
   .gz-progress span.current { background: var(--ds-accent); }
-  .gz-title { font-size: var(--fs-24); font-weight: 600; line-height: 1.25; color: var(--ds-text);
-              letter-spacing: -0.01em; margin-bottom: var(--sp-3); }
-  .gz-instruction { font-size: var(--fs-16); color: var(--ds-muted); line-height: 1.55; margin-bottom: var(--sp-6); }
+  .gz-title { font-size: var(--fs-20); font-weight: 600; line-height: 1.25; color: var(--ds-text);
+              letter-spacing: -0.01em; margin-bottom: var(--sp-1); }
+  .gz-instruction { font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.5; margin-bottom: var(--sp-3); }
   .gz-sub { font-size: var(--fs-14); color: var(--ds-muted); }
-  .gz-wait { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) 0; }
+  .gz-wait { display: flex; align-items: center; justify-content: center; gap: var(--sp-3);
+             min-height: 44px; padding: var(--sp-2) 0; }
 
   .gz-ready, .gz-retry {
     display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2);
@@ -72,20 +83,21 @@ const gazeStyles = `
     font-size: var(--fs-14); font-weight: 500;
     transition: background-color var(--ease), border-color var(--ease);
   }
-  .gz-ready { width: 100%; background: var(--ds-accent); color: #fff; }
+  .gz-ready { min-width: 200px; background: var(--ds-accent); color: #fff; }
   .gz-ready:hover:not(:disabled) { background: var(--ds-accent-hover); }
   .gz-ready:disabled { opacity: .45; cursor: not-allowed; }
   .gz-retry { background: var(--ds-accent); color: #fff; }
   .gz-retry:hover { background: var(--ds-accent-hover); }
 
-  .gz-result { display: flex; align-items: flex-start; gap: var(--sp-3); padding: var(--sp-2) 0; }
+  .gz-result { display: flex; align-items: flex-start; justify-content: center; gap: var(--sp-3);
+               padding: var(--sp-2) 0; text-align: left; }
   .gz-result .gz-icon { flex-shrink: 0; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; }
   .gz-result .gz-icon.ok { background: var(--ds-success-soft); color: var(--ds-success); }
   .gz-result .gz-icon.bad { background: var(--ds-danger-soft); color: var(--ds-danger); }
   .gz-result .gz-msg { font-size: var(--fs-16); font-weight: 500; line-height: 1.4; padding-top: 4px; }
   .gz-result .gz-msg.ok { color: var(--ds-success); }
   .gz-result .gz-msg.bad { color: var(--ds-text); }
-  .gz-actions { margin-top: var(--sp-4); }
+  .gz-actions { margin-top: var(--sp-3); }
 
   .gz-spinner { width: 24px; height: 24px; flex-shrink: 0; border: 3px solid var(--ds-border);
                 border-top-color: var(--ds-accent); border-radius: 50%;

@@ -123,9 +123,15 @@ const ACTION_FAILURE_MESSAGES = {
   capture_timing_required: "The capture was missing timing data.",
   not_revealed: "That action had already been answered.",
   verify_required: "The last action is still open. Wait a few seconds, then try again.",
+  // A no-face streak or heartbeat gap during the step: only this step
+  // fails, and it is retried with a new action.
+  continuity_lost: "We lost your face — let's try that step again.",
   continuity_broken: "Your face was out of view for too long, so this session ended.",
   "Face encoding failed: no_frontal_face": "Face the camera straight on at the start and end of the action.",
-  face_mismatch: "The face did not match the enrolled user. This session has ended.",
+  "Face encoding failed: multiple_faces_detected": "Another face was in view. Make sure only you are in the frame.",
+  "Face match failed": "Your face did not match. Face the camera and try that step again.",
+  "Face match failed after occlusion": "Your face did not match after the hand was removed. Try that step again.",
+  face_mismatch: "The face did not match on three steps in a row, so this session ended.",
   session_dead: "This verification session has ended.",
   skipped: "Skipped (development only) — counted as a failure.",
 };

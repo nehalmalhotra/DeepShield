@@ -158,7 +158,36 @@ def test_first_enrollment_fails_when_sampled_frames_disagree(step):
     labels[10] = "B#10"
     result = _verify(session_id, 0, frame_data=_frames(*labels))
     assert result["ok"] is False
-    assert state["session"]["identity_inconsistent"] is True
+    assert result["face_match"] is False
+    assert state["session"]["consecutive_face_mismatches"] == 1
+    assert state["session"]["dead_reason"] is None
+
+
+def test_a_matched_step_resets_the_mismatch_count(step):
+    make, state = step
+    session_id = make(stored=PEOPLE["A"])
+    missed = _verify(session_id, 0, frame_data=_frames(*(f"B#{n}" for n in range(11))))
+    assert missed["face_match"] is False
+    assert state["session"]["consecutive_face_mismatches"] == 1
+
+    retried = _verify(
+        session_id, 0, attempt_number=2,
+        frame_data=_frames(*(f"A#{n}" for n in range(11))),
+    )
+    assert retried["ok"] is True, retried
+    assert state["session"]["consecutive_face_mismatches"] == 0
+    assert state["session"]["dead_reason"] is None
+
+
+def test_each_face_match_distance_is_logged(step, caplog):
+    make, state = step
+    session_id = make(stored=PEOPLE["A"])
+    _verify(session_id, 0, frame_data=_frames(*(f"B#{n}" for n in range(11))))
+    lines = [r.getMessage() for r in caplog.records if "ENROLL_FACE_MATCH" in r.getMessage()]
+    assert len(lines) == 1
+    assert "result=mismatch" in lines[0]
+    assert "distance=1.1314" in lines[0]           # |B - A| = 0.1 * sqrt(128)
+    assert "consecutive_mismatches=1/3" in lines[0]
 
 
 def test_a_frame_with_several_faces_fails_the_step(step):
@@ -217,7 +246,8 @@ def test_a_different_face_after_a_turn_is_still_caught(step):
     result = _verify(session_id, 0, frame_data=_frames(*labels))
 
     assert result["ok"] is False
-    assert result["dead_reason"] == "face_mismatch"
+    assert result["detail"] == "Face match failed"
+    assert result["dead_reason"] is None       # one mismatch fails the step only
     assert "B#7" in state["dlib"]
 
 
@@ -289,5 +319,88 @@ def test_identity_before_and_after_an_excused_loss_must_match(step):
     result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(4, after_person="B")))
 
     assert result["ok"] is False
-    assert state["session"]["identity_inconsistent"] is True
-    assert result["dead_reason"] == "face_mismatch"
+    assert result["face_match"] is False
+    assert state["session"]["consecutive_face_mismatches"] == 1
+    assert result["dead_reason"] is None
+
+
+# ── primary face: a small background detection is not a second person ─────
+
+def _with_second_face(monkeypatch, ratio_for_label):
+    """Wrap the fixture's MediaPipe stub: labels with a ratio get a second
+    face of that area ratio next to the primary one."""
+    stubbed = main.cv_engine.extract_landmarks_with_face_count
+
+    def primary(frame):
+        landmarks, count = stubbed(frame)
+        ratio = ratio_for_label(frame.label)
+        if landmarks is not None and ratio is not None:
+            return landmarks, 2, ratio
+        return landmarks, count, None
+
+    monkeypatch.setattr(main.cv_engine, "extract_primary_face", primary)
+
+
+def test_a_small_background_face_is_ignored(step, monkeypatch, caplog):
+    make, state = step
+    session_id = make()
+    _with_second_face(monkeypatch, lambda label: 0.18 if "@ghost" in label else None)
+    labels = [f"A#{n}@ghost" if n % 2 else f"A#{n}" for n in range(11)]
+    result = _verify(session_id, 0, frame_data=_frames(*labels))
+
+    assert result["ok"] is True, result
+    line = next(r.getMessage() for r in caplog.records if "ENROLL_FACE_SAMPLES" in r.getMessage())
+    assert "ignored_second_faces=5" in line
+    assert "max_second_face_ratio=0.180" in line
+
+
+def test_a_second_face_half_the_primary_size_fails_the_step(step, monkeypatch, caplog):
+    make, state = step
+    session_id = make()
+    _with_second_face(monkeypatch, lambda label: 0.5 if "@guest" in label else None)
+    labels = [f"A#{n}" for n in range(11)]
+    labels[4] = "A#4@guest"
+    result = _verify(session_id, 0, frame_data=_frames(*labels))
+
+    assert result["ok"] is False
+    assert result["detail"] == "Face encoding failed: multiple_faces_detected"
+    assert state["session"]["dead_reason"] is None
+    line = next(r.getMessage() for r in caplog.records if "ENROLL_MULTIPLE_FACES" in r.getMessage())
+    assert "max_second_face_ratio=0.500" in line
+    assert "min_ratio=0.50" in line
+
+
+def test_extract_primary_face_returns_the_largest_face_and_the_area_ratio(monkeypatch):
+    from types import SimpleNamespace
+
+    def face(cx, size):
+        corners = [(cx - size / 2, 0.5 - size / 2), (cx + size / 2, 0.5 + size / 2)]
+        return SimpleNamespace(landmark=[SimpleNamespace(x=x, y=y, z=0.0) for x, y in corners])
+
+    small, large = face(0.2, 0.1), face(0.6, 0.4)
+    monkeypatch.setattr(
+        cv_engine._face_mesh, "process",
+        lambda _rgb: SimpleNamespace(multi_face_landmarks=[small, large]),
+    )
+    frame = np.zeros((10, 10, 3), np.uint8)
+    landmarks, count, ratio = cv_engine.extract_primary_face(frame)
+
+    assert count == 2
+    assert landmarks[0].x == pytest.approx(0.4)        # the large face
+    assert ratio == pytest.approx((0.1 * 0.1) / (0.4 * 0.4))
+    monkeypatch.setattr(
+        cv_engine._face_mesh, "process",
+        lambda _rgb: SimpleNamespace(multi_face_landmarks=[large]),
+    )
+    assert cv_engine.extract_primary_face(frame)[1:] == (1, None)
+
+
+@pytest.mark.parametrize("ratio, counted", [(0.49, 1), (0.5, 2), (0.9, 2)])
+def test_enrollment_counts_a_second_face_only_from_half_the_primary_area(
+    monkeypatch, ratio, counted,
+):
+    monkeypatch.setattr(
+        main.cv_engine, "extract_primary_face", lambda _frame: ("face", 2, ratio),
+    )
+    assert main._enrollment_face(object()) == ("face", counted, ratio)
+    assert main.ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO == 0.5

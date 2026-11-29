@@ -73,20 +73,42 @@ def test_reveal_nondirectional_prompt_has_null_param():
     assert result["revealed_at"] is not None
 
 
-def test_continuity_flags_large_gap():
-    _, session = _fresh_session()
+def _revealed_session(prompt="blink_smile", now_ms=0):
+    """A one-step session whose step is revealed (an attempt in progress)."""
+    session_id, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = prompt
+    sessions.reveal(session_id, 0, now_ms=now_ms)
+    return session_id, session
+
+
+def _assert_step_failed_not_session(session, reason_prefix):
+    assert (sessions.step_continuity_failure(session, 0) or "").startswith(reason_prefix)
+    assert session["continuity_broken"] is False
+    assert session["dead_reason"] is None
+
+
+def test_a_large_gap_fails_the_step_in_progress_not_the_session():
+    _, session = _revealed_session()
     timestamps = [0, 1000, 6000]  # gap of 5000ms > 4000ms threshold
-    present = [True, True, True]
-    sessions.check_monitor_continuity(session, timestamps, present)
-    assert session["continuity_broken"] is True
+    sessions.check_monitor_continuity(session, timestamps, [True, True, True])
+    _assert_step_failed_not_session(session, "monitor_gap")
+    assert session["continuity_gap_ms"] == 5000
 
 
-def test_continuity_flags_large_gap_between_monitor_heartbeats():
-    _, session = _fresh_session()
+def test_a_large_gap_between_monitor_heartbeats_fails_the_step():
+    _, session = _revealed_session()
     sessions.check_monitor_continuity(session, [0], [True])
     sessions.check_monitor_continuity(session, [4001], [True])
 
-    assert session["continuity_broken"] is True
+    _assert_step_failed_not_session(session, "monitor_gap")
+
+
+def test_a_break_between_steps_fails_no_step_but_counts_the_time():
+    _, session = _fresh_session(prompt_count=1)
+    sessions.check_monitor_continuity(session, [0, 5000], [True, True])
+    assert sessions.step_continuity_failure(session, 0) is None
+    assert session["continuity_gap_ms"] == 5000
+    assert session["dead_reason"] is None
 
 
 def test_occlusion_is_in_the_enrollment_pool_and_can_be_a_retry():
@@ -110,7 +132,7 @@ def test_a_reveal_alone_does_not_excuse_a_heartbeat_gap():
         session, [sessions.CONTINUITY_GAP_MS + 1000], [True],
     )
 
-    assert session["continuity_broken"] is True
+    _assert_step_failed_not_session(session, "monitor_gap")
 
 
 def test_in_flight_step_submission_is_exempt_from_heartbeat_gap():
@@ -149,8 +171,9 @@ def test_in_flight_submission_excuses_at_most_window_plus_grace():
     sessions.check_monitor_continuity(
         session, [500 + cap + sessions.CONTINUITY_GAP_MS + 100], [True],
     )
-    assert session["continuity_broken"] is True
+    # The submission timed out; the step it belonged to lost continuity.
     assert session["action_verify_started_ms"] is None
+    assert session["continuity_gap_ms"] > sessions.CONTINUITY_GAP_MS
 
 
 def test_in_flight_gap_cap_never_exceeds_ten_seconds():
@@ -174,31 +197,40 @@ def test_occlusion_exempts_missing_faces_only_during_its_response_window():
     assert session["continuity_broken"] is False
     assert session["monitor_consecutive_no_face"] == 0
 
-    sessions.check_monitor_continuity(
-        session,
-        [window_end + 100, window_end + 200, window_end + 300],
-        [False, False, False],
-    )
-    assert session["continuity_broken"] is True
-    assert session["continuity_broken_reason"].startswith("consecutive_no_face")
+    after = [window_end + 100 * (n + 1) for n in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE)]
+    sessions.check_monitor_continuity(session, after, [False] * len(after))
+    _assert_step_failed_not_session(session, "consecutive_no_face")
 
 
-def test_continuity_flags_consecutive_no_face():
-    _, session = _fresh_session()
-    timestamps = [0, 100, 200, 300]
-    present = [True, False, False, False]
+def test_the_no_face_streak_is_five_heartbeats():
+    assert sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE == 5
+
+
+def test_consecutive_no_face_fails_the_step_in_progress():
+    _, session = _revealed_session()
+    timestamps = [0, 100, 200, 300, 400, 500]
+    present = [True, False, False, False, False, False]
     sessions.check_monitor_continuity(session, timestamps, present)
-    assert session["continuity_broken"] is True
+    _assert_step_failed_not_session(session, "consecutive_no_face count=5")
+    # The streak starts over, so the retried step gets a clean count.
+    assert session["monitor_consecutive_no_face"] == 0
+
+
+def test_four_faceless_heartbeats_are_not_a_break():
+    _, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0, 1000, 2000, 3000, 4000], [True] + [False] * 4)
+    assert sessions.step_continuity_failure(session, 0) is None
+    assert session["monitor_consecutive_no_face"] == 4
 
 
 def test_continuity_tracks_no_face_streak_across_batches():
-    _, session = _fresh_session()
-    sessions.check_monitor_continuity(session, [0], [False])
-    sessions.check_monitor_continuity(session, [1000], [False])
-    assert session["continuity_broken"] is False
+    _, session = _revealed_session()
+    for ts in (0, 1000, 2000, 3000):
+        sessions.check_monitor_continuity(session, [ts], [False])
+    assert sessions.step_continuity_failure(session, 0) is None
 
-    sessions.check_monitor_continuity(session, [2000], [False])
-    assert session["continuity_broken"] is True
+    sessions.check_monitor_continuity(session, [4000], [False])
+    _assert_step_failed_not_session(session, "consecutive_no_face")
 
 
 def test_continuity_resets_no_face_streak_after_face_returns():
@@ -245,16 +277,67 @@ def test_l2_distance():
     assert sessions.l2_distance([0, 0], [3, 4]) == 5.0
 
 
-def test_a_continuity_break_ends_the_session():
+def test_only_cumulative_lost_time_over_the_limit_ends_the_session():
     _, session = _fresh_session(prompt_count=1)
     session["prompts"][0] = "blink_smile"
-    sessions.check_monitor_continuity(session, [0, 100, 200], [False, False, False])
+    limit_ms = sessions.ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS * 1000
+    assert limit_ms == 15000
+    # Faceless heartbeats one second apart: 15 s of them is still allowed.
+    sessions.check_monitor_continuity(session, [0], [False])
+    for ts in range(1000, 16000, 1000):
+        sessions.check_monitor_continuity(session, [ts], [False])
+    assert session["continuity_no_face_ms"] == 15000
+    assert session["dead_reason"] is None
 
+    sessions.check_monitor_continuity(session, [16000], [False])
     assert session["continuity_broken"] is True
     assert session["dead_reason"] == sessions.CONTINUITY_DEAD_REASON == "continuity_broken"
-    revealed = sessions.reveal(session["session_id"], 0, now_ms=300)
+    assert "cumulative_lost_ms=16000" in session["continuity_broken_reason"]
+    revealed = sessions.reveal(session["session_id"], 0, now_ms=16100)
     assert (revealed["error"], revealed["dead_reason"]) == ("session_dead", "continuity_broken")
-    assert sessions.begin_action_verify(session, 0, 1, received_ms=400) == (None, "session_dead")
+    assert sessions.begin_action_verify(session, 0, 1, received_ms=16200) == (None, "session_dead")
+
+
+def test_gap_time_and_no_face_time_add_up():
+    _, session = _fresh_session(prompt_count=1)
+    sessions.check_monitor_continuity(session, [0, 9000], [True, True])  # 9 s gap
+    assert session["continuity_gap_ms"] == 9000
+    # Then faceless heartbeats a second apart: 6 s more is exactly 15 s,
+    # which is still allowed; one more second ends the session.
+    for ts in range(10000, 16000, 1000):
+        sessions.check_monitor_continuity(session, [ts], [False])
+    assert session["continuity_no_face_ms"] == 6000
+    assert sessions.continuity_lost_ms(session) == 15000
+    assert session["dead_reason"] is None
+    sessions.check_monitor_continuity(session, [16000], [False])
+    assert session["dead_reason"] == "continuity_broken"
+
+
+def test_a_retried_step_starts_with_continuity_cleared():
+    session_id, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0, 5000], [True, True])
+    assert sessions.step_continuity_failure(session, 0) is not None
+    # The lost attempt is abandoned at once (no waiting out its window) and
+    # the retry draws a new action with a clean slate.
+    first = session["prompts"][0]
+    retry = sessions.reveal(session_id, 0, now_ms=5100)
+    assert retry["attempt"] == 2
+    assert sessions._base_action(retry["prompt"]) != sessions._base_action(first)
+    assert sessions.step_continuity_failure(session, 0) is None
+
+
+def test_a_continuity_break_keeps_completed_steps():
+    session_id, session = _fresh_session(prompt_count=2)
+    session["prompts"][:] = ["blink_smile", "smile_nod"]
+    sessions.reveal(session_id, 0, now_ms=0)
+    sessions.begin_action_verify(session, 0, 1, received_ms=500)
+    sessions.finish_action_attempt(session, 0, True)
+    sessions.reveal(session_id, 1, now_ms=1000)
+
+    sessions.check_monitor_continuity(session, [1000, 7000], [True, True])
+    assert session["action_passed"][0] is True
+    assert sessions.step_continuity_failure(session, 0) is None
+    assert sessions.step_continuity_failure(session, 1).startswith("monitor_gap")
 
 
 def test_head_turn_window_excuses_one_faceless_heartbeat_only():
@@ -265,10 +348,10 @@ def test_head_turn_window_excuses_one_faceless_heartbeat_only():
 
     # Inside the window: the first faceless heartbeat is excused, later ones count.
     sessions.check_monitor_continuity(session, [1500, 2500, 3500], [False, False, False])
-    assert session["continuity_broken"] is False
+    assert sessions.step_continuity_failure(session, 0) is None
     assert session["monitor_consecutive_no_face"] == 2
-    sessions.check_monitor_continuity(session, [4500], [False])
-    assert session["continuity_broken"] is True
+    sessions.check_monitor_continuity(session, [4500, 5500, 6500], [False] * 3)
+    _assert_step_failed_not_session(session, "consecutive_no_face")
 
 
 def test_no_face_loss_is_excused_outside_a_head_turn_window():
@@ -276,10 +359,9 @@ def test_no_face_loss_is_excused_outside_a_head_turn_window():
     session["prompts"][0] = "nod_turn_left"
     sessions.reveal(session["session_id"], 0, now_ms=1000)
     window_end = 1000 + sessions.action_response_window_ms("nod_turn_left")
-    sessions.check_monitor_continuity(
-        session, [window_end + 100, window_end + 200, window_end + 300], [False] * 3,
-    )
-    assert session["continuity_broken"] is True
+    after = [window_end + 100 * (n + 1) for n in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE)]
+    sessions.check_monitor_continuity(session, after, [False] * len(after))
+    _assert_step_failed_not_session(session, "consecutive_no_face")
 
 
 def test_non_head_movement_actions_get_no_face_loss_window():

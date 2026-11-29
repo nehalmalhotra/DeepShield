@@ -99,6 +99,44 @@ def _landmarks_with_face_count(face_mesh, rgb):
     )
 
 
+def _landmark_box_area(face_landmarks):
+    """Area of the normalized bounding box around one face's landmarks."""
+    xs = [point.x for point in face_landmarks.landmark]
+    ys = [point.y for point in face_landmarks.landmark]
+    return max(0.0, max(xs) - min(xs)) * max(0.0, max(ys) - min(ys))
+
+
+def extract_primary_face(frame_bgr):
+    """Enrollment face detection: the PRIMARY face plus what else was seen.
+
+    Returns (landmarks of the largest face or None, face count capped at 2,
+    second face's box area / primary face's box area, or None with fewer
+    than two faces). Callers decide how big a second face must be to count:
+    a small false detection in the background is not a second person.
+    """
+    if frame_bgr is None:
+        return None, 0, None
+
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    with _face_mesh_lock:
+        results = _face_mesh.process(rgb)
+    faces = list(results.multi_face_landmarks or [])
+    if not faces:
+        return None, 0, None
+
+    ranked = sorted(faces, key=_landmark_box_area, reverse=True)
+    primary = ranked[0]
+    ratio = None
+    if len(ranked) > 1:
+        primary_area = _landmark_box_area(primary)
+        ratio = (
+            _landmark_box_area(ranked[1]) / primary_area
+            if primary_area > 0 else 1.0
+        )
+    landmarks = [Point(lm.x, lm.y, lm.z) for lm in primary.landmark]
+    return landmarks, min(len(faces), 2), ratio
+
+
 class FaceLandmarkTracker:
     """A private tracking-mode Face Mesh for exactly one video stream.
 
@@ -355,6 +393,13 @@ GAZE_TARGET_AXIS_EPS = _positive_float_env("GAZE_TARGET_AXIS_EPS", 0.5)
 # How many of the leading frames establish the "neutral" baseline gaze.
 GAZE_BASELINE_FRAMES = _positive_int_env("GAZE_BASELINE_FRAMES", 3)
 
+# A frame whose gaze is further than this (on either axis) from the median
+# gaze of the whole capture is a tracking spike, not eye movement: genuine
+# movement stays within ~0.2 of the median (live: two frames at y=-0.52 and
+# -0.75 dragged a mean baseline far enough to fail a genuine attempt with
+# dx=0.02). Such frames are left out of the baseline AND the movement peaks.
+GAZE_OUTLIER_MAX_DEVIATION = _positive_float_env("GAZE_OUTLIER_MAX_DEVIATION", 0.3)
+
 # Need at least this many usable (landmarked, eyes open) frames to evaluate.
 MIN_FRAMES_FOR_GAZE_CHECK = _positive_int_env("MIN_FRAMES_FOR_GAZE_CHECK", 3)
 
@@ -487,9 +532,11 @@ def gaze_check_detail(
     reason (short diagnostic string), closed_eye_frames (left out, see
     GAZE_CLOSED_EYE_SENTINEL) and the thresholds used.
 
-    Closed-eye frames are dropped BEFORE the baseline is taken, so the
-    baseline is the first GAZE_BASELINE_FRAMES open-eye frames, and the
-    MIN_FRAMES_FOR_GAZE_CHECK minimum counts open-eye frames only.
+    Closed-eye frames and outlier frames (further than
+    GAZE_OUTLIER_MAX_DEVIATION from the capture's median gaze) are dropped
+    BEFORE the baseline is taken. The baseline is the per-axis median of the
+    first GAZE_BASELINE_FRAMES remaining frames, and the
+    MIN_FRAMES_FOR_GAZE_CHECK minimum counts those remaining frames only.
     """
     gazes = []
     closed_eye_frames = 0
@@ -509,34 +556,63 @@ def gaze_check_detail(
     return detail
 
 
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def drop_gaze_outliers(gazes, max_deviation=None):
+    """(kept gazes, outlier count): frames further than max_deviation on
+    either axis from the capture's per-axis median gaze are dropped."""
+    if max_deviation is None:
+        max_deviation = GAZE_OUTLIER_MAX_DEVIATION
+    if not gazes:
+        return [], 0
+    median_x = _median([gaze[0] for gaze in gazes])
+    median_y = _median([gaze[1] for gaze in gazes])
+    kept = [
+        gaze for gaze in gazes
+        if abs(gaze[0] - median_x) <= max_deviation
+        and abs(gaze[1] - median_y) <= max_deviation
+    ]
+    return kept, len(gazes) - len(kept)
+
+
 def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance):
-    """gaze_check_detail() on open-eye (gaze_x, gaze_y) estimates."""
+    """gaze_check_detail() on open-eye (gaze_x, gaze_y) estimates.
+
+    Outlier frames (see GAZE_OUTLIER_MAX_DEVIATION) are dropped first; the
+    baseline is then the per-axis MEDIAN of the first GAZE_BASELINE_FRAMES
+    remaining frames, so one stray frame cannot drag it."""
+    gazes, outlier_frames = drop_gaze_outliers(list(gazes))
+    common = {
+        "x_threshold": GAZE_MOVEMENT_MIN_X,
+        "y_threshold": GAZE_MOVEMENT_MIN_Y,
+        "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+        "off_axis_tolerance": tolerance,
+        "axis_epsilon": GAZE_TARGET_AXIS_EPS,
+        "baseline_frames": GAZE_BASELINE_FRAMES,
+        "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK,
+        "outlier_frames": outlier_frames,
+        "outlier_max_deviation": GAZE_OUTLIER_MAX_DEVIATION,
+    }
     if len(gazes) < MIN_FRAMES_FOR_GAZE_CHECK:
         return {"passed": False, "baseline": None, "dx": None, "dy": None,
                 "x_required": None, "y_required": None, "reason": "insufficient_frames",
-                "x_threshold": GAZE_MOVEMENT_MIN_X,
-                "y_threshold": GAZE_MOVEMENT_MIN_Y,
-                "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
-                "off_axis_tolerance": tolerance,
-                "axis_epsilon": GAZE_TARGET_AXIS_EPS,
-                "baseline_frames": GAZE_BASELINE_FRAMES,
-                "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
+                **common}
 
     baseline_n = min(GAZE_BASELINE_FRAMES, len(gazes))
-    baseline_x = sum(g[0] for g in gazes[:baseline_n]) / baseline_n
-    baseline_y = sum(g[1] for g in gazes[:baseline_n]) / baseline_n
+    baseline_x = _median([g[0] for g in gazes[:baseline_n]])
+    baseline_y = _median([g[1] for g in gazes[:baseline_n]])
 
     evaluation_gazes = gazes[baseline_n:] or gazes
     if not evaluation_gazes:
         return {"passed": False, "baseline": (baseline_x, baseline_y), "dx": None, "dy": None,
                 "x_required": None, "y_required": None, "reason": "no_evaluation_frames",
-                "x_threshold": GAZE_MOVEMENT_MIN_X,
-                "y_threshold": GAZE_MOVEMENT_MIN_Y,
-                "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
-                "off_axis_tolerance": tolerance,
-                "axis_epsilon": GAZE_TARGET_AXIS_EPS,
-                "baseline_frames": GAZE_BASELINE_FRAMES,
-                "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
+                **common}
 
     gx_values = [gx for gx, _ in evaluation_gazes]
     gy_values = [gy for _, gy in evaluation_gazes]
@@ -549,13 +625,7 @@ def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance):
             "passed": False, "baseline": (baseline_x, baseline_y),
             "dx": None, "dy": None, "x_required": False, "y_required": False,
             "reason": "unsupported_up_target",
-            "x_threshold": GAZE_MOVEMENT_MIN_X,
-            "y_threshold": GAZE_MOVEMENT_MIN_Y,
-            "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
-            "off_axis_tolerance": tolerance,
-            "axis_epsilon": GAZE_TARGET_AXIS_EPS,
-            "baseline_frames": GAZE_BASELINE_FRAMES,
-            "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK,
+            **common,
         }
 
     if x_required:
@@ -585,13 +655,7 @@ def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance):
 
     return {"passed": passed, "baseline": (baseline_x, baseline_y), "dx": dx, "dy": dy,
             "x_required": x_required, "y_required": y_required, "reason": reason,
-            "x_threshold": GAZE_MOVEMENT_MIN_X,
-            "y_threshold": GAZE_MOVEMENT_MIN_Y,
-            "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
-            "off_axis_tolerance": tolerance,
-            "axis_epsilon": GAZE_TARGET_AXIS_EPS,
-            "baseline_frames": GAZE_BASELINE_FRAMES,
-            "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
+            **common}
 
 
 def check_gaze_at_target(

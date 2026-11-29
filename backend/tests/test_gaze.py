@@ -76,15 +76,16 @@ def test_estimate_gaze_defensive_on_none():
 
 def test_check_gaze_at_target_passes_when_eyes_move_to_target():
     baseline = [_make_landmarks()] * 3
-    # 0.04 -> gaze_x 0.8: a 0.05 offset clamps to exactly 1.0, which is the
-    # closed-eye sentinel (see cv_engine.GAZE_CLOSED_EYE_SENTINEL).
-    toward_target = baseline + [_make_landmarks(iris_offset_x=0.04)] * 5
+    # 0.01 -> gaze_x 0.2, the top of the live range (passes read dx 0.1-0.2).
+    # A jump beyond GAZE_OUTLIER_MAX_DEVIATION from the median is a tracking
+    # spike and is dropped, so synthetic moves must stay realistic.
+    toward_target = baseline + [_make_landmarks(iris_offset_x=0.01)] * 5
     assert cv_engine.check_gaze_at_target(toward_target, target_x=1.0, target_y=0.0) is True
 
 
 def test_check_gaze_at_target_fails_for_wrong_direction():
     baseline = [_make_landmarks()] * 3
-    toward_right = baseline + [_make_landmarks(iris_offset_x=0.04)] * 5
+    toward_right = baseline + [_make_landmarks(iris_offset_x=0.01)] * 5
     assert cv_engine.check_gaze_at_target(toward_right, target_x=-1.0, target_y=0.0) is False
 
 
@@ -384,3 +385,42 @@ def test_gaze_step_fails_if_any_dot_failed():
     sessions.record_gaze_result(session, 0, True)
     sessions.record_gaze_result(session, 1, False)
     assert sessions.gaze_step_passed(session) is False
+
+
+def test_two_outlier_frames_no_longer_skew_the_baseline():
+    """Live: two baseline frames read y=-0.52 and -0.75. A mean baseline
+    (-0.42) made the normal frames read as a downward move and failed a
+    genuine up-right attempt; the median of the remaining frames does not."""
+    gazes = (
+        [(0.0, -0.52), (0.0, -0.75), (0.0, 0.02)]
+        + [(0.02, 0.02)] * 2
+        + [(0.15, -0.05)] * 5
+    )
+    mean_y = sum(y for _x, y in gazes[:3]) / 3
+    assert 0.02 - mean_y > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y    # old: fail
+
+    detail = cv_engine._gaze_check_from_gazes(
+        gazes, 1.0, -1.0, cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
+    )
+    assert detail["outlier_frames"] == 2
+    assert detail["baseline"] == pytest.approx((0.02, 0.02))
+    assert detail["dx"] == pytest.approx(0.13)
+    assert detail["passed"] is True, detail
+
+
+def test_the_baseline_is_the_median_of_its_frames():
+    gazes = [(0.0, 0.0), (0.25, 0.0), (0.01, 0.0)] + [(0.2, 0.0)] * 5
+    detail = cv_engine._gaze_check_from_gazes(
+        gazes, 1.0, 0.0, cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
+    )
+    assert detail["outlier_frames"] == 0
+    assert detail["baseline"][0] == pytest.approx(0.01)   # mean would be 0.0867
+
+
+def test_drop_gaze_outliers_uses_the_capture_median():
+    kept, dropped = cv_engine.drop_gaze_outliers(
+        [(0.0, 0.0), (0.1, 0.05), (0.05, 0.31 + 0.05), (-0.31, 0.0), (0.05, 0.0)],
+    )
+    assert dropped == 2
+    assert kept == [(0.0, 0.0), (0.1, 0.05), (0.05, 0.0)]
+    assert cv_engine.GAZE_OUTLIER_MAX_DEVIATION == 0.3

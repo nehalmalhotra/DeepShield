@@ -182,19 +182,27 @@ def test_heartbeats_log_a_visible_timing_line(monkeypatch, caplog):
     assert sessions.ENROLL_LOGGER.getEffectiveLevel() <= 20
 
 
-def test_a_real_camera_gap_still_breaks_continuity_and_says_why(monkeypatch, caplog):
+def test_a_real_camera_gap_fails_the_step_in_progress_and_says_why(monkeypatch, caplog):
     session_id, session = _session()
     client, headers = _client(monkeypatch)
     try:
         _heartbeat(client, headers, session_id)
+        sessions.reveal(session_id, 0)
         session["last_monitor_ts"] -= sessions.CONTINUITY_GAP_MS + 1000
         flags = _heartbeat(client, headers, session_id)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert flags["continuity_ok"] is False
-    assert session["continuity_broken_reason"].startswith("monitor_gap gap_ms=")
-    assert any("Enrollment continuity broken" in r.getMessage() for r in caplog.records)
+    # Only the step fails; the session goes on.
+    assert flags["continuity_ok"] is True
+    assert flags["session_dead"] is False
+    assert flags["continuity_lost_steps"] == [0]
+    assert flags["continuity_lost_ms"] > sessions.CONTINUITY_GAP_MS
+    assert sessions.step_continuity_failure(session, 0).startswith("monitor_gap gap_ms=")
+    assert any(
+        "ENROLL_CONTINUITY_STEP_FAIL" in r.getMessage() and "failed_steps=0" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_missing_camera_frame_breaks_continuity_immediately(monkeypatch):
@@ -214,17 +222,20 @@ def test_missing_camera_frame_breaks_continuity_immediately(monkeypatch):
     assert session["continuity_broken_reason"] == "monitor_frame_missing"
 
 
-def test_consecutive_missing_faces_still_break_continuity(monkeypatch):
+def test_consecutive_missing_faces_fail_the_step_in_progress(monkeypatch):
     session_id, session = _session()
     client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
     try:
+        sessions.reveal(session_id, 0)
         for _ in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE):
             flags = _heartbeat(client, headers, session_id)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert flags["continuity_ok"] is False
-    assert session["continuity_broken_reason"].startswith("consecutive_no_face")
+    assert flags["continuity_ok"] is True
+    assert flags["session_dead"] is False
+    assert flags["continuity_lost_steps"] == [0]
+    assert sessions.step_continuity_failure(session, 0).startswith("consecutive_no_face count=5")
 
 
 # ── heartbeats never compete with step processing (item 3) ─────────────────
@@ -316,19 +327,22 @@ def test_heartbeats_use_their_own_frame_budget(monkeypatch):
     assert principals == [f"jwt-heartbeat:{PHONE}"]
 
 
-# ── a continuity break ends the session (item 2) ────────────────────────────
+# ── too much lost time in total ends the session ────────────────────────────
 
-def test_a_continuity_break_ends_the_session_and_the_heartbeat_says_so(monkeypatch):
+def test_cumulative_lost_time_ends_the_session_and_the_heartbeat_says_so(monkeypatch):
     session_id, session = _session()
     client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
     try:
-        for _ in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE):
-            flags = _heartbeat(client, headers, session_id)
+        _heartbeat(client, headers, session_id)
+        # 14.5 s already lost; one more faceless second goes over 15 s.
+        session["continuity_gap_ms"] = 14500.0
+        session["last_monitor_ts"] -= 1000
+        flags = _heartbeat(client, headers, session_id)
         reveal = main._do_reveal(session_id, 0, PHONE)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
     assert flags["continuity_ok"] is False
     assert (flags["session_dead"], flags["dead_reason"]) == (True, "continuity_broken")
-    assert flags["continuity_reason"].startswith("consecutive_no_face")
+    assert "cumulative_lost_ms=" in flags["continuity_reason"]
     assert (reveal["error"], reveal["dead_reason"]) == ("session_dead", "continuity_broken")
