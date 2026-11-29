@@ -2644,6 +2644,17 @@ def auth_verify_otp(request: VerifyOtpRequest):
     return _do_verify_otp(request.phone, request.otp)
 
 
+@app.get("/config")
+def public_config():
+    """Non-secret runtime flags the frontend must surface (no auth).
+
+    The frontend shows a TEST MODE banner while liveness_test_mode is on, so
+    nobody records trials with relaxed liveness and unenforced gaze face
+    checks by accident.
+    """
+    return {"liveness_test_mode": bool(liveness_thresholds.LIVENESS_TEST_MODE)}
+
+
 @app.get("/profile")
 def get_profile(payload: dict = Depends(require_auth)):
     user = users_collection.find_one({"phone": payload["phone"]})

@@ -61,3 +61,15 @@ def test_test_mode_is_rejected_outside_development():
 
     assert result.returncode != 0
     assert "only allowed when APP_ENV=development" in result.stderr
+
+
+def test_config_endpoint_reports_liveness_test_mode_without_auth(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import api.main as main
+
+    client = TestClient(main.app)
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
+    assert client.get("/config").json() == {"liveness_test_mode": True}
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
+    assert client.get("/config").json() == {"liveness_test_mode": False}

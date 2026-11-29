@@ -576,6 +576,7 @@ Enrollment monitor and prompt responses echo `X-Request-ID`; the backend logs th
 
 | Method | Path | Auth | Request body | 200 response |
 |---|---|---|---|---|
+| GET | `/config` | none | — | `{"liveness_test_mode": bool}` — the frontend shows a fixed TEST MODE banner while this is true |
 | POST | `/auth/send-otp` | none | `{"phone": str, "name": str}` | `{"ok": true, "dev_otp": str}` (`dev_otp` only when `APP_ENV=development`) |
 | POST | `/auth/verify-otp` | none | `{"phone": str, "otp": str}` | `{"ok": true, "token": str}` |
 | GET | `/enroll/challenge` | JWT | — | `{"session_id": str, "prompts": [{"id": int, "type": str, "instruction": str, "max_duration_ms": int}], "evidence_retention_seconds": int}` — requires an existing authenticated user profile |
