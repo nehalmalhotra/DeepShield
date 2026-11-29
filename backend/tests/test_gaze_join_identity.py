@@ -47,6 +47,7 @@ BOXES = {
     "moved": (0.42, 0.30, 0.82, 0.70),     # centre +24 px = 30% of width
     "grown": (0.275, 0.275, 0.725, 0.725),  # area +26.6%
     "big": (0.25, 0.25, 0.75, 0.75),        # area +56%
+    "turned": (0.30, 0.30, 0.70, 0.70),     # default box, head at yaw -1.05
 }
 _PHONES = count(7300000001)
 
@@ -79,7 +80,13 @@ def _landmarks_for(box_name):
     left, top, right, bottom = BOXES[box_name]
     points = [cv_engine.Point(left, top, 0.0), cv_engine.Point(right, bottom, 0.0)]
     centre = cv_engine.Point((left + right) / 2, (top + bottom) / 2, 0.0)
-    return points + [centre] * 476
+    landmarks = points + [centre] * 476
+    if box_name == "turned":
+        # Cheeks 0.32 apart, nose shifted so landmarkUtils.getYaw = -1.05.
+        landmarks[234] = cv_engine.Point(0.34, 0.5, 0.0)
+        landmarks[454] = cv_engine.Point(0.66, 0.5, 0.0)
+        landmarks[1] = cv_engine.Point(0.5 + 1.05 * 0.32, 0.5, 0.0)
+    return landmarks
 
 
 @pytest.fixture
@@ -788,3 +795,44 @@ def test_evenly_spaced_positions():
     assert main._evenly_spaced(5, 3) == [0, 2, 4]
     assert main._evenly_spaced(10, 3) == [0, 5, 9]
     assert main._evenly_spaced(11, 3) == [0, 5, 10]
+
+
+# ── frontal-only identity samples for gaze and join ─────────────────────────
+
+def test_gaze_step_never_samples_an_extreme_yaw_frame(gaze_env):
+    driver, state = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    # Turned frames would encode as B; they must never reach dlib.
+    frames = ["A#0", "A#1", "B#2@turned", "B#3@turned", "A#4", "A#5"]
+    driver.reveal(phone, session_id, 0)
+    result = driver.verify(phone, session_id, 0, frames)
+
+    assert result["ok"] is True, result
+    assert result["final"] is None
+    assert state["dlib_calls"] and not any("turned" in c for c in state["dlib_calls"])
+
+
+def test_a_gaze_step_with_no_frontal_frame_is_a_retryable_miss(gaze_env):
+    driver, state = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.reveal(phone, session_id, 0)
+    result = driver.verify(phone, session_id, 0, ["A@turned"] * 4)
+
+    assert (result["ok"], result["detail"]) == (False, "no_frontal_face")
+    assert result["final"] is None and result["attempts_remaining"] == 4
+    assert state["dlib_calls"] == []
+
+
+def test_join_frames_are_sampled_frontal_only(gaze_env):
+    driver, state = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    for index in range(2):
+        assert driver.step(phone, session_id, index, "A")["ok"] is True
+    state["dlib_calls"].clear()
+
+    joined = driver.join(phone, session_id, ["A#0", "B#1@turned", "A#2", "A#3"], frames=4)
+    assert joined["ok"] is True, joined
+    assert not any("turned" in call for call in state["dlib_calls"])

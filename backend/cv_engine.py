@@ -13,6 +13,8 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from validators import landmarkUtils
+from validators import thresholds as liveness_thresholds
 from validators.livenessEngine import LivenessEngine
 
 # ── Landmark format — the seam between extract_landmarks() and its two
@@ -353,8 +355,15 @@ GAZE_TARGET_AXIS_EPS = _positive_float_env("GAZE_TARGET_AXIS_EPS", 0.5)
 # How many of the leading frames establish the "neutral" baseline gaze.
 GAZE_BASELINE_FRAMES = _positive_int_env("GAZE_BASELINE_FRAMES", 3)
 
-# Need at least this many usable (landmarked) frames to evaluate at all.
+# Need at least this many usable (landmarked, eyes open) frames to evaluate.
 MIN_FRAMES_FOR_GAZE_CHECK = _positive_int_env("MIN_FRAMES_FOR_GAZE_CHECK", 3)
+
+# A blink collapses the lid gap, and estimate_gaze() then clamps to ±1.0
+# (live: frame 0 of a step read y=-1.0 and dragged the baseline to -0.44).
+# Real eye movement never gets near ±1 (measured |dx| <= ~0.14), so a
+# clamped axis, or a lid gap below the blink threshold, marks a closed-eye
+# frame: it is left out of the baseline AND the movement peaks.
+GAZE_CLOSED_EYE_SENTINEL = 0.999
 
 
 def _eye_gaze(landmarks, iris_idxs, outer_idx, inner_idx, top_idx, bottom_idx):
@@ -402,6 +411,29 @@ def estimate_gaze(landmarks):
     gaze_y = max(-1.0, min(1.0, gaze_y))
 
     return (gaze_x, gaze_y)
+
+
+def eye_lid_gap(landmarks):
+    """Mean vertical lid gap of both eyes: the same signal (and units) as
+    landmarkUtils.getEAR(), which BLINK_EAR_THRESHOLD is calibrated for."""
+    return (
+        abs(landmarks[RIGHT_EYE_TOP][1] - landmarks[RIGHT_EYE_BOTTOM][1])
+        + abs(landmarks[LEFT_EYE_TOP][1] - landmarks[LEFT_EYE_BOTTOM][1])
+    ) / 2.0
+
+
+def is_closed_eye_gaze(landmarks, gaze=None):
+    """True for a frame whose gaze estimate is a blink artifact. Landmarks
+    without the iris points cannot be judged (estimate_gaze reads them as
+    centred) and are never called closed."""
+    if landmarks is None or len(landmarks) < _TOTAL_LANDMARKS_WITH_IRIS:
+        return False
+    gaze_x, gaze_y = gaze if gaze is not None else estimate_gaze(landmarks)
+    return (
+        abs(gaze_x) >= GAZE_CLOSED_EYE_SENTINEL
+        or abs(gaze_y) >= GAZE_CLOSED_EYE_SENTINEL
+        or eye_lid_gap(landmarks) < liveness_thresholds.BLINK_EAR_THRESHOLD
+    )
 
 
 def _peak_axis_displacement(baseline_val, values, sign):
@@ -452,10 +484,34 @@ def gaze_check_detail(
 
     Returns a dict: passed, baseline (x, y) or None, dx, dy (peak
     displacements, or None if never computed), x_required, y_required,
-    reason (short diagnostic string).
+    reason (short diagnostic string), closed_eye_frames (left out, see
+    GAZE_CLOSED_EYE_SENTINEL) and the thresholds used.
+
+    Closed-eye frames are dropped BEFORE the baseline is taken, so the
+    baseline is the first GAZE_BASELINE_FRAMES open-eye frames, and the
+    MIN_FRAMES_FOR_GAZE_CHECK minimum counts open-eye frames only.
     """
-    frames = [lm for lm in landmarks_sequence if lm is not None]
-    if len(frames) < MIN_FRAMES_FOR_GAZE_CHECK:
+    gazes = []
+    closed_eye_frames = 0
+    for landmarks in landmarks_sequence:
+        if landmarks is None:
+            continue
+        gaze = estimate_gaze(landmarks)
+        if is_closed_eye_gaze(landmarks, gaze):
+            closed_eye_frames += 1
+        else:
+            gazes.append(gaze)
+    detail = _gaze_check_from_gazes(gazes, target_x, target_y, tolerance)
+    if detail["reason"] == "insufficient_frames" and closed_eye_frames:
+        detail["reason"] = "insufficient_open_eye_frames"
+    detail["closed_eye_frames"] = closed_eye_frames
+    detail["ear_threshold"] = liveness_thresholds.BLINK_EAR_THRESHOLD
+    return detail
+
+
+def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance):
+    """gaze_check_detail() on open-eye (gaze_x, gaze_y) estimates."""
+    if len(gazes) < MIN_FRAMES_FOR_GAZE_CHECK:
         return {"passed": False, "baseline": None, "dx": None, "dy": None,
                 "x_required": None, "y_required": None, "reason": "insufficient_frames",
                 "x_threshold": GAZE_MOVEMENT_MIN_X,
@@ -465,8 +521,6 @@ def gaze_check_detail(
                 "axis_epsilon": GAZE_TARGET_AXIS_EPS,
                 "baseline_frames": GAZE_BASELINE_FRAMES,
                 "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
-
-    gazes = [estimate_gaze(lm) for lm in frames]
 
     baseline_n = min(GAZE_BASELINE_FRAMES, len(gazes))
     baseline_x = sum(g[0] for g in gazes[:baseline_n]) / baseline_n
@@ -574,6 +628,41 @@ def face_box(landmarks, width, height):
     if right - left < 2 or bottom - top < 2:
         return None
     return top, right, bottom, left
+
+
+# Identity samples (dlib) are only taken from near-frontal frames: a face
+# at extreme yaw encodes far from the same person's frontal template (live:
+# a genuine user's nod_turn_left reached yaw -1.05, the forced samples there
+# read as a different face and killed the session). Units are
+# landmarkUtils.getYaw/getPitch proxies. Live neutral frames sit at
+# |yaw| <= 0.05 and pitch 0.10-0.19 (the pitch proxy is not centred on 0);
+# turn actions pass at |yaw| > 0.08 and peak 0.40-1.05, nods peak ~0.31.
+IDENTITY_MAX_ABS_YAW = _positive_float_env("IDENTITY_MAX_ABS_YAW", 0.25)
+IDENTITY_MAX_ABS_PITCH = _positive_float_env("IDENTITY_MAX_ABS_PITCH", 0.30)
+_POSE_LANDMARKS = (1, 10, 152, 234, 454)
+
+
+def head_pose_proxies(landmarks):
+    """(yaw, pitch) proxies of one face, or None when not computable."""
+    if not landmarks or len(landmarks) <= max(_POSE_LANDMARKS):
+        return None
+    try:
+        return float(landmarkUtils.getYaw(landmarks)), float(landmarkUtils.getPitch(landmarks))
+    except (AttributeError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def is_identity_frontal(landmarks):
+    """Whether a frame's face is frontal enough to be an identity sample.
+    No landmarks: False. Pose not computable (a partial landmark list, never
+    real MediaPipe output, which always has 478 points): True."""
+    if not landmarks:
+        return False
+    pose = head_pose_proxies(landmarks)
+    if pose is None:
+        return True
+    yaw, pitch = pose
+    return abs(yaw) <= IDENTITY_MAX_ABS_YAW and abs(pitch) <= IDENTITY_MAX_ABS_PITCH
 
 
 def face_box_jumps(boxes):

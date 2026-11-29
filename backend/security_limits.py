@@ -82,10 +82,25 @@ class SlidingWindowRateLimiter:
 
 rate_limiter = SlidingWindowRateLimiter()
 _frame_processing_slots = threading.BoundedSemaphore(MAX_CONCURRENT_FRAME_WORK)
+# Enrollment heartbeats (one small frame, MediaPipe only) have their own
+# slots, so they never compete with step processing for the slots above.
+MAX_CONCURRENT_HEARTBEATS = _positive_int("MAX_CONCURRENT_HEARTBEATS", 2)
+_heartbeat_slots = threading.BoundedSemaphore(MAX_CONCURRENT_HEARTBEATS)
 
 
 class FrameProcessingBusy(Exception):
     pass
+
+
+@contextmanager
+def heartbeat_slot():
+    """Yields True with a heartbeat slot held, False when all are busy."""
+    acquired = _heartbeat_slots.acquire(blocking=False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _heartbeat_slots.release()
 
 
 @contextmanager

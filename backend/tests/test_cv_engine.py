@@ -297,7 +297,8 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monke
         call_count["n"] += 1
         # First 3 frames establish the neutral baseline; later frames move
         # the iris toward image-right (matching target_x=1.0).
-        offset = 0.0 if call_count["n"] <= 3 else 0.05
+        # 0.04 -> gaze_x 0.8 (0.05 would clamp to the closed-eye sentinel 1.0).
+        offset = 0.0 if call_count["n"] <= 3 else 0.04
         return _fake_mediapipe_result(_gaze_points(offset_x=offset))
 
     frame_b64 = _tiny_png_b64()

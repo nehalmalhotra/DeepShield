@@ -243,3 +243,60 @@ def test_identity_consistency_needs_at_least_two_encodings():
 
 def test_l2_distance():
     assert sessions.l2_distance([0, 0], [3, 4]) == 5.0
+
+
+def test_a_continuity_break_ends_the_session():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "blink_smile"
+    sessions.check_monitor_continuity(session, [0, 100, 200], [False, False, False])
+
+    assert session["continuity_broken"] is True
+    assert session["dead_reason"] == sessions.CONTINUITY_DEAD_REASON == "continuity_broken"
+    revealed = sessions.reveal(session["session_id"], 0, now_ms=300)
+    assert (revealed["error"], revealed["dead_reason"]) == ("session_dead", "continuity_broken")
+    assert sessions.begin_action_verify(session, 0, 1, received_ms=400) == (None, "session_dead")
+
+
+def test_head_turn_window_excuses_one_faceless_heartbeat_only():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "nod_turn_left"
+    revealed = sessions.reveal(session["session_id"], 0, now_ms=1000)
+    assert sessions.is_head_movement_prompt(revealed["prompt"])
+
+    # Inside the window: the first faceless heartbeat is excused, later ones count.
+    sessions.check_monitor_continuity(session, [1500, 2500, 3500], [False, False, False])
+    assert session["continuity_broken"] is False
+    assert session["monitor_consecutive_no_face"] == 2
+    sessions.check_monitor_continuity(session, [4500], [False])
+    assert session["continuity_broken"] is True
+
+
+def test_no_face_loss_is_excused_outside_a_head_turn_window():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "nod_turn_left"
+    sessions.reveal(session["session_id"], 0, now_ms=1000)
+    window_end = 1000 + sessions.action_response_window_ms("nod_turn_left")
+    sessions.check_monitor_continuity(
+        session, [window_end + 100, window_end + 200, window_end + 300], [False] * 3,
+    )
+    assert session["continuity_broken"] is True
+
+
+def test_non_head_movement_actions_get_no_face_loss_window():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "blink_smile"
+    sessions.reveal(session["session_id"], 0, now_ms=1000)
+    assert session["face_loss_windows"] == []
+    assert not sessions.is_head_movement_prompt("move_closer")
+    assert sessions.is_head_movement_prompt("open_mouth_nod")
+    assert sessions.is_head_movement_prompt("smile_turn_right")
+
+
+def test_an_unprocessed_heartbeat_is_an_arrival_not_a_missing_face():
+    _, session = _fresh_session(prompt_count=1)
+    sessions.check_monitor_continuity(session, [0], [False])
+    sessions.note_unprocessed_heartbeat(session, 3000)
+    sessions.note_unprocessed_heartbeat(session, 6000)
+    assert session["monitor_consecutive_no_face"] == 1
+    assert session["last_monitor_ts"] == 6000
+    assert session["continuity_broken"] is False

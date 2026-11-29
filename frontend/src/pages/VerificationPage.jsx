@@ -177,6 +177,8 @@ const ACTION_FAILURE_MESSAGES = {
   capture_timing_required: "The capture was missing timing data.",
   not_revealed: "That action had already been answered.",
   verify_required: "The last action is still open. Wait a few seconds, then try again.",
+  continuity_broken: "Your face was out of view for too long, so this session ended.",
+  "Face encoding failed: no_frontal_face": "Face the camera straight on at the start and end of the action.",
   face_mismatch: "The face did not match the enrolled user. This session has ended.",
   session_dead: "This verification session has ended.",
   skipped: "Skipped (development only) — counted as a failure.",
@@ -204,6 +206,8 @@ export default function VerificationPage() {
   // param, attempt, response_window_ms}.
   const [currentAction, setCurrentAction] = useState(null);
   const [sessionDead, setSessionDead] = useState(false);
+  // Bumped by "Start over" (ended sessions only) to load a fresh session.
+  const [challengeRound, setChallengeRound] = useState(0);
   const [loading, setLoading] = useState(true);
   const [evidenceRetentionSeconds, setEvidenceRetentionSeconds] = useState(null);
   const [consentGiven, setConsentGiven] = useState(false);
@@ -301,7 +305,7 @@ export default function VerificationPage() {
         setChallengeError("Could not load the enrollment challenge. Please try again.");
       })
       .finally(() => setLoading(false));
-  }, [navigate, token]);
+  }, [navigate, token, challengeRound]);
 
   /* ── Camera + canvas loop (action prompts only — the gaze step runs its
         own camera inside <GazeChallenge>, so only one stream is ever live) ── */
@@ -376,6 +380,17 @@ export default function VerificationPage() {
     };
   }, [stage]);
 
+  // The server has ended this session: stop capturing and heartbeats, and
+  // show why with "Start over" (the only way on from an ended session).
+  const endSession = useCallback((reason) => {
+    clearTimeout(captureEndTimerRef.current);
+    capturingRef.current = false;
+    setMonitoring(false);
+    setSessionDead(true);
+    setLastResult({ ok: false, dead: true, detail: reason });
+    setPhase(current => (current === PHASE.DONE ? current : PHASE.RESULT));
+  }, []);
+
   /* ── Independent server-side monitoring heartbeat (1 frame/sec) ── */
   useEffect(() => {
     if (!monitoring || !sessionId) return;
@@ -421,6 +436,9 @@ export default function VerificationPage() {
               error.requestId = response.headers.get("X-Request-ID") || requestId;
               throw error;
             }
+            // The server ended the session (continuity broke, face mismatch):
+            // stop at once and offer a fresh session instead of more retries.
+            if (data.session_dead) endSession(data.dead_reason || "session_dead");
           })
           .catch(error => {
             console.error("Enrollment monitor upload failed:", {
@@ -437,7 +455,7 @@ export default function VerificationPage() {
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [monitoring, sessionId]);
+  }, [monitoring, sessionId, endSession]);
 
   /* ── "Get ready" countdown, then late reveal, then capture at once ── */
   useEffect(() => {
@@ -672,6 +690,27 @@ export default function VerificationPage() {
       });
   };
 
+  // Ended sessions only (the button is not rendered otherwise): throw the
+  // dead session away and start a new one from consent.
+  const handleStartOver = () => {
+    clearTimeout(captureEndTimerRef.current);
+    capturingRef.current = false;
+    resultsRef.current = [];
+    setResults([]);
+    setIndex(0);
+    setCurrentAction(null);
+    setLastResult(null);
+    setSessionDead(false);
+    setSessionIntegrity(null);
+    setMonitoring(false);
+    setConsentGiven(false);
+    setSessionId(null);
+    setLoading(true);
+    setStage("consent");
+    setPhase(PHASE.INTRO);
+    setChallengeRound(n => n + 1);
+  };
+
   const handleStartVerification = async () => {
     if (!consentGiven || !sessionId) return;
     setConsentBusy(true);
@@ -823,7 +862,8 @@ export default function VerificationPage() {
                     )}
                     {!lastResult.ok && (sessionDead || lastResult.dead ? (
                       <div style={{ marginTop: 12 }}>
-                        <div className="detail">This verification session has ended and cannot be restarted from this step.</div>
+                        <div className="detail">This verification session has ended. Start over to begin a new one.</div>
+                        <button className="retry-btn" onClick={handleStartOver}>Start over</button>
                       </div>
                     ) : (
                       <div style={{ marginTop: 12 }}>

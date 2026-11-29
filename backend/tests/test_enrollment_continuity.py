@@ -225,3 +225,110 @@ def test_consecutive_missing_faces_still_break_continuity(monkeypatch):
 
     assert flags["continuity_ok"] is False
     assert session["continuity_broken_reason"].startswith("consecutive_no_face")
+
+
+# ── heartbeats never compete with step processing (item 3) ─────────────────
+
+def test_heartbeats_have_their_own_slot_while_steps_hold_every_frame_slot(monkeypatch):
+    import security_limits
+
+    session_id, session = _session()
+    client, headers = _client(monkeypatch)
+    # Every step-processing slot is taken (steps in flight).
+    monkeypatch.setattr(security_limits, "_frame_processing_slots", threading.BoundedSemaphore(1))
+    security_limits._frame_processing_slots.acquire()
+    try:
+        flags = _heartbeat(client, headers, session_id)
+    finally:
+        security_limits._frame_processing_slots.release()
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert flags["face_present"] is True
+    assert "skipped" not in flags
+
+
+def test_a_busy_heartbeat_is_an_arrival_never_a_gap_or_a_missing_face(monkeypatch):
+    import security_limits
+
+    session_id, session = _session()
+    client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
+    monkeypatch.setattr(sessions, "CONTINUITY_GAP_MS", 300)
+    try:
+        _heartbeat(client, headers, session_id)          # no face: count 1
+        assert session["monitor_consecutive_no_face"] == 1
+        busy = threading.BoundedSemaphore(1)
+        busy.acquire()
+        monkeypatch.setattr(security_limits, "_heartbeat_slots", busy)
+        # Busy heartbeats keep arriving for longer than the gap limit.
+        for _ in range(4):
+            time.sleep(0.2)
+            result = _heartbeat(client, headers, session_id)
+            assert result["skipped"] == "busy"
+            assert result["face_present"] is None
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert session["continuity_broken"] is False
+    assert session["dead_reason"] is None
+    assert session["monitor_consecutive_no_face"] == 1   # unchanged by busy ones
+
+
+def test_a_rate_limited_heartbeat_still_counts_as_an_arrival(monkeypatch):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch)
+    monkeypatch.setattr(sessions, "CONTINUITY_GAP_MS", 300)
+    real_budget = main._consume_http_frame_budget
+
+    def budget(principal, frames):
+        if principal.startswith("jwt-heartbeat:") and session.get("last_monitor_ts"):
+            raise main.HTTPException(status_code=429, detail="frame_rate_limit_exceeded")
+        return real_budget(principal, frames)
+
+    monkeypatch.setattr(main, "_consume_http_frame_budget", budget)
+    try:
+        _heartbeat(client, headers, session_id)
+        for _ in range(4):
+            time.sleep(0.2)
+            response = client.post(
+                "/enroll/monitor", headers=headers,
+                json={"session_id": session_id, "frame": "frame"},
+            )
+            assert response.status_code == 429
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert session["continuity_broken"] is False
+
+
+def test_heartbeats_use_their_own_frame_budget(monkeypatch):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch)
+    principals = []
+    real_budget = main._consume_http_frame_budget
+    monkeypatch.setattr(
+        main, "_consume_http_frame_budget",
+        lambda principal, frames: (principals.append(principal), real_budget(principal, frames))[1],
+    )
+    try:
+        _heartbeat(client, headers, session_id)
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+    assert principals == [f"jwt-heartbeat:{PHONE}"]
+
+
+# ── a continuity break ends the session (item 2) ────────────────────────────
+
+def test_a_continuity_break_ends_the_session_and_the_heartbeat_says_so(monkeypatch):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
+    try:
+        for _ in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE):
+            flags = _heartbeat(client, headers, session_id)
+        reveal = main._do_reveal(session_id, 0, PHONE)
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert flags["continuity_ok"] is False
+    assert (flags["session_dead"], flags["dead_reason"]) == (True, "continuity_broken")
+    assert flags["continuity_reason"].startswith("consecutive_no_face")
+    assert (reveal["error"], reveal["dead_reason"]) == ("session_dead", "continuity_broken")

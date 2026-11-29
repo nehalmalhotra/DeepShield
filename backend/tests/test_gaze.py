@@ -76,13 +76,15 @@ def test_estimate_gaze_defensive_on_none():
 
 def test_check_gaze_at_target_passes_when_eyes_move_to_target():
     baseline = [_make_landmarks()] * 3
-    toward_target = baseline + [_make_landmarks(iris_offset_x=0.05)] * 5
+    # 0.04 -> gaze_x 0.8: a 0.05 offset clamps to exactly 1.0, which is the
+    # closed-eye sentinel (see cv_engine.GAZE_CLOSED_EYE_SENTINEL).
+    toward_target = baseline + [_make_landmarks(iris_offset_x=0.04)] * 5
     assert cv_engine.check_gaze_at_target(toward_target, target_x=1.0, target_y=0.0) is True
 
 
 def test_check_gaze_at_target_fails_for_wrong_direction():
     baseline = [_make_landmarks()] * 3
-    toward_right = baseline + [_make_landmarks(iris_offset_x=0.05)] * 5
+    toward_right = baseline + [_make_landmarks(iris_offset_x=0.04)] * 5
     assert cv_engine.check_gaze_at_target(toward_right, target_x=-1.0, target_y=0.0) is False
 
 
@@ -109,6 +111,64 @@ def test_upward_corner_target_needs_x_only():
     assert detail["passed"] is True
 
 
+def _closed_eye_landmarks(iris_offset_y=0.0, lid_gap=0.002):
+    """A blink: lids nearly touching, so estimate_gaze clamps y to ±1.0
+    (live session e47dd265, frame 0: gaze y = -1.0)."""
+    lm = list(_make_landmarks(iris_offset_y=iris_offset_y))
+    for top, bottom, x in (
+        (cv_engine.RIGHT_EYE_TOP, cv_engine.RIGHT_EYE_BOTTOM, 0.35),
+        (cv_engine.LEFT_EYE_TOP, cv_engine.LEFT_EYE_BOTTOM, 0.65),
+    ):
+        lm[top] = (x, 0.50 - lid_gap / 2, 0.0)
+        lm[bottom] = (x, 0.50 + lid_gap / 2, 0.0)
+    return lm
+
+
+def test_a_blink_frame_in_the_baseline_does_not_cause_opposite_y_movement():
+    blink = _closed_eye_landmarks(iris_offset_y=-0.01)
+    assert cv_engine.estimate_gaze(blink)[1] == -1.0
+    # A normal look toward the up-left corner (raw x -1): x moves, y stays.
+    open_rest = _make_landmarks(iris_offset_y=-0.003)
+    looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
+    sequence = [blink, open_rest, open_rest, open_rest] + [looking] * 6
+
+    detail = cv_engine.gaze_check_detail(sequence, target_x=-1.0, target_y=-1.0)
+
+    assert detail["closed_eye_frames"] == 1
+    assert detail["baseline"][1] == pytest.approx(-0.15)
+    assert detail["reason"] == "pass", detail
+    assert detail["passed"] is True
+
+
+def test_a_counted_blink_would_have_read_as_opposite_movement():
+    """Documents the live failure the exclusion fixes: with the -1.0 frame
+    in the baseline, the normal frames read as a downward move."""
+    open_rest = _make_landmarks(iris_offset_y=-0.003)
+    looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
+    polluted_baseline_y = (-1.0 + -0.15 + -0.15) / 3
+    peak_down = -0.15 - polluted_baseline_y
+    assert peak_down > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y
+    assert cv_engine.gaze_check_detail(
+        [open_rest] * 3 + [looking] * 6, target_x=-1.0, target_y=-1.0,
+    )["passed"] is True
+
+
+def test_low_lid_gap_frames_are_excluded_even_without_a_clamped_gaze():
+    squint = _closed_eye_landmarks(lid_gap=0.01)          # below BLINK_EAR_THRESHOLD
+    assert abs(cv_engine.estimate_gaze(squint)[1]) < 0.999
+    assert cv_engine.is_closed_eye_gaze(squint) is True
+    assert cv_engine.is_closed_eye_gaze(_make_landmarks()) is False
+
+
+def test_minimum_frames_count_open_eye_frames_only():
+    blink = _closed_eye_landmarks()
+    sequence = [_make_landmarks(), _make_landmarks()] + [blink] * 6
+    detail = cv_engine.gaze_check_detail(sequence, target_x=1.0, target_y=0.0)
+    assert detail["passed"] is False
+    assert detail["reason"] == "insufficient_open_eye_frames"
+    assert detail["closed_eye_frames"] == 6
+
+
 def test_gaze_target_pool_never_contains_pure_up_target():
     assert (0.0, -1.0) not in sessions.GAZE_TARGET_POOL
 
@@ -116,7 +176,7 @@ def test_gaze_target_pool_never_contains_pure_up_target():
 def test_check_gaze_at_target_fails_for_fixed_stare():
     # Never moves from an already-near-target position — must fail, since
     # a replay/fixed stare shouldn't be able to pass every target.
-    fixed_stare = [_make_landmarks(iris_offset_x=0.05)] * 8
+    fixed_stare = [_make_landmarks(iris_offset_x=0.04)] * 8
     assert cv_engine.check_gaze_at_target(fixed_stare, target_x=1.0, target_y=0.0) is False
 
 

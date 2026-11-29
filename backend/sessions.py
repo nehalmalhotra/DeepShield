@@ -90,7 +90,21 @@ ENROLL_LOGGER = stderr_logger("deepshield.enrollment")
 ACTION_LOGGER = stderr_logger("deepshield.liveness_action")
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 3
+# dead_reason of an enrollment session whose continuity broke.
+CONTINUITY_DEAD_REASON = "continuity_broken"
 IDENTITY_MAX_DISTANCE = 0.6
+# Head-turn / nod actions: MediaPipe may lose the face at extreme yaw or
+# pitch. Up to this long a face loss inside the action's response window is
+# excused (step frames and heartbeats); identity before vs after the loss is
+# still checked. Heartbeats arrive about once a second.
+HEAD_MOVE_FACE_LOSS_MAX_MS = _positive_float_env("HEAD_MOVE_FACE_LOSS_MAX_MS", 1000)
+HEAD_MOVE_MONITOR_NO_FACE_ALLOWANCE = max(1, int(HEAD_MOVE_FACE_LOSS_MAX_MS // 1000))
+
+
+def is_head_movement_prompt(prompt_key):
+    """Actions that turn or nod the head (any part of a compound action)."""
+    tokens = str(prompt_key or "").split("_")
+    return "turn" in tokens or "nod" in tokens
 
 PROMPTS = [
     # Sequential
@@ -211,9 +225,9 @@ def create_session(phone=None, prompt_count=3):
         "commit_blocked": None,
         "last_monitor_ts": None,
         "monitor_consecutive_no_face": 0,
-        # Response windows of revealed occlusion actions: only inside one of
-        # these may a heartbeat without a face be excused.
-        "occlusion_windows": [],
+        # Response windows of revealed occlusion / head-turn / nod actions:
+        # only inside one may a heartbeat without a face be excused.
+        "face_loss_windows": [],
         "continuity_broken": False,
         "identity_inconsistent": False,
         "profile_committed": False,
@@ -545,11 +559,17 @@ def reveal(session_id, index, now_ms=None):
         awaiting[index] = True
         session["prompt_results_by_index"][index] = None
         session["candidate_encodings"][index] = None
-        if action == "occlusion":
-            # The hand hides the face only inside this action's own window.
-            session.setdefault("occlusion_windows", []).append(
-                (revealed_at, revealed_at + window_ms)
-            )
+        if action == "occlusion" or is_head_movement_prompt(action):
+            # The face may disappear only inside this action's own window:
+            # under the hand (occlusion), or briefly at extreme yaw/pitch.
+            session.setdefault("face_loss_windows", []).append({
+                "start": revealed_at,
+                "end": revealed_at + window_ms,
+                "allowance": (
+                    None if action == "occlusion"
+                    else HEAD_MOVE_MONITOR_NO_FACE_ALLOWANCE
+                ),
+            })
         attempt = attempts[index]
 
     ACTION_LOGGER.info(
@@ -631,15 +651,20 @@ def skip_action(session, index):
 
 
 def _break_continuity(session, reason):
-    """Mark enrollment continuity broken (sticky) and log why, once."""
+    """Mark enrollment continuity broken and END the session, logging why
+    once. A broken session can never commit, so offering more step retries
+    on it only burned the user's time: reveal and verify refuse it from now
+    on (session_dead, dead_reason=continuity_broken) and the client offers
+    a fresh session instead."""
     if not session.get("continuity_broken"):
         session["continuity_broken_reason"] = reason
         ENROLL_LOGGER.warning(
-            "Enrollment continuity broken session=%s reason=%s",
+            "Enrollment continuity broken session=%s reason=%s; session ended",
             gaze_session_tag(session.get("session_id")),
             reason,
         )
     session["continuity_broken"] = True
+    kill_enrollment_session(session, CONTINUITY_DEAD_REASON)
 
 
 def mark_continuity_broken(session, reason):
@@ -676,19 +701,33 @@ def _unexcused_gap_ms(session, start_ms, end_ms):
     return gap - max(0.0, excused_end - excused_start)
 
 
-def _monitor_is_occlusion_exempt(session, timestamp_ms):
-    """True inside a revealed occlusion action's own response window."""
-    return any(
-        start <= timestamp_ms <= end
-        for start, end in session.get("occlusion_windows", [])
-    )
+def _excuse_missing_face(session, timestamp_ms):
+    """Whether a heartbeat without a face at `timestamp_ms` is excused.
+
+    Only inside a revealed action's own response window: an occlusion
+    window excuses any number (the hand covers the face), a head-turn/nod
+    window at most its `allowance` heartbeats (MediaPipe briefly loses a
+    face at extreme yaw; ~1 s at one heartbeat per second).
+    """
+    for window in session.get("face_loss_windows", []):
+        if not window["start"] <= timestamp_ms <= window["end"]:
+            continue
+        if window["allowance"] is None:
+            return True
+        if window["allowance"] > 0:
+            window["allowance"] -= 1
+            return True
+    return False
 
 
 def check_monitor_continuity(session, timestamps, face_present_flags):
     """Update session continuity flag from a batch of monitor frames.
 
     timestamps: list of ms (float) or None, one per monitor frame.
-    face_present_flags: list of bool, one per monitor frame (landmarks found).
+    face_present_flags: one per monitor frame: True/False (landmarks found
+    or not), or None for a heartbeat that ARRIVED but was not processed
+    (server busy / rate limited): it proves the client is still sending, so
+    it counts against the gap, but says nothing about the face.
     """
     consecutive_no_face = session.setdefault("monitor_consecutive_no_face", 0)
 
@@ -704,11 +743,13 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
                 )
 
         if ts is not None:
-            session["last_monitor_ts"] = ts
+            session["last_monitor_ts"] = max(ts, session["last_monitor_ts"] or ts)
 
-        if present:
+        if present is None:
+            pass
+        elif present:
             consecutive_no_face = 0
-        elif ts is not None and _monitor_is_occlusion_exempt(session, ts):
+        elif ts is not None and _excuse_missing_face(session, ts):
             pass
         else:
             consecutive_no_face += 1
@@ -720,10 +761,16 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
     if session.get("last_monitor_ts") is not None:
-        session["occlusion_windows"] = [
-            window for window in session.get("occlusion_windows", [])
-            if window[1] > session["last_monitor_ts"]
+        session["face_loss_windows"] = [
+            window for window in session.get("face_loss_windows", [])
+            if window["end"] > session["last_monitor_ts"]
         ]
+
+
+def note_unprocessed_heartbeat(session, timestamp_ms):
+    """A heartbeat the server did not process (busy, rate limited): an
+    arrival for the gap check, never a missing face."""
+    check_monitor_continuity(session, [timestamp_ms], [None])
 
 
 def l2_distance(a, b):

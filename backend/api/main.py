@@ -92,6 +92,7 @@ from security_limits import (
     RateLimitExceeded,
     RequestBodyLimitMiddleware,
     frame_processing_slot,
+    heartbeat_slot,
     rate_limiter,
     run_bounded_frame_work,
 )
@@ -153,9 +154,19 @@ app = FastAPI()
 app.add_middleware(RequestBodyLimitMiddleware)
 
 
+@app.on_event("startup")
+def start_dlib_encoder_process():
+    ml_signals.warm_up()
+
+
 @app.on_event("shutdown")
 async def close_livekit_monitoring():
     await livekit_monitoring.livekit_monitoring.close()
+
+
+@app.on_event("shutdown")
+def stop_dlib_encoder_process():
+    ml_signals.shutdown()
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 allowed_origins = [
@@ -1414,6 +1425,7 @@ def _process_monitor_frame(session, frame, timestamp_ms):
     sample_queued = False
     if (
         box is not None
+        and cv_engine.is_identity_frontal(landmarks)
         and not session.get("monitor_identity_pending")
         and (
             last_encoding_ts is None
@@ -1483,24 +1495,49 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
             sessions.mark_continuity_broken(session, "monitor_frame_missing")
         raise HTTPException(status_code=400, detail="monitor_frame_missing")
 
-    with _enrollment_stage("monitor.frame_decode"):
-        frame = _decode_frame(frame_data)
-    if frame is None:
-        raise HTTPException(status_code=400, detail="invalid_frame")
+    # Heartbeats have their own frame budget and their own processing slots,
+    # so step uploads never starve them. A heartbeat the server cannot
+    # process right now still ARRIVED: it counts against the gap, never as
+    # a missing face (sessions.note_unprocessed_heartbeat).
+    try:
+        _consume_http_frame_budget(f"jwt-heartbeat:{phone}", 1)
+    except HTTPException:
+        with session["behavioral_lock"]:
+            sessions.note_unprocessed_heartbeat(session, arrived_ms)
+        _log_monitor_skip(session_id, session, arrived_ms, "rate_limited")
+        raise
 
-    previous_ts = session.get("last_monitor_ts")
-    lock_started = time.perf_counter()
-    with session["behavioral_lock"]:
-        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
-        with _enrollment_stage("monitor.frame_processing"):
-            face_present, face_count, sample_queued = _process_monitor_frame(
-                session, frame, arrived_ms
-            )
-    flags = sessions.session_flags(session)
+    with heartbeat_slot() as acquired:
+        if not acquired:
+            previous_ts = session.get("last_monitor_ts")
+            with session["behavioral_lock"]:
+                sessions.note_unprocessed_heartbeat(session, arrived_ms)
+            _log_monitor_skip(session_id, session, arrived_ms, "busy", previous_ts)
+            return {
+                "ok": True,
+                "skipped": "busy",
+                "face_present": None,
+                **_monitor_session_state(session),
+            }
+
+        with _enrollment_stage("monitor.frame_decode"):
+            frame = _decode_frame(frame_data)
+        if frame is None:
+            raise HTTPException(status_code=400, detail="invalid_frame")
+
+        previous_ts = session.get("last_monitor_ts")
+        lock_started = time.perf_counter()
+        with session["behavioral_lock"]:
+            lock_wait_ms = (time.perf_counter() - lock_started) * 1000
+            with _enrollment_stage("monitor.frame_processing"):
+                face_present, face_count, sample_queued = _process_monitor_frame(
+                    session, frame, arrived_ms
+                )
+    state = _monitor_session_state(session)
     sessions.ENROLL_LOGGER.info(
         "ENROLL_MONITOR session=%s gap_ms=%s faces=%d face_present=%s "
         "lock_wait_ms=%.0f processing_ms=%.0f identity_sample=%s "
-        "continuity_ok=%s continuity_reason=%s",
+        "continuity_ok=%s continuity_reason=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         "-" if previous_ts is None else f"{arrived_ms - previous_ts:.0f}",
         face_count,
@@ -1508,14 +1545,39 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
         lock_wait_ms,
         time.time() * 1000 - arrived_ms,
         "queued" if sample_queued else "-",
-        flags["continuity_ok"],
+        state["continuity_ok"],
         session.get("continuity_broken_reason") or "-",
+        state["dead_reason"] or "-",
     )
     return {
         "ok": True,
         "face_present": face_present,
-        **flags,
+        **state,
     }
+
+
+def _monitor_session_state(session):
+    """Continuity flags plus whether the session has ended (and why), so
+    the client can stop and offer a fresh session at once."""
+    dead_reason = session.get("dead_reason")
+    return {
+        **sessions.session_flags(session),
+        "session_dead": dead_reason is not None,
+        "dead_reason": dead_reason,
+        "continuity_reason": session.get("continuity_broken_reason"),
+    }
+
+
+def _log_monitor_skip(session_id, session, arrived_ms, reason, previous_ts=None):
+    sessions.ENROLL_LOGGER.info(
+        "ENROLL_MONITOR session=%s gap_ms=%s skipped=%s counted_as=arrival_only "
+        "continuity_ok=%s dead_reason=%s",
+        sessions.gaze_session_tag(session_id),
+        "-" if previous_ts is None else f"{arrived_ms - previous_ts:.0f}",
+        reason,
+        sessions.session_flags(session)["continuity_ok"],
+        session.get("dead_reason") or "-",
+    )
 
 
 def _process_verify_prompt(
@@ -1691,6 +1753,22 @@ def _process_verify_prompt(
                 ):
                     _process_monitor_frame(session, frame, ts)
 
+    frontal = _frontal_flags(landmark_frames)
+    frame_times = (
+        list(monotonic_timestamps)
+        if monotonic_timestamps is not None and len(monotonic_timestamps) == len(face_counts)
+        else [
+            timestamps[idx] if idx < len(timestamps) else idx * 150
+            for idx in range(len(face_counts))
+        ]
+    )
+    # Head-turn / nod: a brief MediaPipe face loss at extreme pose is part of
+    # doing the action. It is excused from the coverage rule, and identity is
+    # then checked on the nearest frontal frames on both sides of the loss.
+    excused_loss, face_loss_breaks = _excused_face_loss(
+        prompt, face_counts, frame_times,
+    )
+
     occlusion_evidence = None
     if prompt == "occlusion":
         occlusion_evidence = EnrollmentOcclusionEvaluator(
@@ -1707,9 +1785,10 @@ def _process_verify_prompt(
             liveness_ok = cv_engine.validate_prompt(
                 prompt, landmarks_sequence, ts_sequence
             )
+        counted = len(face_counts) - len(excused_loss)
         single_face_fraction = (
-            sum(face_count == 1 for face_count in face_counts) / len(face_counts)
-            if face_counts else 0.0
+            sum(face_count == 1 for face_count in face_counts) / counted
+            if counted > 0 else 0.0
         )
         if single_face_fraction < ENROLLMENT_MIN_SINGLE_FACE_FRACTION:
             liveness_ok = False
@@ -1742,11 +1821,11 @@ def _process_verify_prompt(
         if prompt == "occlusion" and occlusion_evidence["passed"]:
             before_positions = [
                 position for position in occlusion_evidence["before_indices"]
-                if face_boxes[position] is not None
+                if face_boxes[position] is not None and frontal[position]
             ]
             after_positions = [
                 position for position in occlusion_evidence["after_indices"]
-                if face_boxes[position] is not None
+                if face_boxes[position] is not None and frontal[position]
             ]
             before_positions = [
                 before_positions[position]
@@ -1766,9 +1845,13 @@ def _process_verify_prompt(
         else:
             positions, face_jumps = _face_sample_positions(
                 face_boxes, ENROLLMENT_IDENTITY_SAMPLE_FRAMES,
+                frontal=frontal, breaks=face_loss_breaks,
             )
         if not positions:
-            raise FaceEncodingError("no_face_detected")
+            raise FaceEncodingError(
+                "no_frontal_face" if any(box is not None for box in face_boxes)
+                else "no_face_detected"
+            )
         samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
         dlib_started = time.perf_counter()
         with _enrollment_stage(
@@ -1780,10 +1863,13 @@ def _process_verify_prompt(
         encodings = [encoding for _p, encoding, _error in encoded if encoding is not None]
         sessions.ENROLL_LOGGER.info(
             "ENROLL_FACE_SAMPLES session=%s index=%d attempt=%s frames=%d "
-            "single_face_frames=%d sampled=%d face_jumps=%d dlib_ms=%.0f status=%s",
+            "single_face_frames=%d frontal_frames=%d excused_face_loss=%d "
+            "sampled=%d face_jumps=%d max_samples=%d dlib_ms=%.0f status=%s",
             sessions.gaze_session_tag(session_id), prompt_index, attempt_number_used,
             len(frames), sum(1 for box in face_boxes if box is not None),
-            len(samples), face_jumps, dlib_ms, failure or "encoded",
+            sum(1 for box, ok in zip(face_boxes, frontal) if box is not None and ok),
+            len(excused_loss), len(samples), face_jumps,
+            IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms, failure or "encoded",
         )
         if failure is not None:
             raise FaceEncodingError(failure)
@@ -2583,6 +2669,7 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     # then encodes JOIN_IDENTITY_SAMPLE_FRAMES evenly spaced ones (plus both
     # sides of any face-box jump) at their MediaPipe boxes.
     face_boxes = []
+    frontal = []
     for frame in decoded_frames:
         landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
         if face_count >= 2:
@@ -2594,8 +2681,14 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         if box is None:
             return {"ok": False, "detail": "no_face_detected"}
         face_boxes.append(box)
+        frontal.append(cv_engine.is_identity_frontal(landmarks))
 
-    positions, _jumps = _face_sample_positions(face_boxes, JOIN_IDENTITY_SAMPLE_FRAMES)
+    positions, _jumps = _face_sample_positions(
+        face_boxes, JOIN_IDENTITY_SAMPLE_FRAMES, frontal=frontal,
+    )
+    if not positions:
+        _log_join_verify(gaze_session_id, False, "no_frontal_face")
+        return {"ok": False, "detail": "no_frontal_face"}
     join_encodings = []
     for position in positions:
         try:
@@ -2808,6 +2901,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     decoded_frames = []
     face_counts = []
     face_boxes = []
+    frontal = []
     for i, dataurl in enumerate(frames):
         frame = _decode_frame(dataurl)
         if frame is None:
@@ -2825,6 +2919,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
             cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
             if face_count == 1 else None
         )
+        frontal.append(cv_engine.is_identity_frontal(landmarks))
         if landmarks is not None:
             landmarks_sequence.append(landmarks)
 
@@ -2834,8 +2929,16 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) landmarks=None")
             else:
                 gx, gy = cv_engine.estimate_gaze(landmarks)
+                closed = cv_engine.is_closed_eye_gaze(landmarks, (gx, gy))
+                lid = (
+                    cv_engine.eye_lid_gap(landmarks)
+                    if len(landmarks) >= 478 else float("nan")
+                )
+                pose = cv_engine.head_pose_proxies(landmarks) or (float("nan"),) * 2
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) "
-                      f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f})")
+                      f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f}) "
+                      f"lid_gap={lid:.4f} closed_eye={closed} "
+                      f"yaw={pose[0]:.3f} pitch={pose[1]:.3f}")
     decoded_count = len(decoded_frames)
 
     gaze_detail = cv_engine.gaze_check_detail(landmarks_sequence, target_x, target_y)
@@ -2845,7 +2948,9 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
                                  target_x, target_y, gaze_detail)
 
-    check = _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phone)
+    check = _gaze_step_face_check(
+        session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
+    )
 
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
     # thresholds, never face matching. The MediaPipe face rules decide this
@@ -2958,18 +3063,78 @@ def _evenly_spaced(count, samples):
     })
 
 
-def _face_sample_positions(face_boxes, samples):
-    """Frames dlib must encode: `samples` evenly spaced frames among those
-    with a single-face box, plus both frames around every box jump."""
-    boxed = [position for position, box in enumerate(face_boxes) if box is not None]
-    positions = {boxed[i] for i in _evenly_spaced(len(boxed), samples)}
+# Upper bound on dlib samples per step (regular + jump/face-loss brackets):
+# at ~1-3 s per encode one step once took 24 s for 10 samples.
+IDENTITY_MAX_SAMPLES_PER_STEP = max(
+    1, int(os.getenv("IDENTITY_MAX_SAMPLES_PER_STEP", "6")),
+)
+
+
+def _face_sample_positions(face_boxes, samples, frontal=None, breaks=()):
+    """Frames dlib must encode, all single-face AND near-frontal
+    (`frontal[i]`, see cv_engine.is_identity_frontal; None = all frontal):
+
+    - `samples` evenly spaced frontal frames, then
+    - for every face-box jump and every excused face loss in `breaks` (a
+      (before, after) frame pair), the NEAREST frontal frame on each side,
+      never the extreme frames themselves, so the same face must be on both
+      sides of a jump or a loss,
+
+    at most IDENTITY_MAX_SAMPLES_PER_STEP in all (regular samples first).
+    Returns (positions, jump_count)."""
+    usable = [
+        position for position, box in enumerate(face_boxes)
+        if box is not None and (frontal is None or frontal[position])
+    ]
+    cap = IDENTITY_MAX_SAMPLES_PER_STEP
+    chosen = [usable[i] for i in _evenly_spaced(len(usable), min(samples, cap))]
     jumps = cv_engine.face_box_jumps(face_boxes)
-    for before, after in jumps:
-        positions.update((before, after))
-    return sorted(positions), len(jumps)
+    for before, after in [*jumps, *breaks]:
+        sides = (
+            max((p for p in usable if p <= before), default=None),
+            min((p for p in usable if p >= after), default=None),
+        )
+        for position in sides:
+            if position is not None and position not in chosen and len(chosen) < cap:
+                chosen.append(position)
+    return sorted(chosen), len(jumps)
 
 
-def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phone):
+def _excused_face_loss(prompt, face_counts, frame_times):
+    """For a head-turn/nod prompt: every run of frames without a face that
+    has a single face just before and just after it, and lasts at most
+    sessions.HEAD_MOVE_FACE_LOSS_MAX_MS (last face seen -> face seen again).
+    Returns (excused frame positions, [(before, after)] brackets). A run at
+    the start or end of the capture, or any run for another prompt, is never
+    excused."""
+    if not sessions.is_head_movement_prompt(prompt):
+        return set(), []
+    excused, brackets = set(), []
+    position, count = 0, len(face_counts)
+    while position < count:
+        if face_counts[position] != 0:
+            position += 1
+            continue
+        start = position
+        while position < count and face_counts[position] == 0:
+            position += 1
+        before, after = start - 1, position
+        if before < 0 or after >= count:
+            continue
+        if face_counts[before] != 1 or face_counts[after] != 1:
+            continue
+        if frame_times[after] - frame_times[before] <= sessions.HEAD_MOVE_FACE_LOSS_MAX_MS:
+            excused.update(range(start, after))
+            brackets.append((before, after))
+    return excused, brackets
+
+
+def _frontal_flags(landmark_frames):
+    return [cv_engine.is_identity_frontal(landmarks) for landmarks in landmark_frames]
+
+
+def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phone,
+                          frontal=None):
     """The synchronous part of a JOIN gaze step's face rules (MediaPipe face
     count on every frame), plus the frames the background dlib check needs.
 
@@ -3007,7 +3172,9 @@ def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phon
         check["status"] = "invalid_enrollment"
         return check
 
-    positions, jumps = _face_sample_positions(face_boxes, GAZE_IDENTITY_SAMPLE_FRAMES)
+    positions, jumps = _face_sample_positions(
+        face_boxes, GAZE_IDENTITY_SAMPLE_FRAMES, frontal=frontal,
+    )
     check["samples"] = [
         (position, decoded_frames[position], face_boxes[position])
         for position in positions
@@ -3023,6 +3190,9 @@ def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phon
         or len(boxed) < GAZE_MIN_SINGLE_FACE_FRACTION * frame_count
     ):
         check["status"] = "no_face_detected"
+    elif not positions:
+        # Faces, but none frontal enough to identify: a retryable miss.
+        check["status"] = "no_frontal_face"
     else:
         check["status"] = "pending"
     return check
@@ -3182,7 +3352,8 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         "gaze_passed=%s gaze_reason=%s dx=%s dy=%s x_required=%s y_required=%s "
         "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
         "test_mode=%s x_min=%s y_min=%s y_opposite_max=%s off_axis_max=%s "
-        "axis_eps=%s baseline_frames=%s min_frames=%s dead_reason=%s",
+        "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
+        "dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
@@ -3217,6 +3388,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         )),
         gaze_detail.get("baseline_frames", cv_engine.GAZE_BASELINE_FRAMES),
         gaze_detail.get("minimum_frames", cv_engine.MIN_FRAMES_FOR_GAZE_CHECK),
+        gaze_detail.get("closed_eye_frames", "N/A"),
         sessions.gaze_session_dead_reason(session) or "-",
     )
 
@@ -3331,13 +3503,12 @@ def enroll_monitor_frame(
     request: EnrollmentMonitorFrameRequest,
     payload: dict = Depends(require_auth),
 ):
-    _consume_http_frame_budget(f"jwt:{payload['phone']}", 1)
+    # Budget and processing slot are per heartbeat, inside (see there).
     with _enrollment_stage("monitor.request"):
         try:
-            with _http_frame_processing_slot():
-                return _do_enrollment_monitor_frame(
-                    payload["phone"], request.session_id, request.frame
-                )
+            return _do_enrollment_monitor_frame(
+                payload["phone"], request.session_id, request.frame
+            )
         except sessions.SessionOwnershipError:
             raise HTTPException(status_code=403, detail="session_not_owned")
 

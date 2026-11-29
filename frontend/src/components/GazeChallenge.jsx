@@ -115,6 +115,7 @@ const FAILURE_MESSAGES = {
   face_mismatch: "Face did not match the enrolled user",
   face_inconsistent_across_steps: "A different face appeared between dots",
   no_face_detected: "Your face left the frame — keep it in view",
+  no_frontal_face: "Face the camera straight on — move only your eyes",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
   attempts_exhausted: "This gaze check ran out of attempts",

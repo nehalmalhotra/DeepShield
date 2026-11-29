@@ -20,10 +20,14 @@ class _Frame(np.ndarray):
     label = ""
 
 
-def _box_landmarks(shift=0.0, grow=0.0):
+def _box_landmarks(shift=0.0, grow=0.0, yaw=0.0):
     """Commit-test landmarks (they drive the liveness features), moved or
-    scaled to make a face-box jump."""
+    scaled to make a face-box jump, optionally with the head turned so
+    landmarkUtils.getYaw reads `yaw` (cheeks 0.6 apart: nose x offset is
+    -yaw * 0.6)."""
     points = _landmarks()
+    if yaw:
+        points[1] = cv_engine.Point(0.5 - yaw * 0.6, points[1].y, points[1].z)
     return [
         cv_engine.Point(0.5 + (p.x - 0.5) * (1 + grow) + shift,
                         0.5 + (p.y - 0.5) * (1 + grow), p.z)
@@ -37,13 +41,13 @@ def step(monkeypatch):
     frames are labels "PERSON[#n][@moved|@crowd]"."""
     state = {"dlib": [], "boxes": [], "threads": []}
 
-    def make(stored=None, liveness=None):
+    def make(stored=None, liveness=None, prompts=("blink_smile", "smile_nod")):
         document = {"phone": PHONE, "name": "Example"}
         if stored is not None:
             document["face_encoding"] = stored
         session_id, session, collection = _setup_enrollment(
             monkeypatch, document=document, liveness=liveness,
-            prompts=["blink_smile", "smile_nod"],
+            prompts=list(prompts),
         )
 
         def decode(data):
@@ -56,7 +60,10 @@ def step(monkeypatch):
                 return _box_landmarks(), 2
             if frame.label.startswith("nobody"):
                 return None, 0
-            return _box_landmarks(shift=0.3 if "@moved" in frame.label else 0.0), 1
+            return _box_landmarks(
+                shift=0.3 if "@moved" in frame.label else 0.0,
+                yaw=-1.05 if "@turned" in frame.label else 0.0,
+            ), 1
 
         def encode_at(frame, box):
             # dlib must run off the session lock, on the face worker.
@@ -180,3 +187,107 @@ def test_enrollment_and_join_use_the_same_encoder():
     source = inspect.getsource(main)
     assert "ml_signals.compute_encoding(" not in source
     assert source.count("ml_signals.compute_encoding_at(") >= 2
+
+
+# ── frontal-only identity samples (live: nod_turn_left, yaw -1.05) ──────────
+# "@turned" frames are the same person at yaw -1.05; dlib encodes them as
+# "B" here, as far from the frontal template as they read live.
+
+def test_an_extreme_yaw_frame_is_never_sampled_for_identity(step):
+    make, state = step
+    session_id = make(stored=PEOPLE["A"], prompts=("nod_turn_left", "blink_smile"))
+    labels = [f"A#{n}" for n in range(13)]
+    for n in (4, 5, 6, 7, 8):                  # the turn, with box jumps both ways
+        labels[n] = f"B#{n}@turned@moved"
+    result = _verify(session_id, 0, frame_data=_frames(*labels))
+
+    assert result["ok"] is True, result
+    assert not any("@turned" in label for label in state["dlib"])
+    # The jumps are bracketed by the NEAREST frontal frame on each side.
+    assert "A#3" in state["dlib"] and "A#9" in state["dlib"]
+    assert state["session"]["dead_reason"] is None
+
+
+def test_a_different_face_after_a_turn_is_still_caught(step):
+    make, state = step
+    session_id = make(stored=PEOPLE["A"], prompts=("nod_turn_left", "blink_smile"))
+    labels = [f"A#{n}" for n in range(4)]
+    labels += [f"B#{n}@turned@moved" for n in range(4, 7)]
+    labels += [f"B#{n}" for n in range(7, 13)]          # someone else, frontal
+    result = _verify(session_id, 0, frame_data=_frames(*labels))
+
+    assert result["ok"] is False
+    assert result["dead_reason"] == "face_mismatch"
+    assert "B#7" in state["dlib"]
+
+
+def test_a_step_with_no_frontal_frame_fails_without_ending_the_session(step):
+    make, state = step
+    session_id = make(stored=PEOPLE["A"], prompts=("nod_turn_left", "blink_smile"))
+    result = _verify(session_id, 0, frame_data=_frames(*(f"A#{n}@turned" for n in range(6))))
+
+    assert result["ok"] is False
+    assert result["detail"] == "Face encoding failed: no_frontal_face"
+    assert state["dlib"] == []
+    assert state["session"]["dead_reason"] is None
+
+
+def test_jump_forced_samples_are_capped_per_step(step):
+    make, state = step
+    session_id = make()
+    labels = [f"A#{n}" for n in range(21)]
+    for n in range(1, 21, 2):                    # a box jump at every other frame
+        labels[n] = f"A#{n}@moved"
+    assert _verify(session_id, 0, frame_data=_frames(*labels))["ok"] is True
+    assert len(state["dlib"]) == main.IDENTITY_MAX_SAMPLES_PER_STEP == 6
+
+
+# ── brief face loss during a head turn / nod ────────────────────────────────
+
+def _with_face_loss(lost, total=15, after_person="A"):
+    labels = [f"A#{n}" for n in range(total)]
+    for n in range(5, 5 + lost):
+        labels[n] = f"nobody#{n}"
+    for n in range(5 + lost, total):
+        labels[n] = f"{after_person}#{n}"
+    return labels
+
+
+def test_a_brief_face_loss_during_a_nod_is_excused_and_bracketed(step):
+    make, state = step
+    session_id = make(prompts=("smile_nod", "blink_smile"))
+    # 4 lost frames at 140 ms: 700 ms from last face to face again; 11/15
+    # single-face frames would fail the 80 % rule without the excuse.
+    result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(4)))
+
+    assert result["ok"] is True, result
+    assert "A#4" in state["dlib"] and "A#9" in state["dlib"]
+
+
+def test_the_same_face_loss_is_not_excused_for_other_actions(step):
+    make, state = step
+    session_id = make(prompts=("blink_smile", "smile_nod"))
+    result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(4)))
+
+    assert result["ok"] is False
+    assert result["detail"] == "single_face_coverage_below_80_percent"
+
+
+def test_a_face_loss_longer_than_a_second_is_not_excused(step):
+    make, state = step
+    session_id = make(prompts=("smile_nod", "blink_smile"))
+    # 8 lost frames: 9 * 140 = 1260 ms > HEAD_MOVE_FACE_LOSS_MAX_MS.
+    result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(8, total=19)))
+
+    assert result["ok"] is False
+    assert result["detail"] == "single_face_coverage_below_80_percent"
+
+
+def test_identity_before_and_after_an_excused_loss_must_match(step):
+    make, state = step
+    session_id = make(prompts=("smile_nod", "blink_smile"))
+    result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(4, after_person="B")))
+
+    assert result["ok"] is False
+    assert state["session"]["identity_inconsistent"] is True
+    assert result["dead_reason"] == "face_mismatch"
