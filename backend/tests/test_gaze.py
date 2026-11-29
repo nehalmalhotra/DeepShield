@@ -157,17 +157,17 @@ def test_reveal_gaze_requires_previous_dots_to_pass():
 
 def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():
     """Replay-resistance fix: a failed dot's retry must land on a
-    DIFFERENT position every time — never the one just shown — closing
-    the hole where an attacker who fails once could learn/replay a fixed
-    spot for that index."""
-    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
-    previous = sessions.reveal_gaze(session_id, 0)
-    sessions.record_gaze_result(session, 0, False)  # failed — eligible for retry
-    for _ in range(10):
+    DIFFERENT position — never the one just shown — closing the hole where
+    an attacker who fails once could learn/replay a fixed spot for that
+    index. Retries themselves are capped (GAZE_MAX_ATTEMPTS_PER_STEP)."""
+    for _ in range(20):
+        session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
+        first = sessions.reveal_gaze(session_id, 0)
+        assert first["attempt"] == 1
+        sessions.record_gaze_result(session, 0, False)  # failed — one retry left
         again = sessions.reveal_gaze(session_id, 0)
-        assert (again["x"], again["y"]) != (previous["x"], previous["y"])
-        sessions.record_gaze_result(session, 0, False)  # still failing, keep retrying
-        previous = again
+        assert again["attempt"] == 2
+        assert (again["x"], again["y"]) != (first["x"], first["y"])
 
 
 def test_reveal_gaze_keeps_position_fixed_once_passed():

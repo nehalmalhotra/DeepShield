@@ -558,8 +558,8 @@ Enrollment monitor and prompt responses echo `X-Request-ID`; the backend logs th
 | GET | `/enroll/reveal?session_id&index` | JWT | — | `{"param": "left"\|"right"\|null, "revealed_at": float\|null, "next_attempt_number": int?, "error": str?}` — attempt number is server-derived; `revealed_at` is unix **milliseconds** |
 | POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {"continuity_ok": bool, "identity_consistent": bool, ...}?}` — `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved; monitor fields remain for older clients |
 | GET | `/enroll/gaze-challenge?dot_count&enrollment_session_id?` | JWT | — | `{"session_id": str, "dot_count": int}` — when linked to enrollment, requires recorded owner consent |
-| GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "error": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; `error` is `invalid_session` \| `session_expired` \| `invalid_index` |
-| POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str}` |
+| GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "attempt": int?, "max_attempts": int?, "error": str?, "dead_reason": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; each reveal of an unpassed dot is one attempt (max 2); `error` is `invalid_session` \| `session_expired` \| `invalid_index` \| `challenge_order_required` \| `gaze_attempts_exhausted` \| `gaze_session_dead` |
+| POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str, "attempt": int, "max_attempts": int, "attempts_remaining": int, "session_dead": bool}` — one verify per reveal |
 | POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
 | GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": "unknown", "score": null, "challenge_pending": bool, "liveness_status": str, "visual_deepfake_detection_status": "not_implemented", "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
@@ -592,13 +592,19 @@ Non-error failures that return **200** with `ok: false`:
 |---|---|---|
 | `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, or containing a failed dot |
 | `/call/join-verify` | `No face landmarks detected` | A frame was supplied and no face was found in it |
+| `/call/join-verify` | `gaze_identity_unverified` / `gaze_steps_different_faces` / `join_face_differs_from_gaze_steps` / `face_mismatch` | Outside `LIVENESS_TEST_MODE`: a gaze step has no face evidence, two steps are different faces, the join frames differ from the steps, or a step or join frame is not the enrolled face |
 | `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
+| `/enroll/gaze-verify` | `face_mismatch` / `face_inconsistent_across_steps` | Join gaze session only: a frame is not the enrolled face, or this step is a different face from an earlier one. Kills the session (`session_dead: true`) |
+| `/enroll/gaze-verify` | `no_face_detected` / `multiple_faces_detected` / `not_enrolled` | Join gaze session only: a frame had zero or several faces, or the account has no enrolled face. Costs the attempt |
+| `/enroll/gaze-verify` | `gaze_session_dead` / `gaze_attempts_exhausted` | The session used both attempts on a dot or failed a face check; request a new `/enroll/gaze-challenge` |
 
 ### Route-specific notes
 
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
 - `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
+- Gaze attempts: each dot index allows 2 attempts (one reveal, then at most one verify). After that, or after a face check fails on a join gaze session, the session is dead and the client must request a new challenge with new random targets. Every reveal and verify is logged as a `GAZE_REVEAL` / `GAZE_ATTEMPT` line on the `deepshield.gaze` logger.
+- Join gaze sessions (not linked to an enrollment session) bind every step to the enrolled face: each frame must hold exactly one face within `JOIN_FACE_MATCH_THRESHOLD` of the enrolled encoding, and each step's mean encoding must be within the same threshold of every other step. `/call/join-verify` re-checks this, and also requires every join frame to match the enrolled face and the join frames' mean to match every step. `LIVENESS_TEST_MODE` logs these face checks but does not enforce them; the retry cap always applies.
 - Enrollment camera processing starts only after `POST /enroll/consent`; the server also checks consent before processing linked gaze and action frames. Failed or incomplete action attempts are isolated in `provisional_verification_evidence`, expire via the MongoDB TTL index, and contain no frames, encodings, landmarks, or feature vectors.
 - `GET /enroll/provisional-evidence` derives the participant from the JWT and only returns that participant's unexpired sanitized metadata. The shared dashboard does not receive these records.
 - Join verification requires at least two dots; a successfully used gaze session cannot be reused.

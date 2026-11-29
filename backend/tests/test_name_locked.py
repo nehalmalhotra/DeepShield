@@ -73,7 +73,7 @@ def _call_token(client, jwt, phone):
     session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
     for i in range(2):
         sessions.reveal_gaze(session_id, i)
-        sessions.record_gaze_result(session, i, True)
+        sessions.record_gaze_result(session, i, True, step_encoding=[0.1] * 128)
     response = client.post(
         "/call/join-verify",
         headers={"Authorization": f"Bearer {jwt}"},

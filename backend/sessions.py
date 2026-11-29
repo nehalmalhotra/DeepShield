@@ -15,6 +15,7 @@ It does not know about MediaPipe/face_recognition/HTTP — callers (api/main.py)
 decode frames and call cv_engine/ml_signals, then hand this module plain
 landmarks-present flags, timestamps, and encodings.
 """
+import logging
 import math
 import random
 import threading
@@ -25,6 +26,18 @@ from validators.behavioralFeatures import BehavioralFeatureExtractor
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 
 SESSION_TIMEOUT_SECONDS = 600
+
+# Gaze challenge attempts (reveal + verify) are logged one line each. The
+# server has no logging config, so without its own handler logger.info is
+# dropped under uvicorn; give this logger one so every attempt reaches stderr.
+GAZE_LOGGER = logging.getLogger("deepshield.gaze")
+if not GAZE_LOGGER.handlers:
+    _gaze_handler = logging.StreamHandler()
+    _gaze_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    GAZE_LOGGER.addHandler(_gaze_handler)
+    GAZE_LOGGER.setLevel(logging.INFO)
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 3
 IDENTITY_MAX_DISTANCE = 0.6
@@ -510,6 +523,42 @@ GAZE_TARGET_POOL = [
 GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
 
+# Each dot index gets at most this many attempts. One attempt is one reveal
+# (a fresh random target) followed by at most one verify against it. When an
+# index has used them all without passing, the whole gaze session is dead:
+# reveal and verify both refuse it, it can never be claimed for a join, and
+# the client must request a new challenge (new session, new random targets).
+GAZE_MAX_ATTEMPTS_PER_STEP = 2
+
+
+def gaze_session_tag(session_id):
+    """Short, log-safe handle for a gaze session id."""
+    return str(session_id or "-")[:8]
+
+
+def _gaze_list(session, key):
+    """Per-index list stored on a gaze session, created if an older session
+    dict lacks it, so state added later never KeyErrors on existing ones."""
+    count = len(session.get("gaze_results") or [])
+    values = session.get(key)
+    if not isinstance(values, list) or len(values) != count:
+        default = {"gaze_attempts": 0, "gaze_awaiting_verify": False}.get(key)
+        values = [default] * count
+        session[key] = values
+    return values
+
+
+def gaze_session_dead_reason(session):
+    return session.get("dead_reason") if session else None
+
+
+def kill_gaze_session(session, reason):
+    """Mark a gaze session permanently unusable. The first reason sticks."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if session.get("dead_reason") is None:
+            session["dead_reason"] = str(reason)
+        return session["dead_reason"]
+
 
 def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     """Create a dedicated gaze-challenge session. Returns (session_id, session).
@@ -538,6 +587,14 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
         "gaze_revealed_at": [None] * dot_count,
         "gaze_verified_at": [None] * dot_count,
         "gaze_results": [None] * dot_count,
+        # Attempts used per index (see GAZE_MAX_ATTEMPTS_PER_STEP).
+        "gaze_attempts": [0] * dot_count,
+        # True between a reveal and the one verify allowed against it.
+        "gaze_awaiting_verify": [False] * dot_count,
+        # Mean face encoding of each PASSED step's frames, for the join's
+        # same-person check across steps. Only set for join gaze sessions.
+        "gaze_step_encodings": [None] * dot_count,
+        "dead_reason": None,
     }
     with _GAZE_SESSION_CLAIM_LOCK:
         SESSIONS[session_id] = session
@@ -560,6 +617,9 @@ def reveal_gaze(session_id, index):
     history: further reveal_gaze() calls for it (e.g. a stale client
     re-fetch) just return the already-recorded target rather than
     re-rolling a dot the user has already satisfied.
+
+    Each re-rolling reveal is one attempt (GAZE_MAX_ATTEMPTS_PER_STEP per
+    index). Asking for one more than that kills the session.
     """
     session = SESSIONS.get(session_id)
     if not is_gaze_session(session):
@@ -572,31 +632,106 @@ def reveal_gaze(session_id, index):
     if index < 0 or index >= len(last_targets):
         return {"x": None, "y": None, "revealed_at": None, "error": "invalid_index"}
 
-    results = session["gaze_results"]
-    if any(result is not True for result in results[:index]):
-        return {
-            "x": None,
-            "y": None,
-            "revealed_at": None,
-            "error": "challenge_order_required",
-        }
-    if results[index]:
-        # Already passed — position is fixed in history, don't re-roll it.
-        target_x, target_y = last_targets[index]
-    else:
-        previous = last_targets[index]
-        choices = [t for t in GAZE_TARGET_POOL if t != previous] or list(GAZE_TARGET_POOL)
-        target_x, target_y = random.choice(choices)
-        last_targets[index] = (target_x, target_y)
+    tag = gaze_session_tag(session_id)
+    with _GAZE_SESSION_CLAIM_LOCK:
+        dead_reason = session.get("dead_reason")
+        if dead_reason is not None:
+            GAZE_LOGGER.info(
+                "GAZE_REVEAL session=%s index=%d result=REFUSED "
+                "error=gaze_session_dead dead_reason=%s",
+                tag, index, dead_reason,
+            )
+            return {
+                "x": None,
+                "y": None,
+                "revealed_at": None,
+                "error": "gaze_session_dead",
+                "dead_reason": dead_reason,
+            }
 
-    revealed_at = time.time() * 1000
-    session["gaze_revealed_at"][index] = revealed_at
+        results = session["gaze_results"]
+        if any(result is not True for result in results[:index]):
+            return {
+                "x": None,
+                "y": None,
+                "revealed_at": None,
+                "error": "challenge_order_required",
+            }
+        attempts = _gaze_list(session, "gaze_attempts")
+        awaiting = _gaze_list(session, "gaze_awaiting_verify")
+        if results[index]:
+            # Already passed — position is fixed in history, don't re-roll it
+            # and don't charge an attempt for a stale client re-fetch.
+            target_x, target_y = last_targets[index]
+        else:
+            if attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP:
+                session["dead_reason"] = "attempts_exhausted"
+                GAZE_LOGGER.info(
+                    "GAZE_REVEAL session=%s index=%d attempt=%d/%d "
+                    "result=REFUSED error=gaze_attempts_exhausted",
+                    tag, index, attempts[index] + 1, GAZE_MAX_ATTEMPTS_PER_STEP,
+                )
+                return {
+                    "x": None,
+                    "y": None,
+                    "revealed_at": None,
+                    "error": "gaze_attempts_exhausted",
+                    "dead_reason": "attempts_exhausted",
+                }
+            attempts[index] += 1
+            awaiting[index] = True
+            previous = last_targets[index]
+            choices = [t for t in GAZE_TARGET_POOL if t != previous] or list(GAZE_TARGET_POOL)
+            target_x, target_y = random.choice(choices)
+            last_targets[index] = (target_x, target_y)
 
-    return {"x": target_x, "y": target_y, "revealed_at": revealed_at}
+        revealed_at = time.time() * 1000
+        session["gaze_revealed_at"][index] = revealed_at
+        attempt = attempts[index]
+
+    GAZE_LOGGER.info(
+        "GAZE_REVEAL session=%s index=%d attempt=%d/%d target=(%.1f,%.1f)",
+        tag, index, attempt, GAZE_MAX_ATTEMPTS_PER_STEP, target_x, target_y,
+    )
+    return {
+        "x": target_x,
+        "y": target_y,
+        "revealed_at": revealed_at,
+        "attempt": attempt,
+        "max_attempts": GAZE_MAX_ATTEMPTS_PER_STEP,
+    }
 
 
-def record_gaze_result(session, index, passed):
-    """Store the pass/fail outcome for one dot."""
+def begin_gaze_verify(session, index):
+    """Consume the one verify the latest reveal of `index` allows.
+
+    Returns (attempt_number, None) or (None, error). A verify with no
+    outstanding reveal is refused, so a client can no longer re-post frames
+    against the same revealed target over and over.
+    """
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if session.get("dead_reason") is not None:
+            return None, "gaze_session_dead"
+        attempts = _gaze_list(session, "gaze_attempts")
+        awaiting = _gaze_list(session, "gaze_awaiting_verify")
+        if not 0 <= index < len(awaiting):
+            return None, "invalid_index"
+        if not awaiting[index]:
+            if attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP:
+                session["dead_reason"] = "attempts_exhausted"
+                return None, "gaze_attempts_exhausted"
+            return None, "not_revealed"
+        awaiting[index] = False
+        return attempts[index], None
+
+
+def record_gaze_result(session, index, passed, step_encoding=None):
+    """Store the pass/fail outcome for one dot.
+
+    `step_encoding` is the mean face encoding of the step's frames; it is
+    kept only for a pass. A failure that uses the index's last attempt kills
+    the session. Returns the session's dead_reason (None while alive).
+    """
     with _GAZE_SESSION_CLAIM_LOCK:
         results = session.get("gaze_results")
         if results is not None and 0 <= index < len(results):
@@ -608,6 +743,20 @@ def record_gaze_result(session, index, passed):
             )
             if len(verified_at) == len(results):
                 verified_at[index] = time.time() * 1000 if result else None
+            step_encodings = _gaze_list(session, "gaze_step_encodings")
+            step_encodings[index] = (
+                [float(value) for value in step_encoding]
+                if result and step_encoding is not None
+                else None
+            )
+            attempts = _gaze_list(session, "gaze_attempts")
+            if (
+                not result
+                and attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP
+                and session.get("dead_reason") is None
+            ):
+                session["dead_reason"] = "attempts_exhausted"
+        return session.get("dead_reason")
 
 
 def gaze_step_passed(session):
@@ -622,6 +771,8 @@ def gaze_step_passed(session):
 def gaze_session_passed_for_join(session):
     """Validate the complete server-recorded minimum gaze challenge for joining."""
     if not is_gaze_session(session):
+        return False
+    if session.get("dead_reason") is not None:
         return False
     dot_count = session.get("dot_count")
     if (
@@ -671,7 +822,11 @@ def gaze_session_passed_for_join(session):
 
 
 def claim_gaze_session_for_join(session_id, phone):
-    """Atomically consume a passed gaze session for one join attempt."""
+    """Atomically consume a passed gaze session for one join attempt.
+
+    Returns the consumed session (so the caller can check the per-step face
+    evidence it carries), or None when it cannot be used.
+    """
     with _GAZE_SESSION_CLAIM_LOCK:
         session = SESSIONS.get(session_id) if session_id else None
         if session is not None:
@@ -683,7 +838,7 @@ def claim_gaze_session_for_join(session_id, phone):
             or not gaze_session_passed_for_join(session)
             or session.get("join_consumed")
         ):
-            return False
+            return None
 
         session["join_consumed"] = True
-        return True
+        return session

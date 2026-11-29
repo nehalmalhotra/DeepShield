@@ -55,7 +55,7 @@ def _passed_gaze_session(phone):
     session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
     for index in range(2):
         sessions.reveal_gaze(session_id, index)
-        sessions.record_gaze_result(session, index, True)
+        sessions.record_gaze_result(session, index, True, step_encoding=[0.0] * 128)
     return session_id
 
 

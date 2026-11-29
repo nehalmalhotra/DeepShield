@@ -107,6 +107,23 @@ const gazeStyles = `
 const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
 const GAZE_DOT_VISIBLE_MS = 1500;
 
+// The server allows two attempts per dot and kills the session after that
+// (or at once if a step shows a different face). A dead session can't be
+// retried; the only way on is a brand-new challenge with new targets.
+const DEAD_SESSION_ERRORS = new Set(["gaze_session_dead", "gaze_attempts_exhausted"]);
+
+const FAILURE_MESSAGES = {
+  face_mismatch: "Face did not match the enrolled user",
+  face_inconsistent_across_steps: "A different face appeared between dots",
+  no_face_detected: "Your face left the frame — keep it in view",
+  multiple_faces_detected: "More than one face in view",
+  not_enrolled: "No enrolled face on this account",
+};
+
+function failureMessage(detail) {
+  return FAILURE_MESSAGES[detail] || "Not tracked";
+}
+
 const authHeaders = () => ({
   Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
 });
@@ -123,6 +140,8 @@ export default function GazeChallenge({
   const [index, setIndex] = useState(0);
   const [dot, setDot] = useState(null); // {x,y} in raw-frame convention, each in [-1,1]
   const [result, setResult] = useState(null);
+  // Bumped to throw away a dead gaze session and request a fresh one.
+  const [challengeRound, setChallengeRound] = useState(0);
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -165,7 +184,7 @@ export default function GazeChallenge({
       .catch(() => { if (!cancelled) onFailRef.current?.("network"); });
 
     return () => { cancelled = true; };
-  }, [dotCount, enrollmentSessionId]);
+  }, [dotCount, enrollmentSessionId, challengeRound]);
 
   /* ── Camera + canvas loop ── */
   useEffect(() => {
@@ -266,8 +285,16 @@ export default function GazeChallenge({
       .then(r => r.json())
       .then(data => {
         const ok = !!data.ok;
-        console.log(`[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""}`);
-        setResult({ ok, detail: data.detail || "" });
+        console.log(
+          `[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""} ` +
+          `attempt=${data.attempt}/${data.max_attempts} session_dead=${!!data.session_dead}`
+        );
+        setResult({
+          ok,
+          detail: data.detail || "",
+          dead: !!data.session_dead || DEAD_SESSION_ERRORS.has(data.detail),
+          attemptsRemaining: data.attempts_remaining,
+        });
         setPhase(PHASE.RESULT);
         if (ok) setTimeout(() => advanceOrFinish(), 1200);
       })
@@ -287,6 +314,12 @@ export default function GazeChallenge({
     fetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
       .then(r => r.json())
       .then(d => {
+        if (DEAD_SESSION_ERRORS.has(d.error)) {
+          console.warn(`[gaze] session dead at index=${index}: ${d.error} (${d.dead_reason || ""})`);
+          setResult({ ok: false, detail: d.error, dead: true, attemptsRemaining: 0 });
+          setPhase(PHASE.RESULT);
+          return;
+        }
         if (d.error || d.x == null) {
           console.warn(`[gaze] reveal failed for index=${index}:`, d.error || "no target");
           onFailRef.current?.("reveal_failed");
@@ -315,6 +348,17 @@ export default function GazeChallenge({
     console.log(`[gaze] explicit retry requested for index=${index}`);
     setResult(null);
     setPhase(PHASE.READY);
+  };
+
+  // A dead session restarts from dot 1 on a new server session.
+  const handleRestart = () => {
+    console.log("[gaze] gaze session dead — requesting a new challenge");
+    setSessionId(null);
+    setIndex(0);
+    setDot(null);
+    setResult(null);
+    setPhase(PHASE.LOADING);
+    setChallengeRound((n) => n + 1);
   };
 
   return (
@@ -380,11 +424,18 @@ export default function GazeChallenge({
           <div className="gz-result">
             <div className="gz-icon" style={{ color: result.ok ? "#00e676" : "#e53935" }}>{result.ok ? "✓" : "✗"}</div>
             <div className="gz-msg" style={{ color: result.ok ? "#00e676" : "#e53935" }}>
-              {result.ok ? "Tracked!" : "Not tracked — try again"}
+              {result.ok
+                ? "Tracked!"
+                : result.dead
+                  ? `${failureMessage(result.detail)} — this check has ended`
+                  : `${failureMessage(result.detail)} — ${result.attemptsRemaining ?? 1} ` +
+                    `attempt${(result.attemptsRemaining ?? 1) === 1 ? "" : "s"} left`}
             </div>
             {!result.ok && (
               <div style={{ marginTop: 12 }}>
-                <button className="gz-retry" onClick={handleRetry}>Retry</button>
+                {result.dead
+                  ? <button className="gz-retry" onClick={handleRestart}>Start a new check</button>
+                  : <button className="gz-retry" onClick={handleRetry}>Retry</button>}
               </div>
             )}
           </div>

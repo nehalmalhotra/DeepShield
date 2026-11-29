@@ -68,6 +68,7 @@ from validators.occlusionChallenge import (
     OcclusionChallengeEvaluator,
 )
 from validators.promptMapping import SIMULTANEOUS_PROMPTS, TIME_BASED_PROMPTS
+from validators import thresholds as liveness_thresholds
 from validators.thresholds import THRESHOLDS
 from security_limits import (
     MAX_ENCODED_FRAME_BYTES,
@@ -2152,8 +2153,15 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     that has already passed every dot. Join fails outright if that's
     missing/expired/incomplete/failed; face identity is then checked using
     server-generated encodings from the submitted frames.
+
+    Outside LIVENESS_TEST_MODE the gaze steps are bound to the same face
+    too (see _join_identity_chain_failure): two steps by the enrolled user
+    and one by someone else no longer pass just because the join frames
+    taken at the end match.
     """
-    if not sessions.claim_gaze_session_for_join(gaze_session_id, phone):
+    gaze_session =sessions.claim_gaze_session_for_join(gaze_session_id, phone)
+    if gaze_session is None:
+        _log_join_verify(gaze_session_id, False, "gaze_check_failed")
         return {"ok": False, "detail": "gaze_check_failed"}
 
     # A user who verified an OTP but never enrolled has a record with no
@@ -2199,7 +2207,17 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
 
     distance = sessions.l2_distance(enrolled_encoding, mean_encoding)
     if not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD:
+        _log_join_verify(gaze_session_id, False, "face_mismatch", distance)
         return {"ok": False, "detail": "face_mismatch"}
+
+    if not liveness_thresholds.LIVENESS_TEST_MODE:
+        chain_failure = _join_identity_chain_failure(
+            gaze_session, enrolled_encoding, join_encodings, mean_encoding,
+        )
+        if chain_failure is not None:
+            _log_join_verify(gaze_session_id, False, chain_failure, distance)
+            return {"ok": False, "detail": chain_failure}
+    _log_join_verify(gaze_session_id, True, "ok", distance)
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
@@ -2222,6 +2240,56 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         "revoked": False,
     }
     return {"ok": True, "call_token": call_token}
+
+
+def _join_identity_chain_failure(gaze_session, enrolled, join_encodings, join_mean):
+    """Tie the claimed gaze session's steps and the join frames to one face.
+
+    Re-checks at join time what gaze-verify recorded: every step carries a
+    face encoding, each is within JOIN_FACE_MATCH_THRESHOLD of the enrolled
+    encoding and of every other step, every join frame matches the enrolled
+    encoding on its own, and the join frames' mean matches every step.
+    Returns a failure detail, or None.
+    """
+    threshold = JOIN_FACE_MATCH_THRESHOLD
+
+    def far(a, b):
+        distance = sessions.l2_distance(a, b)
+        return not math.isfinite(distance) or distance >= threshold
+
+    step_encodings = gaze_session.get("gaze_step_encodings")
+    if (
+        not isinstance(step_encodings, list)
+        or len(step_encodings) != gaze_session.get("dot_count")
+        or any(encoding is None for encoding in step_encodings)
+    ):
+        return "gaze_identity_unverified"
+    try:
+        steps = [validate_face_encoding(encoding) for encoding in step_encodings]
+    except FaceEncodingError:
+        return "gaze_identity_unverified"
+
+    if any(far(enrolled, step) for step in steps):
+        return "face_mismatch"
+    for position, step in enumerate(steps):
+        if any(far(step, other) for other in steps[position + 1:]):
+            return "gaze_steps_different_faces"
+    if any(far(enrolled, encoding) for encoding in join_encodings):
+        return "face_mismatch"
+    if any(far(join_mean, step) for step in steps):
+        return "join_face_differs_from_gaze_steps"
+    return None
+
+
+def _log_join_verify(gaze_session_id, ok, detail, distance=None):
+    sessions.GAZE_LOGGER.info(
+        "JOIN_VERIFY session=%s result=%s detail=%s join_distance=%s test_mode=%s",
+        sessions.gaze_session_tag(gaze_session_id),
+        "PASS" if ok else "FAIL",
+        detail,
+        _log_number(distance),
+        liveness_thresholds.LIVENESS_TEST_MODE,
+    )
 
 
 def _do_gaze_challenge(phone, dot_count):
@@ -2283,18 +2351,23 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         ),
         None,
     )
-    if index != expected_index:
+    if index != expected_index and not sessions.gaze_session_dead_reason(session):
         return {"ok": False, "detail": "invalid_challenge_order"}
 
-    # Verify against the target most recently REVEALED for this index (not
-    # a fixed pre-sampled one — see sessions.reveal_gaze()'s replay-
+    # One verify per reveal, at most GAZE_MAX_ATTEMPTS_PER_STEP reveals per
+    # index. Verify against the target most recently REVEALED for this index
+    # (not a fixed pre-sampled one — see sessions.reveal_gaze()'s replay-
     # resistance re-roll), so a client that verifies before ever revealing
     # can't guess/replay a position that was never actually shown.
-    if last_targets[index] is None:
+    attempt, refusal = sessions.begin_gaze_verify(session, index)
+    if refusal is not None:
         if debug:
             print(f"GAZE index={index} frames={len(frames)} decoded=0 faces=0 iris=0 "
-                  f"target=? result=FAIL(not_revealed)")
-        return {"ok": False, "detail": "not_revealed"}
+                  f"target=? result=FAIL({refusal})")
+        _log_gaze_attempt(
+            session_id, session, index, None, False, refusal, len(frames),
+        )
+        return _gaze_verify_response(session, index, False, refusal)
 
     target_x, target_y = last_targets[index]
 
@@ -2302,15 +2375,20 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         if debug:
             print(f"GAZE index={index} frames=0 decoded=0 faces=0 iris=0 "
                   f"target=({target_x:.4f},{target_y:.4f}) result=FAIL(no_frames)")
-        return {"ok": False, "detail": "No frames received"}
+        return _finish_gaze_attempt(
+            session_id, session, index, attempt, False, "No frames received", 0,
+        )
 
     landmarks_sequence = []
-    decoded_count = 0
+    decoded_frames = []
     for i, dataurl in enumerate(frames):
         frame = _decode_frame(dataurl)
         if frame is None:
-            return {"ok": False, "detail": "invalid_frame"}
-        decoded_count += 1
+            return _finish_gaze_attempt(
+                session_id, session, index, attempt, False, "invalid_frame",
+                len(frames),
+            )
+        decoded_frames.append(frame)
 
         landmarks = cv_engine.extract_landmarks(frame)
         if landmarks is not None:
@@ -2324,18 +2402,187 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
                 gx, gy = cv_engine.estimate_gaze(landmarks)
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) "
                       f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f})")
+    decoded_count = len(decoded_frames)
 
     gaze_detail = cv_engine.gaze_check_detail(landmarks_sequence, target_x, target_y)
-    passed = gaze_detail["passed"]
+    gaze_passed = gaze_detail["passed"]
 
     if debug:
         _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
                                  target_x, target_y, gaze_detail)
 
-    sessions.record_gaze_result(session, index, passed)
+    identity = _gaze_step_identity(session, index, decoded_frames, phone)
+    test_mode = liveness_thresholds.LIVENESS_TEST_MODE
+    identity_ok = identity["status"] in ("matched", "not_applicable")
 
-    result_detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
-    return {"ok": passed, "detail": result_detail}
+    if test_mode or identity_ok:
+        # Test mode records and logs the face check but does not enforce it.
+        passed = gaze_passed
+        detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
+    else:
+        passed = False
+        detail = identity["status"]
+        if identity["status"] in GAZE_IDENTITY_FATAL:
+            # A different face is not a gaze miss to retry: the whole
+            # session is dead and the client must start a new challenge.
+            sessions.kill_gaze_session(session, identity["status"])
+
+    return _finish_gaze_attempt(
+        session_id, session, index, attempt, passed, detail, len(frames),
+        gaze_detail=gaze_detail,
+        identity=identity,
+        step_encoding=identity["encoding"] if passed and identity_ok else None,
+    )
+
+
+# Identity outcomes on a join gaze step that kill the whole session rather
+# than costing one attempt.
+GAZE_IDENTITY_FATAL = frozenset({"face_mismatch", "face_inconsistent_across_steps"})
+
+
+def _gaze_step_identity(session, index, decoded_frames, phone):
+    """Face evidence for one gaze step of a JOIN gaze session.
+
+    Every frame must hold exactly one face (ml_signals.compute_encoding
+    raises otherwise) whose encoding is within JOIN_FACE_MATCH_THRESHOLD of
+    the enrolled one, and the step's mean encoding must be within the same
+    threshold of every earlier passed step's. Enrollment gaze sessions (no
+    enrolled face yet) report "not_applicable"; such a session never carries
+    step encodings, so it can never be claimed for a join outside test mode.
+    """
+    result = {
+        "status": "not_applicable",
+        "encoding": None,
+        "max_enrolled_distance": None,
+        "max_step_distance": None,
+    }
+    if session.get("enrollment_session_id"):
+        return result
+
+    user = users_collection.find_one({"phone": phone})
+    if user is None or not user.get("face_encoding"):
+        result["status"] = "not_enrolled"
+        return result
+    try:
+        enrolled = validate_face_encoding(user["face_encoding"])
+    except FaceEncodingError:
+        result["status"] = "invalid_enrollment"
+        return result
+
+    encodings = []
+    for frame in decoded_frames:
+        try:
+            encodings.append(validate_face_encoding(ml_signals.compute_encoding(frame)))
+        except FaceEncodingError as exc:
+            result["status"] = str(exc)
+            return result
+    if not encodings:
+        result["status"] = "no_face_detected"
+        return result
+
+    enrolled_distances = [sessions.l2_distance(enrolled, value) for value in encodings]
+    result["max_enrolled_distance"] = max(enrolled_distances)
+    if any(
+        not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD
+        for distance in enrolled_distances
+    ):
+        result["status"] = "face_mismatch"
+        return result
+
+    try:
+        step_mean = _mean_encoding(encodings)
+    except FaceEncodingError:
+        result["status"] = "invalid_face_encoding"
+        return result
+
+    previous_steps = [
+        encoding
+        for position, encoding in enumerate(session.get("gaze_step_encodings") or [])
+        if position != index and encoding is not None
+    ]
+    step_distances = [
+        sessions.l2_distance(np.asarray(previous, dtype=np.float64), step_mean)
+        for previous in previous_steps
+    ]
+    if step_distances:
+        result["max_step_distance"] = max(step_distances)
+    if any(
+        not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD
+        for distance in step_distances
+    ):
+        result["status"] = "face_inconsistent_across_steps"
+        return result
+
+    result["status"] = "matched"
+    result["encoding"] = step_mean
+    return result
+
+
+def _gaze_verify_response(session, index, passed, detail):
+    attempts = session.get("gaze_attempts") or []
+    used = attempts[index] if 0 <= index < len(attempts) else 0
+    dead_reason = sessions.gaze_session_dead_reason(session)
+    return {
+        "ok": passed,
+        "detail": detail,
+        "attempt": used,
+        "max_attempts": sessions.GAZE_MAX_ATTEMPTS_PER_STEP,
+        "attempts_remaining": (
+            0 if dead_reason else max(0, sessions.GAZE_MAX_ATTEMPTS_PER_STEP - used)
+        ),
+        "session_dead": dead_reason is not None,
+    }
+
+
+def _finish_gaze_attempt(session_id, session, index, attempt, passed, detail,
+                         frame_count, gaze_detail=None, identity=None,
+                         step_encoding=None):
+    sessions.record_gaze_result(session, index, passed, step_encoding=step_encoding)
+    _log_gaze_attempt(
+        session_id, session, index, attempt, passed, detail, frame_count,
+        gaze_detail=gaze_detail, identity=identity,
+    )
+    return _gaze_verify_response(session, index, passed, detail)
+
+
+def _log_number(value):
+    return f"{value:.4f}" if isinstance(value, (int, float)) and math.isfinite(value) else "N/A"
+
+
+def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
+                      frame_count, gaze_detail=None, identity=None):
+    """One line per gaze-verify call, always on (not DEBUG_METRICS-gated).
+
+    dx/dy are cv_engine.gaze_check_detail()'s peak baseline-relative
+    displacement, the same numbers the GAZE[i] debug line prints, so
+    scripts/gaze_dx_distribution.py can read either format.
+    """
+    gaze_detail = gaze_detail or {}
+    identity = identity or {}
+    sessions.GAZE_LOGGER.info(
+        "GAZE_ATTEMPT session=%s index=%d attempt=%s/%d result=%s detail=%s "
+        "gaze_passed=%s gaze_reason=%s dx=%s dy=%s x_required=%s y_required=%s "
+        "frames=%d identity=%s max_enrolled_distance=%s max_step_distance=%s "
+        "test_mode=%s dead_reason=%s",
+        sessions.gaze_session_tag(session_id),
+        index,
+        attempt if attempt is not None else "-",
+        sessions.GAZE_MAX_ATTEMPTS_PER_STEP,
+        "PASS" if passed else "FAIL",
+        str(detail).replace(" ", "_"),
+        gaze_detail.get("passed", "N/A"),
+        gaze_detail.get("reason", "N/A"),
+        _log_number(gaze_detail.get("dx")),
+        _log_number(gaze_detail.get("dy")),
+        gaze_detail.get("x_required", "N/A"),
+        gaze_detail.get("y_required", "N/A"),
+        frame_count,
+        identity.get("status", "N/A"),
+        _log_number(identity.get("max_enrolled_distance")),
+        _log_number(identity.get("max_step_distance")),
+        liveness_thresholds.LIVENESS_TEST_MODE,
+        sessions.gaze_session_dead_reason(session) or "-",
+    )
 
 
 def get_call_session(call_token, include_revoked=False):

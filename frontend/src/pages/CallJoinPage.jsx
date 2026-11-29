@@ -35,6 +35,16 @@ const joinStyles = `
 
 const SCREEN = { VERIFY: "verify", ROOM: "room", CREATED: "created" };
 
+// /call/join-verify failure details. Every one of them consumed the gaze
+// session, so "Try again" always starts a new challenge.
+const JOIN_FAILURE_MESSAGES = {
+  gaze_check_failed: "The gaze check didn't pass. Please try again.",
+  face_mismatch: "Your face did not match the enrolled user.",
+  gaze_identity_unverified: "The gaze check has no face evidence. Please try again.",
+  gaze_steps_different_faces: "Different faces appeared during the gaze check.",
+  join_face_differs_from_gaze_steps: "The face at the end differs from the gaze check.",
+};
+
 export default function CallJoinPage() {
   const navigate = useNavigate();
   const [screen, setScreen] = useState(SCREEN.VERIFY);
@@ -81,11 +91,7 @@ export default function CallJoinPage() {
           return;
         }
         if (!data.ok || !data.call_token) {
-          setError(
-            data.detail === "gaze_check_failed"
-              ? "The gaze check didn't pass. Please try again."
-              : data.detail || "Verification failed. Please try again."
-          );
+          setError(JOIN_FAILURE_MESSAGES[data.detail] || data.detail || "Verification failed. Please try again.");
           return;
         }
         setCallToken(data.call_token);

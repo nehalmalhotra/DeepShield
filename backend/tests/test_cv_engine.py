@@ -259,7 +259,7 @@ def _gaze_points(offset_x=0.0, offset_y=0.0):
     return pts
 
 
-def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline():
+def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monkeypatch):
     """Drives a synthetic 478-landmark gaze sequence through the actual
     /enroll/gaze-verify HTTP endpoint (real extract_landmarks() + real
     estimate_gaze()/check_gaze_at_target()), not just unit-level calls."""
@@ -269,6 +269,14 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline():
     import sessions
 
     client = TestClient(m.app)
+    # A join gaze session also checks each step's face against the enrolled
+    # one (dlib is stubbed here; this test is about the landmark path).
+    enrolled = {"phone": "9876543210", "face_encoding": [0.1] * 128}
+    monkeypatch.setattr(
+        m, "users_collection",
+        MagicMock(find_one=lambda query: enrolled if query == {"phone": "9876543210"} else None),
+    )
+    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
 
     headers = {"Authorization": f"Bearer {issue_token('9876543210')}"}
 
