@@ -13,9 +13,9 @@ import {
 import { ConnectionState, Track } from "livekit-client";
 import { callHeaders } from "../utils/callApi";
 import { callParticipants } from "../utils/livekitParticipants";
-import { verificationLabel, verificationStatus } from "../utils/verificationStatus";
+import { trustBadge } from "../utils/verificationStatus";
 import { CameraIcon, CameraOffIcon, MicIcon, MicOffIcon } from "./icons";
-import { VERIFICATION_PILL, initials } from "../utils/callDisplay";
+import { initials } from "../utils/callDisplay";
 
 // Columns x rows for n tiles: 1, 2 side by side, 2x2, then 3 and 4 across.
 function gridShape(count) {
@@ -27,17 +27,18 @@ function gridShape(count) {
   return [4, Math.ceil(count / 4)];
 }
 
-// Exactly one user-facing status per remote participant.
+// Exactly one user-facing badge per remote participant: the same badge,
+// colour and label as the Trust Dashboard (utils/verificationStatus.js).
 function VerificationBadge({ identity, member, summary }) {
-  const status = verificationStatus(summary, member);
+  const badge = trustBadge(summary, member);
   return (
     <div
-      className={`cr-verification pill ${VERIFICATION_PILL[status] || "pill-neutral"}`}
+      className={`cr-verification pill ${badge.pill}`}
       role="status"
-      data-status={status}
+      data-status={badge.key}
       data-testid={`verification-${identity}`}
     >
-      {verificationLabel(summary, member)}
+      {badge.label}
     </div>
   );
 }

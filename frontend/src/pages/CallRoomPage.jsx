@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import LiveKitCallMedia from "../components/LiveKitCallMedia";
 import ParticipantMonitoringPanel from "../components/ParticipantMonitoringPanel";
+import TrustDashboard from "../components/TrustDashboard";
 import { callTheme } from "../utils/callTheme";
 import { callHeaders, clearCallToken, getCallToken, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
 import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
-import { VERIFICATION_LABELS, verificationStatus } from "../utils/verificationStatus";
-import { VERIFICATION_PILL, initials } from "../utils/callDisplay";
+import { trustBadge } from "../utils/verificationStatus";
+import { initials } from "../utils/callDisplay";
 import {
   AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, CopyIcon, PhoneOffIcon,
   ShieldIcon, UsersIcon, XCircleIcon,
@@ -663,15 +664,39 @@ export default function CallRoomPage() {
       .catch(() => setCopied(false));
   };
 
-  // Participants drawer: open by default on wide screens only.
-  const [panelOpen, setPanelOpen] = useState(
+  // Trust Dashboard: open by default on wide screens. The participants
+  // drawer opens by default only where both fit beside the video grid.
+  const [trustOpen, setTrustOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1200,
   );
-  const togglePanel = () => setPanelOpen(open => !open);
+  const [panelOpen, setPanelOpen] = useState(
+    () => typeof window !== "undefined" && window.innerWidth >= 1600,
+  );
+  const narrowScreen = () => typeof window !== "undefined" && window.innerWidth <= 900;
+  // On narrow screens both panels overlay the stage: show one at a time.
+  const togglePanel = () => {
+    if (!panelOpen && narrowScreen()) setTrustOpen(false);
+    setPanelOpen(!panelOpen);
+  };
+  const toggleTrust = () => {
+    if (!trustOpen && narrowScreen()) setPanelOpen(false);
+    setTrustOpen(!trustOpen);
+  };
 
   const toolbarExtras = (
     <>
       <span className="cr-toolbar-sep" aria-hidden="true" />
+      <button
+        type="button"
+        className={`btn-icon ${trustOpen ? "is-active" : ""}`}
+        aria-label={trustOpen ? "Hide trust dashboard" : "Show trust dashboard"}
+        aria-pressed={trustOpen}
+        aria-controls="td-panel"
+        data-tip="Trust"
+        onClick={toggleTrust}
+      >
+        <ShieldIcon />
+      </button>
       <button
         type="button"
         className={`btn-icon ${panelOpen ? "is-active" : ""}`}
@@ -769,7 +794,7 @@ export default function CallRoomPage() {
             {members.map((member) => {
               const inactive = member.state === "offline" || member.state === "stale";
               const isSelf = member.member_id === selfMemberId;
-              const status = verificationStatus(monitoringByParticipant[member.member_id], member);
+              const badge = trustBadge(monitoringByParticipant[member.member_id], member);
               return (
                 <li className={`cr-person ${inactive ? "inactive" : ""}`} key={member.member_id}>
                   <span className="cr-avatar" aria-hidden="true">{initials(member.name)}</span>
@@ -786,8 +811,8 @@ export default function CallRoomPage() {
                   {isSelf ? (
                     <span className="pill pill-neutral pill-plain">You</span>
                   ) : (
-                    <span className={`pill ${VERIFICATION_PILL[status] || "pill-neutral"}`}>
-                      {VERIFICATION_LABELS[status]}
+                    <span className={`pill ${badge.pill}`} data-badge={badge.key}>
+                      {badge.label}
                     </span>
                   )}
                 </li>
@@ -807,6 +832,14 @@ export default function CallRoomPage() {
             </div>
           )}
         </aside>
+
+        <TrustDashboard
+          members={members}
+          monitoring={monitoringByParticipant}
+          selfMemberId={selfMemberId}
+          open={trustOpen}
+          onClose={() => setTrustOpen(false)}
+        />
       </div>
 
       {/* ── Challenge modal ── */}
