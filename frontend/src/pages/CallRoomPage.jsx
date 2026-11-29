@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import NavBar from "../components/NavBar";
 import LiveKitCallMedia from "../components/LiveKitCallMedia";
 import ParticipantMonitoringPanel from "../components/ParticipantMonitoringPanel";
 import { callTheme } from "../utils/callTheme";
 import { callHeaders, clearCallToken, getCallToken, wsUrl } from "../utils/callApi";
 import { promptDuration, promptLabel } from "../utils/promptLabels";
 import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
+import { VERIFICATION_LABELS, verificationStatus } from "../utils/verificationStatus";
+import { VERIFICATION_PILL, initials } from "../utils/callDisplay";
+import {
+  AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, CopyIcon, PhoneOffIcon,
+  ShieldIcon, UsersIcon, XCircleIcon,
+} from "../components/icons";
 
 /*
  * In-call monitoring.
@@ -28,68 +33,210 @@ const MSG_EXPIRED = "Session expired, re-verify";
 const MSG_REVOKED = "Verification failed — you must re-verify to rejoin";
 
 const roomStyles = `
-  .cr-grid { display: grid; grid-template-columns: 1fr 330px; gap: 22px; align-items: start; }
-  @media(max-width:820px){ .cr-grid { grid-template-columns: 1fr; } }
+  .call-shell { flex: 1; min-height: 0; display: flex; flex-direction: column;
+                background: var(--ds-bg); color: var(--ds-text); font-family: var(--font-sans); }
 
-  .cr-cam { background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-            overflow: hidden; position: relative; min-height: 380px; }
-  .cr-media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
-  .cr-media-tile { position: relative; aspect-ratio: 4 / 3; min-width: 0; overflow: hidden;
-                   background: rgba(0,0,0,.35); }
-  .cr-media-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  /* ── Top bar ── */
+  .cr-topbar { height: 56px; flex-shrink: 0; display: grid; grid-template-columns: 1fr auto 1fr;
+               align-items: center; gap: var(--sp-4); padding: 0 var(--sp-4);
+               border-bottom: 1px solid var(--ds-border); background: var(--ds-surface); }
+  .cr-topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .cr-topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); }
+  .cr-mark { display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0;
+             border-radius: var(--r-sm); background: var(--ds-accent); color: #fff; }
+  .cr-topbar-label { color: var(--ds-muted); font-size: var(--fs-14); }
+  .cr-roomcode { font-family: var(--font-mono); font-size: 15px; font-weight: 600; letter-spacing: .06em;
+                 padding: 4px 8px; border-radius: 6px; background: var(--ds-elevated); color: var(--ds-text); }
+  .cr-copy-wrap { position: relative; }
+  .cr-copied { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+               padding: 4px 8px; border-radius: 6px; background: #000; color: #fff;
+               font-size: var(--fs-12); font-weight: 500; white-space: nowrap; z-index: 40; }
+  .cr-timer { display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--ds-muted);
+              font-size: var(--fs-14); font-variant-numeric: tabular-nums; }
+  .cr-timer::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ds-success); }
+
+  /* ── Body: stage + drawer ── */
+  .cr-body { flex: 1; min-height: 0; display: flex; position: relative; }
+  .cr-stage { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .cr-stage > .lk-room-container { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+  .cr-media-stage { flex: 1; min-height: 0; container-type: size;
+                    padding: var(--sp-4) var(--sp-4) 104px; }
+  .cr-media-grid { --gap: 12px; height: 100%; display: flex; flex-wrap: wrap;
+                   justify-content: center; align-content: center; gap: var(--gap); }
+  .cr-media-tile {
+    position: relative; overflow: hidden; aspect-ratio: 16 / 9; flex-shrink: 0;
+    width: min(
+      calc((100cqw - (var(--cols) - 1) * var(--gap)) / var(--cols)),
+      calc((100cqh - (var(--rows) - 1) * var(--gap)) / var(--rows) * 16 / 9)
+    );
+    border-radius: var(--r-lg); border: 1px solid var(--ds-border); background: #0f141b;
+    transition: box-shadow var(--ease), border-color var(--ease);
+  }
+  .cr-media-tile.speaking { border-color: var(--ds-accent); box-shadow: 0 0 0 1px var(--ds-accent); }
+  .cr-media-tile video { width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
   .cr-media-tile.local video { transform: scaleX(-1); }
   .cr-media-placeholder { width: 100%; height: 100%; display: flex; flex-direction: column;
-                          align-items: center; justify-content: center; gap: 6px; color: var(--text); }
-  .cr-media-placeholder small { color: var(--muted); }
-  .cr-media-label { position: absolute; bottom: 10px; left: 10px; padding: 4px 9px;
-                    border-radius: 16px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; }
-  .cr-verification { position: absolute; top: 10px; right: 10px; padding: 4px 10px;
-                     border-radius: 16px; background: rgba(0,0,0,.65); font-size: 12px;
-                     font-weight: 700; color: var(--amber); }
-  .cr-verification[data-status="verified"] { color: var(--green); }
-  .cr-verification[data-status="unverified"] { color: var(--red); }
-  .cr-media-status { position: absolute; top: 12px; left: 12px; z-index: 3; padding: 4px 10px;
-                     border-radius: 16px; background: rgba(0,0,0,.6); color: var(--text); font-size: 11px; }
+                          align-items: center; justify-content: center; gap: var(--sp-3); }
+  .cr-media-placeholder small { color: var(--ds-muted); font-size: var(--fs-12); }
+  .cr-avatar { display: grid; place-items: center; width: clamp(48px, 22cqmin, 88px); aspect-ratio: 1;
+               border-radius: 50%; background: var(--ds-elevated); border: 1px solid var(--ds-border);
+               color: var(--ds-text); font-size: clamp(16px, 7cqmin, 28px); font-weight: 600; flex-shrink: 0; }
+  .cr-media-chip { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px);
+                   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+                   border-radius: var(--r-full); background: rgba(8, 11, 15, .68);
+                   backdrop-filter: blur(6px); color: #fff; font-size: 13px; font-weight: 500; }
+  .cr-media-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cr-chip-muted { display: inline-flex; color: #ff7a7a; }
+  .cr-verification { position: absolute; top: 12px; left: 12px; backdrop-filter: blur(6px); }
+  .cr-verification.pill-success { background: rgba(10, 44, 25, .88); }
+  .cr-verification.pill-warning { background: rgba(54, 36, 6, .88); }
+  .cr-verification.pill-danger  { background: rgba(60, 16, 16, .88); }
+  .cr-verification.pill-neutral { background: rgba(20, 25, 33, .88); }
+
   .cr-monitor-video { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
-  .cr-media-controls { display: flex; justify-content: center; gap: 10px; padding: 12px; flex-wrap: wrap; }
-  .cr-audio-start { margin: 0 auto 8px; }
-  .cr-media-error, .cr-media-loading { padding: 32px 16px; text-align: center; color: var(--amber); }
+  .cr-audio-start { position: absolute; top: var(--sp-4); left: 50%; transform: translateX(-50%); z-index: 8; }
 
-  .cr-people { display: flex; flex-direction: column; gap: 0; }
-  .cr-person { display: flex; align-items: center; gap: 10px; padding: 11px 0;
-               border-bottom: 1px solid rgba(255,255,255,.05); font-size: 15px; }
-  .cr-person:last-child { border-bottom: none; }
-  .cr-person.inactive { opacity: .45; }
-  .cr-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
-  .cr-dot.grey   { background: var(--dimmer); }
-  .cr-person-name { flex: 1; color: var(--text); }
-  .cr-person-you { color: var(--cyan); font-size: 12px; letter-spacing: .06em; }
-  .cr-person-meta { font-size: 12px; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+  /* ── Floating control bar ── */
+  .cr-media-controls { position: absolute; left: 50%; bottom: var(--sp-4); transform: translateX(-50%);
+                       z-index: 6; display: flex; align-items: center; gap: 10px; height: 72px;
+                       padding: 0 12px 0 18px; border: 1px solid var(--ds-border); border-radius: 20px;
+                       background: var(--ds-surface); box-shadow: var(--shadow); }
+  .cr-media-status { display: inline-flex; align-items: center; gap: var(--sp-2); height: 32px;
+                     padding-right: 14px; margin-right: 4px; border-right: 1px solid var(--ds-border);
+                     color: var(--ds-muted); font-size: 13px; white-space: nowrap; }
+  .cr-media-status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ds-warning); }
+  .cr-media-status[data-state="connected"]::before { background: var(--ds-success); }
+  .cr-media-status[data-state="disconnected"]::before { background: var(--ds-danger); }
+  .cr-toolbar-sep { width: 1px; height: 28px; margin: 0 2px; background: var(--ds-border); }
+  .cr-leave-icon { width: 64px; }
 
-  .cr-roombar { display: flex; align-items: center; justify-content: space-between;
-                gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
-  .cr-roomcode { font-family: var(--font-sans); font-size: 26px; font-weight: 700;
-                 color: var(--cyan); letter-spacing: .2em; }
-  .cr-roombar-left { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .cr-media-error, .cr-media-loading { flex: 1; display: flex; flex-direction: column; align-items: center;
+                                       justify-content: center; gap: var(--sp-3); padding: var(--sp-8);
+                                       text-align: center; color: var(--ds-muted); font-size: var(--fs-14); }
+  .cr-media-error { color: var(--ds-danger); }
 
-  .cr-notice { margin-top: 14px; font-size: 13px; color: var(--amber); }
+  .cr-notice { position: absolute; left: 50%; bottom: 104px; transform: translateX(-50%); z-index: 7;
+               max-width: min(560px, calc(100% - 32px)); }
+  .cr-notice svg { color: var(--ds-warning); flex-shrink: 0; }
 
-  .cr-overlay { position: fixed; inset: 0; z-index: 120; background: rgba(6,13,22,.92);
-                backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; padding: 20px; }
-  .cr-modal { background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-              padding: 36px 32px; max-width: 460px; width: 100%; text-align: center; }
-  .cr-modal h2 { font-family: var(--font-sans); font-size: 22px; color: #fff; margin-bottom: 14px; }
-  .cr-modal p { font-size: 15px; color: var(--muted); line-height: 1.7; font-weight: 300; }
-  .cr-countdown { font-family: var(--font-sans); font-size: 56px; font-weight: 700; color: var(--cyan);
-                  line-height: 1; margin: 14px 0 6px; text-shadow: 0 0 30px rgba(0,188,212,.5); }
-  .cr-prompt { font-family: var(--font-sans); font-size: 24px; color: #fff; margin: 6px 0 12px; }
+  /* ── Participants drawer ── */
+  .cr-drawer { width: 340px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0;
+               overflow-y: auto; border-left: 1px solid var(--ds-border); background: var(--ds-surface); }
+  .cr-drawer[hidden] { display: none; }
+  .cr-drawer-head { display: flex; align-items: center; justify-content: space-between;
+                    padding: var(--sp-4) var(--sp-4) var(--sp-2); }
+  .cr-drawer-head h2 { margin: 0; font-size: var(--fs-16); font-weight: 600; display: flex; align-items: center; gap: var(--sp-2); }
+  .cr-people { list-style: none; margin: 0; padding: 0 var(--sp-2) var(--sp-3); }
+  .cr-person { display: flex; align-items: center; gap: var(--sp-3); padding: 10px var(--sp-2);
+               border-radius: var(--r-sm); }
+  .cr-person:hover { background: var(--ds-elevated); }
+  .cr-person.inactive { opacity: .5; }
+  .cr-person .cr-avatar { width: 36px; font-size: var(--fs-14); }
+  .cr-person-main { flex: 1; min-width: 0; }
+  .cr-person-name { font-size: var(--fs-14); font-weight: 500; color: var(--ds-text);
+                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cr-person-you { color: var(--ds-muted); font-weight: 400; }
+  .cr-person-meta { font-size: var(--fs-12); color: var(--ds-muted); }
+  .cr-empty { padding: var(--sp-3) var(--sp-4); color: var(--ds-muted); font-size: var(--fs-14); }
 
-  .cr-monitoring { margin-top: 20px; display: grid; gap: 12px; }
-  .cr-monitoring dl { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr;
-                      gap: 5px 12px; font-size: 13px; }
-  .cr-monitoring dt { color: var(--muted); }
-  .cr-monitoring dd { margin: 0; overflow-wrap: anywhere; color: var(--text); }
+  .cr-monitoring { border-top: 1px solid var(--ds-border); padding: var(--sp-4); }
+  .cr-debug-note { margin: 0 0 var(--sp-3); font-size: var(--fs-12); color: var(--ds-warning); }
+  .cr-monitor-panel h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-14); font-weight: 600; }
+  .cr-monitor-card { margin-bottom: var(--sp-2); border: 1px solid var(--ds-border);
+                     border-radius: var(--r-md); background: var(--ds-elevated); }
+  .cr-monitor-card summary { cursor: pointer; list-style: none; padding: var(--sp-3); border-radius: var(--r-md); }
+  .cr-monitor-card summary::-webkit-details-marker { display: none; }
+  .cr-monitor-card summary::after { content: "Show details"; display: block; margin-top: 6px;
+                                    font-size: var(--fs-12); color: var(--ds-accent); }
+  .cr-monitor-card[open] summary::after { content: "Hide details"; }
+  .cr-monitor-card h3 { margin: 0 0 2px; font-size: var(--fs-14); font-weight: 600; }
+  .cr-monitor-summary { display: block; font-size: var(--fs-12); color: var(--ds-muted); }
+  .cr-monitor-card dl { margin: 0; padding: 0 var(--sp-3) var(--sp-3); }
+  .cr-monitor-card dt { margin-top: var(--sp-2); font-size: 11px; color: var(--ds-muted); }
+  .cr-monitor-card dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; color: var(--ds-text); }
+
+  /* ── Modals: challenges and terminal states ── */
+  .cr-overlay { position: fixed; inset: 0; z-index: 120; display: flex; align-items: center; justify-content: center;
+                padding: var(--sp-6); background: rgba(5, 8, 12, .72); backdrop-filter: blur(4px); }
+  .cr-modal { width: 100%; max-width: 440px; padding: var(--sp-8); text-align: center;
+              border: 1px solid var(--ds-border); border-radius: var(--r-lg);
+              background: var(--ds-surface); box-shadow: var(--shadow); }
+  .cr-modal h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-20); font-weight: 600; color: var(--ds-text); }
+  .cr-modal p { margin: 0; font-size: 15px; color: var(--ds-muted); line-height: 1.6; }
+  .cr-modal .cr-modal-kicker { margin-bottom: var(--sp-3); font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); }
+  .cr-prompt { font-size: var(--fs-24); font-weight: 600; line-height: 1.3; color: var(--ds-text); }
+  .cr-ring { position: relative; width: 120px; height: 120px; margin: var(--sp-6) auto var(--sp-4); }
+  .cr-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+  .cr-ring-track { fill: none; stroke: var(--ds-border); stroke-width: 6; }
+  .cr-ring-bar { fill: none; stroke: var(--ds-accent); stroke-width: 6; stroke-linecap: round;
+                 transition: stroke-dashoffset 1s linear; }
+  .cr-countdown { position: absolute; inset: 0; display: grid; place-items: center;
+                  font-size: var(--fs-40); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ds-text); }
+  .cr-result-icon { display: grid; place-items: center; width: 56px; height: 56px; margin: 0 auto var(--sp-4);
+                    border-radius: 50%; }
+  .cr-result-icon.ok { background: var(--ds-success-soft); color: var(--ds-success); }
+  .cr-result-icon.bad { background: var(--ds-danger-soft); color: var(--ds-danger); }
+  .cr-result-icon.warn { background: var(--ds-warning-soft); color: var(--ds-warning); }
+  .cr-modal .spinner { margin: var(--sp-6) auto 0; }
+  .cr-modal-actions { margin-top: var(--sp-6); display: flex; gap: var(--sp-3); justify-content: center; flex-wrap: wrap; }
+
+  @media (max-width: 900px) {
+    .cr-drawer { position: fixed; top: calc(56px + var(--banner-offset)); right: 0; bottom: 0;
+                 width: min(340px, 100%); z-index: 30; box-shadow: var(--shadow); }
+  }
+  @media (max-width: 640px) {
+    .cr-topbar { grid-template-columns: 1fr auto; padding: 0 var(--sp-3); }
+    .cr-timer, .cr-topbar-label, .cr-copy-text { display: none; }
+    .cr-media-grid[data-count="2"] { --cols: 1 !important; --rows: 2 !important; }
+    .cr-media-status { display: none; }
+    .cr-media-controls { padding: 0 12px; gap: 8px; height: 64px; }
+  }
 `;
+
+/** Cosmetic call duration, counted from when this screen mounted. */
+function CallTimer() {
+  const [startedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(startedAt);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const total = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const hours = Math.floor(total / 3600);
+  const mm = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const ss = String(total % 60).padStart(2, "0");
+  return (
+    <span className="cr-timer" aria-label="Call duration">
+      {hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`}
+    </span>
+  );
+}
+
+/** Countdown number inside a ring that empties as the value falls. */
+function CountdownRing({ value }) {
+  const [total, setTotal] = useState(value);
+  if (value > total) setTotal(value);
+  const radius = 54;
+  const circumference = 2 * Math.PI * radius;
+  const fraction = total > 0 ? Math.max(0, Math.min(1, value / total)) : 0;
+  return (
+    <div className="cr-ring">
+      <svg viewBox="0 0 120 120" aria-hidden="true">
+        <circle className="cr-ring-track" cx="60" cy="60" r={radius} />
+        <circle
+          className="cr-ring-bar"
+          cx="60"
+          cy="60"
+          r={radius}
+          strokeDasharray={circumference}
+          strokeDashoffset={circumference * (1 - fraction)}
+        />
+      </svg>
+      <div className="cr-countdown">{value}</div>
+    </div>
+  );
+}
 
 /** A finite number > 0 from the wire, else the fallback. */
 function positiveNumber(value, fallback) {
@@ -516,89 +663,166 @@ export default function CallRoomPage() {
       .catch(() => setCopied(false));
   };
 
+  // Participants drawer: open by default on wide screens only.
+  const [panelOpen, setPanelOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 1200,
+  );
+  const togglePanel = () => setPanelOpen(open => !open);
+
+  const toolbarExtras = (
+    <>
+      <span className="cr-toolbar-sep" aria-hidden="true" />
+      <button
+        type="button"
+        className={`btn-icon ${panelOpen ? "is-active" : ""}`}
+        aria-label={panelOpen ? "Hide participants" : "Show participants"}
+        aria-pressed={panelOpen}
+        aria-controls="cr-drawer"
+        data-tip="Participants"
+        onClick={togglePanel}
+      >
+        <UsersIcon />
+      </button>
+      <button
+        type="button"
+        className="btn-icon btn-icon-danger cr-leave-icon"
+        aria-label="Leave"
+        data-tip="Leave call"
+        onClick={handleLeave}
+      >
+        <PhoneOffIcon />
+      </button>
+    </>
+  );
+
   return (
-    <div className="cp">
+    <div className="call-shell">
       <style>{callTheme}</style>
       <style>{roomStyles}</style>
-      <NavBar />
 
-      <div className="cp-inner">
-        <div className="cr-roombar">
-          <div className="cr-roombar-left">
-            <span className="cp-label" style={{ marginBottom: 0 }}>Room code</span>
-            <span className="cr-roomcode">{roomId}</span>
-            <button className="cp-btn-ghost" onClick={handleCopy}>{copied ? "Copied ✓" : "Copy"}</button>
-          </div>
-          <button className="cp-btn-danger" onClick={handleLeave}>Leave call</button>
+      <header className="cr-topbar">
+        <div className="cr-topbar-left">
+          <span className="cr-mark" aria-hidden="true"><ShieldIcon size={16} strokeWidth={2} /></span>
+          <span className="cr-topbar-label">Room</span>
+          <span className="cr-roomcode">{roomId}</span>
+          <span className="cr-copy-wrap">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={handleCopy}>
+              {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+              <span className="cr-copy-text">{copied ? "Copied" : "Copy"}</span>
+            </button>
+            {copied && <span className="cr-copied" role="status">Copied</span>}
+          </span>
         </div>
+        <CallTimer />
+        <div className="cr-topbar-right">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={togglePanel}
+            aria-label={`${members.length} participant${members.length === 1 ? "" : "s"}`}
+            aria-pressed={panelOpen}
+            aria-controls="cr-drawer"
+          >
+            <UsersIcon size={18} /> {members.length}
+          </button>
+          <button type="button" className="btn btn-danger" onClick={handleLeave}>Leave call</button>
+        </div>
+      </header>
 
-        <div className="cr-grid">
-          {/* ── Left: own preview and unavailable detector state ── */}
-          <div>
-            <div className="cr-cam">
-              <LiveKitCallMedia
-                roomId={roomId}
-                members={members}
-                monitoring={monitoringByParticipant}
-                onError={handleMediaError}
-                onRoomReady={handleRoomReady}
-                onMonitorVideoElement={setMonitorVideoElement}
-              />
+      <div className="cr-body">
+        <main className="cr-stage">
+          <LiveKitCallMedia
+            roomId={roomId}
+            members={members}
+            monitoring={monitoringByParticipant}
+            onError={handleMediaError}
+            onRoomReady={handleRoomReady}
+            onMonitorVideoElement={setMonitorVideoElement}
+            toolbarExtras={toolbarExtras}
+          />
+          {/* Used only to capture frames for explicit liveness challenges. */}
+          <canvas ref={canvasRef} style={{ display: "none" }} />
+
+          {notice && (
+            <div className="cr-notice toast toast-warning" aria-live="polite">
+              <AlertIcon size={16} />
+              <span>{notice}</span>
             </div>
-            {debugPanel && (
-              <p className="cr-notice">
+          )}
+        </main>
+
+        {/* ── Participants drawer ── */}
+        <aside id="cr-drawer" className="cr-drawer" hidden={!panelOpen} aria-label="Participants">
+          <div className="cr-drawer-head">
+            <h2>Participants <span className="pill pill-neutral pill-plain">{members.length}</span></h2>
+            <button
+              type="button"
+              className="btn-icon btn-icon-sm"
+              aria-label="Close participants panel"
+              onClick={() => setPanelOpen(false)}
+            >
+              <CloseIcon size={16} />
+            </button>
+          </div>
+          {members.length === 0 && <div className="cr-empty">Waiting for the room…</div>}
+          <ul className="cr-people">
+            {members.map((member) => {
+              const inactive = member.state === "offline" || member.state === "stale";
+              const isSelf = member.member_id === selfMemberId;
+              const status = verificationStatus(monitoringByParticipant[member.member_id], member);
+              return (
+                <li className={`cr-person ${inactive ? "inactive" : ""}`} key={member.member_id}>
+                  <span className="cr-avatar" aria-hidden="true">{initials(member.name)}</span>
+                  <div className="cr-person-main">
+                    <div className="cr-person-name">
+                      {member.name || "Unknown"}
+                      {isSelf && <span className="cr-person-you"> (you)</span>}
+                    </div>
+                    <div className="cr-person-meta">
+                      {member.phone_masked ? `${member.phone_masked} · ` : ""}
+                      {inactive ? "Offline" : "In room"}
+                    </div>
+                  </div>
+                  {isSelf ? (
+                    <span className="pill pill-neutral pill-plain">You</span>
+                  ) : (
+                    <span className={`pill ${VERIFICATION_PILL[status] || "pill-neutral"}`}>
+                      {VERIFICATION_LABELS[status]}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {debugPanel && (
+            <div className="cr-monitoring">
+              <p className="cr-debug-note">
                 Behavioral consistency is reported separately and is not evidence of visual authenticity.
               </p>
-            )}
-            {/* Used only to capture frames for explicit liveness challenges. */}
-            <canvas ref={canvasRef} style={{ display: "none" }} />
-
-            {notice && <div className="cr-notice">{notice}</div>}
-          </div>
-
-          {/* ── Right: participants ── */}
-          <div className="cp-card">
-            <div className="cp-label">Participants</div>
-            <div className="cr-people">
-              {members.length === 0 && <div className="cp-text">Waiting for the room…</div>}
-              {members.map((member) => {
-                const inactive = member.state === "offline" || member.state === "stale";
-                const isSelf = member.member_id === selfMemberId;
-                return (
-                  <div className={`cr-person ${inactive ? "inactive" : ""}`} key={member.member_id}>
-                    <div className="cr-dot grey" />
-                    <div className="cr-person-name">
-                      {member.name || "Unknown"}{" "}
-                      {isSelf && <span className="cr-person-you">(you)</span>}
-                      <div className="cr-person-meta">{member.phone_masked}</div>
-                    </div>
-                    <div className="cr-person-meta">{inactive ? "OFFLINE" : "IN ROOM"}</div>
-                  </div>
-                );
-              })}
+              <ParticipantMonitoringPanel
+                members={members}
+                monitoring={monitoringByParticipant}
+                roomId={roomId}
+              />
             </div>
-          </div>
-        </div>
-        {debugPanel && (
-          <div className="cr-monitoring">
-            <ParticipantMonitoringPanel
-              members={members}
-              monitoring={monitoringByParticipant}
-              roomId={roomId}
-            />
-          </div>
-        )}
+          )}
+        </aside>
       </div>
 
       {/* ── Challenge modal ── */}
       {challenge && !fatal && (
         <div className="cr-overlay">
-          <div className="cr-modal">
+          <div className="cr-modal" role="dialog" aria-modal="true" aria-live="assertive">
             {challenge.phase === "recording" && (
               <>
-                <h2>{challenge.kind === "occlusion" ? "Occlusion liveness check" : "Liveness check"}</h2>
+                <h2 className="cr-modal-kicker">
+                  {challenge.kind === "occlusion" ? "Occlusion liveness check" : "Liveness check"}
+                </h2>
                 <div className="cr-prompt">{challenge.label}</div>
-                <div className="cr-countdown">{challenge.remaining}</div>
+                <CountdownRing
+                  key={`${challenge.kind}-${challenge.challengeId || challenge.prompt}`}
+                  value={challenge.remaining}
+                />
                 <p>
                   {challenge.kind === "occlusion"
                     ? ({
@@ -615,19 +839,24 @@ export default function CallRoomPage() {
             {challenge.phase === "sent" && (
               <>
                 <h2>{challenge.kind === "occlusion" ? "Verifying hand movement…" : "Checking…"}</h2>
-                <div className="cp-spinner" style={{ marginTop: 18 }} />
+                <div className="spinner" aria-hidden="true" />
               </>
             )}
             {challenge.phase === "result" && (
               challenge.kind === "occlusion" ? (
                 <>
-                  <h2 style={{
-                    color: challenge.result === "occlusion_verified"
-                      ? "var(--green)"
+                  <div className={`cr-result-icon ${
+                    challenge.result === "occlusion_verified"
+                      ? "ok"
+                      : challenge.result === "challenge_failed" ? "bad" : "warn"
+                  }`}>
+                    {challenge.result === "occlusion_verified"
+                      ? <CheckCircleIcon size={28} />
                       : challenge.result === "challenge_failed"
-                        ? "var(--red)"
-                        : "var(--amber)",
-                  }}>
+                        ? <XCircleIcon size={28} />
+                        : <AlertIcon size={28} />}
+                  </div>
+                  <h2>
                     {challenge.result === "occlusion_verified"
                       ? "Occlusion verified"
                       : challenge.result === "challenge_failed"
@@ -644,9 +873,10 @@ export default function CallRoomPage() {
                 </>
               ) : (
                 <>
-                  <h2 style={{ color: challenge.result === "failed" ? "var(--red)" : "var(--green)" }}>
-                    {challenge.result === "failed" ? "Verification failed" : "Verified"}
-                  </h2>
+                  <div className={`cr-result-icon ${challenge.result === "failed" ? "bad" : "ok"}`}>
+                    {challenge.result === "failed" ? <XCircleIcon size={28} /> : <CheckCircleIcon size={28} />}
+                  </div>
+                  <h2>{challenge.result === "failed" ? "Verification failed" : "Verified"}</h2>
                   <p>{challenge.result === "failed" ? MSG_REVOKED : "Liveness check passed — back to the call."}</p>
                 </>
               )
@@ -658,12 +888,13 @@ export default function CallRoomPage() {
       {/* ── Terminal states: 4401 / 4403 / exhausted reconnects ── */}
       {fatal && (
         <div className="cr-overlay">
-          <div className="cr-modal">
+          <div className="cr-modal" role="alertdialog" aria-modal="true">
+            <div className="cr-result-icon bad"><AlertIcon size={28} /></div>
             <h2>{fatal.title}</h2>
             <p>{fatal.message}</p>
-            <div style={{ marginTop: 24, display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
-              <Link className="cp-btn" to="/call/join">Re-verify</Link>
-              <button className="cp-btn-ghost" onClick={() => navigate("/profile")}>Back to profile</button>
+            <div className="cr-modal-actions">
+              <Link className="btn btn-primary btn-lg" to="/call/join">Re-verify</Link>
+              <button className="btn btn-secondary btn-lg" onClick={() => navigate("/profile")}>Back to profile</button>
             </div>
           </div>
         </div>

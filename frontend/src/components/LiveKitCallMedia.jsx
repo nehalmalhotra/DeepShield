@@ -14,14 +14,27 @@ import { ConnectionState, Track } from "livekit-client";
 import { callHeaders } from "../utils/callApi";
 import { callParticipants } from "../utils/livekitParticipants";
 import { verificationLabel, verificationStatus } from "../utils/verificationStatus";
+import { CameraIcon, CameraOffIcon, MicIcon, MicOffIcon } from "./icons";
+import { VERIFICATION_PILL, initials } from "../utils/callDisplay";
+
+// Columns x rows for n tiles: 1, 2 side by side, 2x2, then 3 and 4 across.
+function gridShape(count) {
+  if (count <= 1) return [1, 1];
+  if (count === 2) return [2, 1];
+  if (count <= 4) return [2, 2];
+  if (count <= 6) return [3, 2];
+  if (count <= 9) return [3, 3];
+  return [4, Math.ceil(count / 4)];
+}
 
 // Exactly one user-facing status per remote participant.
 function VerificationBadge({ identity, member, summary }) {
+  const status = verificationStatus(summary, member);
   return (
     <div
-      className="cr-verification"
+      className={`cr-verification pill ${VERIFICATION_PILL[status] || "pill-neutral"}`}
       role="status"
-      data-status={verificationStatus(summary, member)}
+      data-status={status}
       data-testid={`verification-${identity}`}
     >
       {verificationLabel(summary, member)}
@@ -29,7 +42,7 @@ function VerificationBadge({ identity, member, summary }) {
   );
 }
 
-function MediaRoom({ members, monitoring, onError, onRoomReady, onMonitorVideoElement }) {
+function MediaRoom({ members, monitoring, onError, onRoomReady, onMonitorVideoElement, toolbarExtras }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
   const participants = callParticipants(useParticipants());
@@ -86,47 +99,64 @@ function MediaRoom({ members, monitoring, onError, onRoomReady, onMonitorVideoEl
     }
   }, [onError]);
 
+  const [cols, rows] = gridShape(participants.length);
+
   return (
     <>
-      <div className="cr-media-status" role="status">{connectionLabel}</div>
-      <div className="cr-media-grid">
-        {participants.map((participant) => {
-          const trackRef = cameraTracks.find(
-            (track) => track.participant.identity === participant.identity,
-          );
-          const name = memberNames.get(participant.identity) || participant.name || "Participant";
+      <div className="cr-media-stage">
+        <div
+          className="cr-media-grid"
+          data-count={participants.length}
+          style={{ "--cols": cols, "--rows": rows }}
+        >
+          {participants.map((participant) => {
+            const trackRef = cameraTracks.find(
+              (track) => track.participant.identity === participant.identity,
+            );
+            const name = memberNames.get(participant.identity) || participant.name || "Participant";
+            const micOff = participant.isLocal
+              ? !isMicrophoneEnabled
+              : participant.isMicrophoneEnabled === false;
 
-          return (
-            <div
-              className={`cr-media-tile ${participant.isLocal ? "local" : ""}`}
-              key={participant.identity}
-              data-participant-id={participant.identity}
-            >
-              {trackRef ? (
-                <VideoTrack
-                  trackRef={trackRef}
-                  muted={participant.isLocal}
-                  playsInline
-                />
-              ) : (
-                <div className="cr-media-placeholder">
-                  <span>{name}</span>
-                  <small>Camera off</small>
+            return (
+              <div
+                className={`cr-media-tile ${participant.isLocal ? "local" : ""} ${participant.isSpeaking ? "speaking" : ""}`}
+                key={participant.identity}
+                data-participant-id={participant.identity}
+              >
+                {trackRef ? (
+                  <VideoTrack
+                    trackRef={trackRef}
+                    muted={participant.isLocal}
+                    playsInline
+                  />
+                ) : (
+                  <div className="cr-media-placeholder">
+                    <span className="cr-avatar" aria-hidden="true">{initials(name)}</span>
+                    <small>Camera off</small>
+                  </div>
+                )}
+                <div className="cr-media-chip">
+                  {micOff && (
+                    <span className="cr-chip-muted" role="img" aria-label="Microphone muted" title="Microphone muted">
+                      <MicOffIcon size={14} />
+                    </span>
+                  )}
+                  <span className="cr-media-label">
+                    {name}{participant.isLocal ? " (you)" : ""}
+                  </span>
                 </div>
-              )}
-              <div className="cr-media-label">
-                {name}{participant.isLocal ? " (you)" : ""}
+                {!participant.isLocal && (
+                  <VerificationBadge
+                    identity={participant.identity}
+                    member={membersById.get(participant.identity)}
+                    summary={monitoring?.[participant.identity]}
+                  />
+                )}
               </div>
-              {!participant.isLocal && (
-                <VerificationBadge
-                  identity={participant.identity}
-                  member={membersById.get(participant.identity)}
-                  summary={monitoring?.[participant.identity]}
-                />
-              )}
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
 
       <video
@@ -139,29 +169,35 @@ function MediaRoom({ members, monitoring, onError, onRoomReady, onMonitorVideoEl
       />
 
       <RoomAudioRenderer />
-      <StartAudio className="cp-btn-ghost cr-audio-start" label="Enable remote audio" />
+      <StartAudio className="btn btn-primary cr-audio-start" label="Enable remote audio" />
 
-      <div className="cr-media-controls">
+      <div className="cr-media-controls" role="toolbar" aria-label="Call controls">
+        <div className="cr-media-status" role="status" data-state={connectionState}>{connectionLabel}</div>
         <button
-          className="cp-btn-ghost"
+          className={`btn-icon ${isMicrophoneEnabled ? "" : "is-off"}`}
           type="button"
           disabled={!connected}
+          aria-label={isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
+          data-tip={isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
           onClick={() => handleToggle(
             () => localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled),
           )}
         >
-          {isMicrophoneEnabled ? "Mute microphone" : "Unmute microphone"}
+          {isMicrophoneEnabled ? <MicIcon /> : <MicOffIcon />}
         </button>
         <button
-          className="cp-btn-ghost"
+          className={`btn-icon ${isCameraEnabled ? "" : "is-off"}`}
           type="button"
           disabled={!connected}
+          aria-label={isCameraEnabled ? "Turn camera off" : "Turn camera on"}
+          data-tip={isCameraEnabled ? "Turn camera off" : "Turn camera on"}
           onClick={() => handleToggle(
             () => localParticipant.setCameraEnabled(!isCameraEnabled),
           )}
         >
-          {isCameraEnabled ? "Turn camera off" : "Turn camera on"}
+          {isCameraEnabled ? <CameraIcon /> : <CameraOffIcon />}
         </button>
+        {toolbarExtras}
       </div>
     </>
   );
@@ -174,6 +210,8 @@ export default function LiveKitCallMedia({
   onError,
   onRoomReady,
   onMonitorVideoElement,
+  // Optional extra buttons for the control bar (presentation only).
+  toolbarExtras = null,
 }) {
   const [requestResult, setRequestResult] = useState(null);
 
@@ -215,10 +253,19 @@ export default function LiveKitCallMedia({
 
   const result = requestResult?.roomId === roomId ? requestResult : null;
   if (result?.error) {
-    return <div className="cr-media-error" role="alert">Secure media could not connect. Check the room configuration and try again.</div>;
+    return (
+      <div className="cr-media-error" role="alert">
+        Secure media could not connect. Check the room configuration and try again.
+      </div>
+    );
   }
   if (!result?.credentials) {
-    return <div className="cr-media-loading" role="status">Connecting to secure media…</div>;
+    return (
+      <div className="cr-media-loading" role="status">
+        <span className="spinner" aria-hidden="true" />
+        Connecting to secure media…
+      </div>
+    );
   }
   const { credentials } = result;
 
@@ -239,6 +286,7 @@ export default function LiveKitCallMedia({
         onError={onError}
         onRoomReady={onRoomReady}
         onMonitorVideoElement={onMonitorVideoElement}
+        toolbarExtras={toolbarExtras}
       />
     </LiveKitRoom>
   );
