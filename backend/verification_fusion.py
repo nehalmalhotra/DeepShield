@@ -6,6 +6,8 @@ the environment variable named next to it.
 
 Rules:
 - Identity match is a gate: not verified -> UNVERIFIED, no score computed.
+- Hard overrides, also without a score: a join face mismatch, or a latest
+  liveness challenge that failed or timed out -> UNVERIFIED.
 - The score is a weighted mean over the signals that are AVAILABLE, with the
   weights renormalized over what is present. A missing signal is never
   substituted with 0 or 1.
@@ -16,7 +18,18 @@ Rules:
   amount of waiting can produce a behavioral comparison for them.
 
 Each signal is a consistency value in [0, 1] where 1 means "consistent with
-a genuine, enrolled participant". The score never leaves the server.
+a genuine, enrolled participant":
+- face_match: 1 - face_distance / JOIN_FACE_MATCH_THRESHOLD, clamped to [0, 1]
+  (join distance, refreshed during the call by the LiveKit monitor).
+- behavioral: 1 - live behavioral deviation from the enrolled baseline.
+- genconvit: the GenConViT advisory consistency (shown as "deepfake").
+- liveness: mean of the last LIVENESS_HISTORY_N challenge outcomes
+  (join gaze pass and in-call passes = 1, failures/timeouts = 0).
+
+The badge (badge_for) and the rounded per-signal scores (public_dashboard)
+are shared with every member of the room for the Trust Dashboard. Raw face
+distances, encodings, landmarks, logits and baseline statistics never are;
+the per-signal contributions stay behind debug_enabled().
 """
 
 import math
@@ -37,20 +50,40 @@ def _read_float(name, default, low, high):
 
 
 # Behavioral consistency against the enrolled baseline carries the most
-# weight; GenConViT is advisory (uncalibrated raw model output).
+# weight; GenConViT is advisory (uncalibrated raw model output). Internal
+# signal names; public_dashboard() reports "genconvit" as "deepfake".
 FUSION_WEIGHTS = {
-    "behavioral": _read_float("DEEPSHIELD_FUSION_WEIGHT_BEHAVIORAL", 0.8, 0.0, 1.0),
-    "genconvit": _read_float("DEEPSHIELD_FUSION_WEIGHT_GENCONVIT", 0.2, 0.0, 1.0),
+    "face_match": _read_float("DEEPSHIELD_FUSION_WEIGHT_FACE_MATCH", 0.30, 0.0, 1.0),
+    "behavioral": _read_float("DEEPSHIELD_FUSION_WEIGHT_BEHAVIORAL", 0.35, 0.0, 1.0),
+    "genconvit": _read_float("DEEPSHIELD_FUSION_WEIGHT_GENCONVIT", 0.15, 0.0, 1.0),
+    "liveness": _read_float("DEEPSHIELD_FUSION_WEIGHT_LIVENESS", 0.20, 0.0, 1.0),
 }
-# Below this much available weight there is not enough evidence. At 0.5 the
-# behavioral signal must be present: GenConViT alone (0.2) never decides.
+# Below this much available weight there is not enough evidence. At 0.55 no
+# single signal decides, and neither do face match + liveness alone (0.50),
+# which are known from join onwards: live behavioral evidence (or GenConViT
+# on top of both) is needed as well.
 FUSION_MIN_AVAILABLE_WEIGHT = _read_float(
-    "DEEPSHIELD_FUSION_MIN_AVAILABLE_WEIGHT", 0.5, 0.0, 1.0
+    "DEEPSHIELD_FUSION_MIN_AVAILABLE_WEIGHT", 0.55, 0.0, 1.0
 )
+# Badge thresholds on the fused score. YELLOW's lower bound IS the verified
+# threshold, so the CHECKING/VERIFIED/UNVERIFIED status and the badge always
+# agree. DEEPSHIELD_FUSION_VERIFIED_MIN_SCORE is the older name; the badge
+# name wins when both are set.
+BADGE_YELLOW_MIN = _read_float(
+    "DEEPSHIELD_BADGE_YELLOW_MIN",
+    _read_float("DEEPSHIELD_FUSION_VERIFIED_MIN_SCORE", 0.5, 0.0, 1.0),
+    0.0,
+    1.0,
+)
+BADGE_GREEN_MIN = _read_float("DEEPSHIELD_BADGE_GREEN_MIN", 0.80, 0.0, 1.0)
+if BADGE_GREEN_MIN < BADGE_YELLOW_MIN:
+    raise RuntimeError(
+        "DEEPSHIELD_BADGE_GREEN_MIN must be >= DEEPSHIELD_BADGE_YELLOW_MIN"
+    )
 # Fused score at or above this -> VERIFIED, below -> UNVERIFIED.
-FUSION_VERIFIED_MIN_SCORE = _read_float(
-    "DEEPSHIELD_FUSION_VERIFIED_MIN_SCORE", 0.5, 0.0, 1.0
-)
+FUSION_VERIFIED_MIN_SCORE = BADGE_YELLOW_MIN
+# Liveness score = mean of this many most recent challenge outcomes.
+LIVENESS_HISTORY_N = int(_read_float("DEEPSHIELD_LIVENESS_HISTORY", 3, 1, 50))
 # Seconds of observation on the current camera track before any verdict.
 VERIFICATION_WINDOW_SECONDS = _read_float(
     "DEEPSHIELD_VERIFICATION_WINDOW_SECONDS", 15.0, 1.0, 600.0
@@ -70,6 +103,8 @@ REASON_WINDOW_OPEN = "verification_window_open"
 REASON_INSUFFICIENT_SIGNALS = "insufficient_signals"
 REASON_SCORE_PASSED = "fused_score_passed"
 REASON_SCORE_BELOW_THRESHOLD = "fused_score_below_threshold"
+REASON_FACE_MISMATCH = "face_mismatch"
+REASON_LIVENESS_FAILED = "liveness_challenge_failed"
 # Same codes as the deviation reasons in livekit_monitoring.py.
 REASON_ID_MISMATCH = "ID_MISMATCH"
 REASON_NO_BASELINE = "NO_BASELINE"
@@ -86,7 +121,28 @@ REASONS = frozenset({
     REASON_INSUFFICIENT_SIGNALS,
     REASON_SCORE_PASSED,
     REASON_SCORE_BELOW_THRESHOLD,
+    REASON_FACE_MISMATCH,
+    REASON_LIVENESS_FAILED,
 })
+
+GREEN = "green"
+YELLOW = "yellow"
+RED = "red"
+GREY = "grey"
+# Neutral wording: a badge describes the evidence, it never accuses anyone.
+BADGE_LABELS = {
+    GREEN: "Verified",
+    YELLOW: "Uncertain",
+    RED: "High risk",
+    GREY: "Checking",
+}
+# Internal signal name -> name on the wire (public_dashboard).
+PUBLIC_SIGNAL_NAMES = {
+    "face_match": "face_match",
+    "behavioral": "behavioral",
+    "genconvit": "deepfake",
+    "liveness": "liveness",
+}
 
 
 def _unit(value):
@@ -105,6 +161,8 @@ def fuse_verification(
     window_elapsed_seconds,
     *,
     baseline_unavailable_reason=None,
+    join_face_mismatch=False,
+    liveness_failed=False,
     weights=None,
     min_available_weight=None,
     verified_min_score=None,
@@ -115,7 +173,9 @@ def fuse_verification(
     ``signals`` maps a signal name to its consistency in [0, 1], or None when
     the signal is unavailable. ``baseline_unavailable_reason`` is one of
     BASELINE_UNAVAILABLE_REASONS when the participant has no usable
-    behavioral baseline. ``score`` is None unless one was computed.
+    behavioral baseline. ``join_face_mismatch`` and ``liveness_failed`` are
+    hard overrides (UNVERIFIED, no score). ``score`` is None unless one was
+    computed.
     """
     weights = FUSION_WEIGHTS if weights is None else weights
     min_available_weight = (
@@ -165,6 +225,10 @@ def fuse_verification(
 
     if identity_status != "verified":
         return result(UNVERIFIED, REASON_IDENTITY_NOT_VERIFIED)
+    if join_face_mismatch:
+        return result(UNVERIFIED, REASON_FACE_MISMATCH)
+    if liveness_failed:
+        return result(UNVERIFIED, REASON_LIVENESS_FAILED)
 
     elapsed = _unit_free_seconds(window_elapsed_seconds)
     if elapsed is None or elapsed < window_seconds:
@@ -186,6 +250,108 @@ def _unit_free_seconds(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) and number >= 0 else None
+
+
+def face_match_score(distance, threshold):
+    """1 - distance / threshold clamped to [0, 1]; None when unknown.
+
+    A distance at or beyond the threshold (a mismatch) maps to 0.
+    """
+    distance = _unit_free_seconds(distance)
+    threshold = _unit_free_seconds(threshold)
+    if distance is None or not threshold:
+        return None
+    return min(1.0, max(0.0, 1.0 - distance / threshold))
+
+
+def liveness_score(outcomes, history=None):
+    """Mean of the last ``history`` outcomes (1 pass, 0 fail/timeout), or
+    None without any liveness evidence."""
+    history = LIVENESS_HISTORY_N if history is None else history
+    values = [
+        value
+        for value in (_unit(item) for item in (outcomes or ()))
+        if value is not None
+    ]
+    recent = values[-history:]
+    if not recent:
+        return None
+    return sum(recent) / len(recent)
+
+
+def evidence_inputs(evidence):
+    """(signals, overrides) from a call session's trust_evidence dict.
+
+    signals: {"face_match", "liveness"} consistency values or None.
+    overrides: keyword arguments for fuse_verification().
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    outcomes = evidence.get("liveness_outcomes")
+    outcomes = list(outcomes) if isinstance(outcomes, (list, tuple)) else []
+    latest = _unit(outcomes[-1]) if outcomes else None
+    return (
+        {
+            "face_match": face_match_score(
+                evidence.get("face_distance"), evidence.get("face_threshold")
+            ),
+            "liveness": liveness_score(outcomes),
+        },
+        {
+            "join_face_mismatch": evidence.get("join_face_mismatch") is True,
+            "liveness_failed": latest == 0.0,
+        },
+    )
+
+
+def badge_for(fused, green_min=None):
+    """GREEN / YELLOW / RED / GREY for a fused result. Pure.
+
+    CHECKING -> GREY; UNVERIFIED (identity gate, hard overrides, no usable
+    baseline, score below BADGE_YELLOW_MIN) -> RED; VERIFIED -> GREEN at or
+    above BADGE_GREEN_MIN, else YELLOW.
+    """
+    fused = fused or {}
+    green_min = BADGE_GREEN_MIN if green_min is None else green_min
+    if fused.get("status") == UNVERIFIED:
+        return RED
+    score = _unit(fused.get("score"))
+    if fused.get("status") != VERIFIED or score is None:
+        return GREY
+    return GREEN if score >= green_min else YELLOW
+
+
+def _round2(value):
+    value = _unit(value)
+    return None if value is None else round(value, 2)
+
+
+def public_dashboard(fused, badge, updated_at=None):
+    """The Trust Dashboard entry for one participant, shared with the room.
+
+    Only rounded consistency scores, configured weights, the badge and the
+    reason code: never raw distances, encodings, landmarks, logits or
+    baseline statistics.
+    """
+    fused = fused or {}
+    badge = badge if badge in BADGE_LABELS else GREY
+    detail = fused.get("signals") or {}
+    signals = {}
+    for name, public_name in PUBLIC_SIGNAL_NAMES.items():
+        item = detail.get(name) or {}
+        score = _round2(item.get("value"))
+        signals[public_name] = {
+            "score": score,
+            "available": score is not None,
+            "weight": _round2(item.get("weight", FUSION_WEIGHTS.get(name, 0.0))) or 0.0,
+        }
+    return {
+        "overall": _round2(fused.get("score")),
+        "badge": badge,
+        "label": BADGE_LABELS[badge],
+        "reason": fused.get("reason"),
+        "signals": signals,
+        "updated_at": updated_at,
+    }
 
 
 def public_result(fused):

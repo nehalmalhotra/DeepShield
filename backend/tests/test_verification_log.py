@@ -15,7 +15,9 @@ NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def _fused(**kwargs):
-    defaults = {"signals": {"behavioral": 0.9, "genconvit": 0.4}}
+    defaults = {"signals": {
+        "face_match": 0.7, "behavioral": 0.9, "genconvit": 0.4, "liveness": 1.0,
+    }}
     defaults.update(kwargs)
     return fusion.fuse_verification("verified", defaults.pop("signals"), 20.0, **defaults)
 
@@ -47,8 +49,13 @@ def test_rows_carry_score_and_per_signal_contributions(tmp_path):
     assert row["status"] == fused["status"]
     assert float(row["fused_score"]) == pytest.approx(fused["score"])
     assert float(row["verified_min_score"]) == pytest.approx(fusion.FUSION_VERIFIED_MIN_SCORE)
-    contributions = float(row["behavioral_contribution"]) + float(row["genconvit_contribution"])
+    contributions = sum(
+        float(row[f"{signal}_contribution"]) for signal in verification_log.SIGNALS
+    )
     assert contributions == pytest.approx(fused["score"])
+    assert row["badge"] == fusion.badge_for(fused)
+    assert float(row["face_match_value"]) == pytest.approx(0.7)
+    assert float(row["liveness_value"]) == pytest.approx(1.0)
     assert float(row["behavioral_value"]) == pytest.approx(0.9)
     assert float(row["behavioral_weight"]) == pytest.approx(fusion.FUSION_WEIGHTS["behavioral"])
 
@@ -110,6 +117,10 @@ def test_every_pipeline_verification_is_logged(tmp_path, monkeypatch):
                 "established",
                 {"status": "available", "snapshot": None, "reason_codes": []},
             )
+            pipeline.member["trust_evidence"] = {
+                "face_distance": 0.12, "face_threshold": 0.6,
+                "liveness_outcomes": [1.0],
+            }
             now = monitoring.time.monotonic()
             pipeline.track_started_monotonic = now - 20.0
             pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.2}
@@ -124,6 +135,24 @@ def test_every_pipeline_verification_is_logged(tmp_path, monkeypatch):
     assert len(rows) == 2
     assert rows[0]["member_id"] == "member-a"
     assert rows[0]["status"] == "verified"
-    assert float(rows[0]["fused_score"]) == pytest.approx(0.8)
-    assert float(rows[0]["behavioral_contribution"]) == pytest.approx(0.8)
+    # face 0.8 (w .30), behavioral 0.8 (w .35), liveness 1.0 (w .20); no GenConViT.
+    expected = (0.30 * 0.8 + 0.35 * 0.8 + 0.20 * 1.0) / 0.85
+    assert float(rows[0]["fused_score"]) == pytest.approx(expected)
+    assert float(rows[0]["behavioral_contribution"]) == pytest.approx(0.35 * 0.8 / 0.85)
+    assert rows[0]["genconvit_value"] == ""
+    assert rows[0]["badge"] == "green"
     assert rows[0]["baseline_status"] == "established"
+
+
+def test_a_csv_with_an_older_header_is_moved_aside(tmp_path):
+    path = tmp_path / "v.csv"
+    path.write_text("timestamp_utc,status\n2026-01-01,verified\n", encoding="utf-8")
+    log = verification_log.VerificationCsvLog(path=path, enabled=True)
+    log.record(room_id="R", member_id="m", fused=_fused(), window_elapsed_seconds=20.0,
+               identity_status="verified", baseline_status="established", now=NOW)
+
+    rows = _rows(path)
+    assert list(rows[0]) == list(verification_log.FIELDS)
+    assert len(rows) == 1
+    moved = [item for item in tmp_path.iterdir() if item.name != "v.csv"]
+    assert len(moved) == 1 and moved[0].read_text(encoding="utf-8").startswith("timestamp_utc,status")

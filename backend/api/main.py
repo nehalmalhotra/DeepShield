@@ -460,6 +460,8 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
     call_session["last_liveness_challenge_status"] = (
         "passed" if result["status"] == "passed" else "insufficient"
     )
+    if result["status"] in {"passed", "failed"}:
+        _record_liveness_outcome(call_session, result["status"] == "passed")
     call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
 
     return {
@@ -2870,8 +2872,63 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         "challenge_prompt": None,
         "challenge_started_at": None,
         "revoked": False,
+        # Server-only inputs to the Trust Dashboard (face match + liveness).
+        "trust_evidence": _new_trust_evidence(distance, gaze_passed=True),
     }
     return {"ok": True, "call_token": call_token}
+
+
+def _new_trust_evidence(face_distance=None, gaze_passed=False):
+    """Server-side evidence behind the face_match and liveness signals
+    (verification_fusion.evidence_inputs). The raw distance never leaves the
+    server; only verification_fusion.public_dashboard() scores do.
+
+    liveness_outcomes: 1.0 per pass (the join gaze check, in-call
+    challenges), 0.0 per failed or timed-out challenge, oldest first.
+    """
+    distance = None if face_distance is None else float(face_distance)
+    return {
+        "face_distance": distance,
+        "face_threshold": JOIN_FACE_MATCH_THRESHOLD,
+        "face_source": "join",
+        "join_face_mismatch": (
+            distance is not None
+            and not (math.isfinite(distance) and distance < JOIN_FACE_MATCH_THRESHOLD)
+        ),
+        "liveness_outcomes": [1.0] if gaze_passed else [],
+    }
+
+
+def _trust_evidence(call_session):
+    """This call session's trust evidence, created on first use (sessions
+    built directly, e.g. in tests, have no join distance)."""
+    evidence = call_session.get("trust_evidence")
+    if not isinstance(evidence, dict):
+        evidence = _new_trust_evidence(
+            gaze_passed=call_session.get("gaze_verification_status") == "passed"
+        )
+        call_session["trust_evidence"] = evidence
+    return evidence
+
+
+def _record_liveness_outcome(call_session, passed):
+    outcomes = _trust_evidence(call_session).setdefault("liveness_outcomes", [])
+    outcomes.append(1.0 if passed else 0.0)
+    del outcomes[:-32]
+
+
+async def _refresh_trust_dashboard(call_session):
+    """Publish this member's monitoring summary now, so the room sees a new
+    liveness outcome without waiting for the next analysed frame."""
+    room_id = call_session.get("room_id")
+    if not room_id:
+        return
+    try:
+        await livekit_monitoring.livekit_monitoring.refresh_participant(
+            room_id, _member_id(call_session)
+        )
+    except Exception:
+        logger.exception("Trust dashboard refresh failed room=%s.", room_id)
 
 
 def _join_identity_chain_failure(gaze_session, enrolled, join_encodings, join_mean):
@@ -3813,6 +3870,12 @@ def _join_room(call_session, room_id):
             "gaze_verification_status", "unavailable"
         ),
     )
+    # The same dict, so liveness outcomes and the monitor's face re-check
+    # land in one place. Never serialized: room snapshots and member
+    # updates list their fields explicitly.
+    rooms.get_room(room_id)["members"][member_id]["trust_evidence"] = (
+        _trust_evidence(call_session)
+    )
     return member_id
 
 
@@ -4064,6 +4127,7 @@ def _expire_stale_challenge(call_session):
     if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
         return False
     call_session["last_liveness_challenge_status"] = "failed"
+    _record_liveness_outcome(call_session, False)
     _clear_challenge(call_session)
     return True
 
@@ -4113,6 +4177,7 @@ async def _revoke_call_session(call_session, websocket, reason):
     })
     await _broadcast_member_state(call_session, _call_tracker(call_session).state)
     call_session["revoked"] = True
+    await _refresh_trust_dashboard(call_session)
     await websocket.close(code=4403)
 
 
@@ -4242,6 +4307,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                         tracker.state,
                     )
                     await websocket.send_json(result)
+                    await _refresh_trust_dashboard(call_session)
                 elif call_session.get("challenge_started_at") is not None:
                     _expire_stale_challenge(call_session)
                     await _revoke_call_session(
@@ -4352,6 +4418,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     tracker.state,
                 )
                 await websocket.send_json(result)
+                await _refresh_trust_dashboard(call_session)
 
             elif mtype == "challenge_response":
                 if call_session.get("occlusion_challenge") is not None:
@@ -4402,6 +4469,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                 call_session["last_liveness_challenge_status"] = (
                     "passed" if passed else "failed"
                 )
+                _record_liveness_outcome(call_session, passed)
                 _clear_challenge(call_session)
                 if not passed:
                     await _revoke_call_session(
@@ -4415,6 +4483,7 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     time.time() + _next_challenge_delay()
                 )
                 await _update_room_member(call_session, websocket, tracker.state)
+                await _refresh_trust_dashboard(call_session)
                 await websocket.send_json({
                     "type": "status",
                     "state": tracker.state,

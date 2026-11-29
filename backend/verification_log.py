@@ -8,6 +8,9 @@ Settings (environment):
 - DEEPSHIELD_VERIFICATION_CSV: "true" (default) or "false".
 - DEEPSHIELD_VERIFICATION_CSV_PATH: file path; default
   backend/logs/verification_results.csv.
+- Columns: status, badge, fused score, and value/weight/contribution for
+  each of the four signals (face_match, behavioral, genconvit, liveness).
+  A file with an older column layout is renamed aside on the first write.
 - DEEPSHIELD_VERIFICATION_TRIAL_LABEL: free-text label copied into every
   row (e.g. "genuine" or "impostor-dim-as-sim") so test calls can be split
   for FAR/FRR. Set it per test session.
@@ -34,6 +37,7 @@ FIELDS = (
     "room_id",
     "member_id",
     "status",
+    "badge",
     "reason",
     "fused_score",
     "verified_min_score",
@@ -76,6 +80,7 @@ class VerificationCsvLog:
         )
         self._lock = threading.Lock()
         self._failing = False
+        self._header_checked = False
 
     def row(self, *, room_id, member_id, fused, window_elapsed_seconds,
             identity_status, baseline_status, now=None):
@@ -86,6 +91,7 @@ class VerificationCsvLog:
             "room_id": room_id,
             "member_id": member_id,
             "status": fused["status"],
+            "badge": verification_fusion.badge_for(fused),
             "reason": fused["reason"],
             "fused_score": _cell(fused.get("score")),
             "verified_min_score": _cell(verification_fusion.FUSION_VERIFIED_MIN_SCORE),
@@ -110,6 +116,7 @@ class VerificationCsvLog:
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_if_header_changed()
                 new_file = not self.path.exists() or self.path.stat().st_size == 0
                 with self.path.open("a", newline="", encoding="utf-8") as handle:
                     writer = csv.DictWriter(handle, fieldnames=FIELDS)
@@ -129,6 +136,26 @@ class VerificationCsvLog:
             if self._failing:
                 logger.warning("Verification CSV %s is writable again.", self.path)
             self._failing = False
+
+
+    def _rotate_if_header_changed(self):
+        """Move aside a CSV written with other columns (e.g. before a signal
+        was added), so one file never mixes two layouts. Checked once per
+        process; after that this process writes the only layout."""
+        if self._header_checked:
+            return
+        self._header_checked = True
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return
+        with self.path.open(newline="", encoding="utf-8") as handle:
+            header = next(csv.reader(handle), None)
+        if header == list(FIELDS):
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.path.rename(self.path.with_name(f"{self.path.stem}.{stamp}{self.path.suffix}"))
+        logger.warning(
+            "Verification CSV %s had different columns; moved it aside.", self.path
+        )
 
 
 verification_csv = VerificationCsvLog()
