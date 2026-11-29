@@ -706,12 +706,16 @@ export default function VerificationPage() {
   // passed gaze session as its gate.
   const handleGazePass = useCallback(() => startActionPrompts(), [startActionPrompts]);
 
-  // Fail open, exactly as before: a gaze step that cannot run must not block
-  // enrollment, so fall straight through to the action prompts.
   const handleGazeFail = useCallback((reason) => {
-    console.warn(`[gaze] gaze step unavailable (${reason}) — falling through to action prompts`);
-    startActionPrompts();
-  }, [startActionPrompts]);
+    console.warn(`[gaze] gaze step unavailable (${reason})`);
+    const messages = {
+      no_session: "Could not start the gaze check. Please try again.",
+      network: "The gaze check could not be reached. Please try again.",
+      reveal_failed: "Could not load the next gaze target. Please try again.",
+    };
+    setConsentError(messages[reason] || "The next enrollment step could not be completed. Please try again.");
+    setStage("consent");
+  }, []);
 
   /* ─── Render ── */
   if (loading) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading">Preparing liveness check…</div></div>);
@@ -728,7 +732,7 @@ export default function VerificationPage() {
       <style>{styles}</style>
       <NavBar />
 
-      {phase === PHASE.INTRO && (
+      {stage === "consent" && (
         <div className="overlay">
           <div className="overlay-card">
             <h2>Consent for verification</h2>
