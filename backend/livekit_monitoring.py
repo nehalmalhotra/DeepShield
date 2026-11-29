@@ -1862,6 +1862,9 @@ class LiveKitMonitoringService:
                 identity,
                 member,
                 "waiting_for_video" if monitor.connected else "worker_unavailable",
+                # The worker's real state (loading / not enough data / ...),
+                # not the default "unavailable", before the first summary.
+                self.deepfake_worker.snapshot(room_id, identity),
             )
             for identity, member in room["members"].items()
         ]

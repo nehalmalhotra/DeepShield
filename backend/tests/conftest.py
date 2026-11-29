@@ -10,6 +10,9 @@ os.environ["DEEPSHIELD_VERIFICATION_CSV"] = "false"
 # Tests stub dlib in this process; a separate encoder process would not see
 # the stubs (see ml_signals.compute_encoding_at).
 os.environ["DEEPSHIELD_DLIB_SUBPROCESS"] = "false"
+# A developer's backend/.env may enable GenConViT (load_dotenv in api/main.py
+# never overrides a set variable); tests that need the worker pass settings.
+os.environ["DEEPSHIELD_GENCONVIT_ENABLED"] = "false"
 
 
 import pytest
