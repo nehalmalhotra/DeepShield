@@ -8,6 +8,7 @@ from test_support import stub_mediapipe
 import escalation
 from validators.occlusionChallenge import (
     OCCLUSION_PROMPTS,
+    EnrollmentOcclusionEvaluator,
     OcclusionChallengeEvaluator,
 )
 
@@ -90,6 +91,40 @@ def _run_cover_challenge(prompt, covering_hands):
     return evaluator
 
 
+def test_enrollment_occlusion_requires_a_hand_overlapping_the_face():
+    face = _face()
+    hand = _hand(0.35, 0.65, 0.30, 0.70)
+    evaluator = EnrollmentOcclusionEvaluator(required_frames=3)
+
+    passed = evaluator.evaluate(
+        [face, face, face, face, face],
+        [[], [hand], [hand], [hand], []],
+        [1, 1, 1, 1, 1],
+    )
+    absent_hand = evaluator.evaluate(
+        [face, face, face, face, face],
+        [[], [], [], [], []],
+        [1, 1, 1, 1, 1],
+    )
+
+    assert passed["passed"] is True
+    assert absent_hand["passed"] is False
+
+
+def test_enrollment_occlusion_can_use_lost_landmarks_only_with_overlapping_hand():
+    face = _face()
+    hand = _hand(0.35, 0.65, 0.30, 0.70)
+    evaluator = EnrollmentOcclusionEvaluator(required_frames=2)
+
+    result = evaluator.evaluate(
+        [face, None, None, face],
+        [[], [hand], [hand], []],
+        [1, 0, 0, 1],
+    )
+
+    assert result["passed"] is True
+
+
 def _call_session(token, **overrides):
     tracker = escalation.EscalationTracker()
     record = {
@@ -123,10 +158,10 @@ def test_right_eye_occlusion_requires_cover_and_release():
     assert evaluator.finish()["status"] == "passed"
 
 
-def test_wrong_eye_does_not_pass_left_eye_challenge():
+def test_either_eye_passes_direction_neutral_eye_challenge():
     evaluator = _run_cover_challenge("cover_left_eye", [_eye_hand(left=False)])
 
-    assert evaluator.finish()["status"] == "failed"
+    assert evaluator.finish()["status"] == "passed"
 
 
 def test_mouth_occlusion_is_verified():
@@ -159,6 +194,24 @@ def test_hand_movement_right_to_left_is_directionally_verified():
         evaluator.process_frame(face, [_hand(center_x - 0.02, center_x + 0.02, 0.44, 0.56)])
 
     assert evaluator.finish()["status"] == "passed"
+
+
+def test_direction_neutral_hand_movement_accepts_either_direction():
+    evaluator = OcclusionChallengeEvaluator("move_hand_left_to_right")
+    face = _face()
+    for center_x in (0.92, 0.80, 0.60, 0.40, 0.20, 0.08):
+        evaluator.process_frame(
+            face, [_hand(center_x - 0.02, center_x + 0.02, 0.44, 0.56)],
+        )
+
+    assert evaluator.finish()["status"] == "passed"
+
+
+def test_call_occlusion_prompt_labels_do_not_expose_a_direction():
+    assert OCCLUSION_PROMPTS
+    for label in OCCLUSION_PROMPTS.values():
+        assert "left" not in label.lower()
+        assert "right" not in label.lower()
 
 
 def test_hand_not_detected_does_not_pass():

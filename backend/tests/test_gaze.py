@@ -3,6 +3,8 @@ cv_engine.estimate_gaze / check_gaze_at_target (real CV, not stubbed), and
 sessions.py's gaze sequence generation + late-reveal. Synthetic landmark
 arrays only — no camera involved.
 """
+import pytest
+
 import cv_engine
 import sessions
 
@@ -84,6 +86,33 @@ def test_check_gaze_at_target_fails_for_wrong_direction():
     assert cv_engine.check_gaze_at_target(toward_right, target_x=-1.0, target_y=0.0) is False
 
 
+def test_gaze_dx_0597_toward_target_passes():
+    baseline = [_make_landmarks()] * 3
+    toward_target = baseline + [_make_landmarks(iris_offset_x=0.002985)] * 5
+    detail = cv_engine.gaze_check_detail(toward_target, target_x=1.0, target_y=0.0)
+    assert detail["dx"] == pytest.approx(0.0597)
+    assert detail["passed"] is True
+
+
+def test_gaze_x_movement_in_the_wrong_direction_fails():
+    baseline = [_make_landmarks()] * 3
+    wrong_way = baseline + [_make_landmarks(iris_offset_x=-0.002985)] * 5
+    assert cv_engine.check_gaze_at_target(wrong_way, target_x=1.0, target_y=0.0) is False
+
+
+def test_upward_corner_target_needs_x_only():
+    baseline = [_make_landmarks()] * 3
+    horizontal_only = baseline + [_make_landmarks(iris_offset_x=0.002985)] * 5
+    detail = cv_engine.gaze_check_detail(horizontal_only, target_x=1.0, target_y=-1.0)
+    assert detail["x_required"] is True
+    assert detail["y_required"] is False
+    assert detail["passed"] is True
+
+
+def test_gaze_target_pool_never_contains_pure_up_target():
+    assert (0.0, -1.0) not in sessions.GAZE_TARGET_POOL
+
+
 def test_check_gaze_at_target_fails_for_fixed_stare():
     # Never moves from an already-near-target position — must fail, since
     # a replay/fixed stare shouldn't be able to pass every target.
@@ -112,6 +141,38 @@ def test_create_gaze_session_has_n_dot_slots():
     assert session["kind"] == "gaze"
     assert session["dot_count"] == 3
     assert session["last_revealed_target"] == [None, None, None]  # nothing revealed yet
+
+
+def test_enrollment_gaze_retries_are_unlimited():
+    session_id, session = sessions.create_gaze_session(dot_count=1)
+    session["enrollment_session_id"] = "enrollment-session"
+    try:
+        for attempt in range(1, 8):
+            revealed = sessions.reveal_gaze(session_id, 0)
+            assert revealed["attempt"] == attempt
+            attempt_number, error = sessions.begin_gaze_verify(session, 0)
+            assert error is None
+            assert attempt_number == attempt
+            assert sessions.record_gaze_result(session, 0, False) is None
+        assert session["dead_reason"] is None
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_join_gaze_allows_five_attempts_per_dot():
+    session_id, session = sessions.create_gaze_session(dot_count=1)
+    try:
+        for attempt in range(1, 6):
+            revealed = sessions.reveal_gaze(session_id, 0)
+            assert revealed["attempt"] == attempt
+            assert revealed["max_attempts"] == 5
+            attempt_number, error = sessions.begin_gaze_verify(session, 0)
+            assert (attempt_number, error) == (attempt, None)
+            dead_reason = sessions.record_gaze_result(session, 0, False)
+        assert dead_reason == "attempts_exhausted"
+        assert sessions.reveal_gaze(session_id, 0)["error"] == "gaze_session_dead"
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
 
 
 def test_create_gaze_session_default_is_enroll_count():

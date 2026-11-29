@@ -1,8 +1,8 @@
 export const ACTION_TIPS = {
   smile: "Smile wide, showing your teeth",
   blink: "Blink normally, once",
-  turn_left: "Turn your head clearly to YOUR left and hold briefly",
-  turn_right: "Turn your head clearly to YOUR right and hold briefly",
+  turn_left: "Turn your head to one side and hold briefly",
+  turn_right: "Turn your head to one side and hold briefly",
   nod: "Nod your head downward, clearly",
   raise_eyebrows: "Raise your eyebrows high, like you're surprised",
   open_mouth: "Open your mouth wide",

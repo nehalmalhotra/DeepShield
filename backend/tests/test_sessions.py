@@ -89,6 +89,100 @@ def test_continuity_flags_large_gap_between_monitor_heartbeats():
     assert session["continuity_broken"] is True
 
 
+def test_occlusion_is_in_the_enrollment_pool_and_can_be_a_retry():
+    assert "occlusion" in sessions.ENROLLMENT_PROMPTS
+    assert "occlusion" not in sessions.PROMPTS  # enrollment only, never in-call
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "blink_smile"
+    drawn = {sessions._retry_action(session, 0, "blink_smile") for _ in range(400)}
+    assert "occlusion" in drawn
+    assert "blink_smile" not in drawn
+
+
+def test_a_reveal_alone_does_not_excuse_a_heartbeat_gap():
+    # Only an in-flight submission excuses a gap, not the countdown/reveal.
+    _, session = _fresh_session(prompt_count=1)
+    session["last_monitor_ts"] = 0
+    session["prompts"][0] = "blink_smile"
+
+    assert sessions.reveal(session["session_id"], 0, now_ms=5000)["attempt"] == 1
+    sessions.check_monitor_continuity(
+        session, [sessions.CONTINUITY_GAP_MS + 1000], [True],
+    )
+
+    assert session["continuity_broken"] is True
+
+
+def test_in_flight_step_submission_is_exempt_from_heartbeat_gap():
+    _, session = _fresh_session(prompt_count=1)
+    session["last_monitor_ts"] = 0
+    session["prompts"][0] = "blink_smile"
+    sessions.reveal(session["session_id"], 0, now_ms=0)
+    timing, error = sessions.begin_action_verify(
+        session, 0, 1, received_ms=1000,
+    )
+    assert error is None
+    assert timing["attempt"] == 1
+
+    sessions.check_monitor_continuity(session, [5000], [True])
+    assert session["continuity_broken"] is False
+
+    sessions.finish_action_attempt(session, 0, False)
+    assert session["action_verify_started_ms"] is None
+    assert session["action_verify_gap_cap_ms"] is None
+
+
+def test_in_flight_submission_excuses_at_most_window_plus_grace():
+    _, session = _fresh_session(prompt_count=1)
+    session["last_monitor_ts"] = 0
+    session["prompts"][0] = "blink_smile"
+    sessions.reveal(session["session_id"], 0, now_ms=0)
+    sessions.begin_action_verify(session, 0, 1, received_ms=500)
+    cap = session["action_verify_gap_cap_ms"]
+    assert cap == min(
+        sessions.ACTION_RESPONSE_WINDOW_MS + sessions.ACTION_NETWORK_GRACE_MS,
+        sessions.ACTION_SUBMISSION_GAP_CAP_MS,
+    )
+
+    # The camera never comes back: past the cap the gap counts again, and
+    # the timed-out submission no longer excuses anything.
+    sessions.check_monitor_continuity(
+        session, [500 + cap + sessions.CONTINUITY_GAP_MS + 100], [True],
+    )
+    assert session["continuity_broken"] is True
+    assert session["action_verify_started_ms"] is None
+
+
+def test_in_flight_gap_cap_never_exceeds_ten_seconds():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "continuous_blink_5sec"
+    sessions.reveal(session["session_id"], 0, now_ms=0)
+    session["action_window_ms"][0] = 60000  # a very long action window
+    sessions.begin_action_verify(session, 0, 1, received_ms=100)
+    assert session["action_verify_gap_cap_ms"] == 10000
+
+
+def test_occlusion_exempts_missing_faces_only_during_its_response_window():
+    _, session = _fresh_session(prompt_count=1)
+    session["prompts"][0] = "occlusion"
+    sessions.reveal(session["session_id"], 0, now_ms=1000)
+
+    window_end = 1000 + sessions.action_response_window_ms("occlusion")
+    sessions.check_monitor_continuity(
+        session, [1000, 2000, window_end], [False, False, False],
+    )
+    assert session["continuity_broken"] is False
+    assert session["monitor_consecutive_no_face"] == 0
+
+    sessions.check_monitor_continuity(
+        session,
+        [window_end + 100, window_end + 200, window_end + 300],
+        [False, False, False],
+    )
+    assert session["continuity_broken"] is True
+    assert session["continuity_broken_reason"].startswith("consecutive_no_face")
+
+
 def test_continuity_flags_consecutive_no_face():
     _, session = _fresh_session()
     timestamps = [0, 100, 200, 300]

@@ -39,20 +39,12 @@ def checkActionCondition(action, lm, neutral_smile_ratio=0.0):
             SMILE_RATIO_DELTA
         )
 
-    elif action == "turn_left":
-        # positive yaw = user turned to their own right (see landmarkUtils.getYaw)
-        # turn_left threshold is negative → user's left
-        return (
-            getYaw(lm) <
-            THRESHOLDS["blink_turn_left"]["yaw"]
+    elif action in {"turn_left", "turn_right"}:
+        threshold = min(
+            abs(THRESHOLDS["blink_turn_left"]["yaw"]),
+            abs(THRESHOLDS["blink_turn_right"]["yaw"]),
         )
-
-    elif action == "turn_right":
-        # turn_right threshold is positive → user's right
-        return (
-            getYaw(lm) >
-            THRESHOLDS["blink_turn_right"]["yaw"]
-        )
+        return abs(getYaw(lm)) > threshold
 
     elif action == "nod":
 

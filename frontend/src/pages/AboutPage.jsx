@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import NavBar from "../components/NavBar";
 
 const styles = `
@@ -576,8 +576,6 @@ function FadeIn({ children, delay = 0 }) {
 }
 
 export default function AboutPage() {
-  const [activeNav] = useState("About Us");
-
   return (
     <>
       <style>{styles}</style>

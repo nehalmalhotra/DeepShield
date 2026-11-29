@@ -195,3 +195,33 @@ def test_a_real_camera_gap_still_breaks_continuity_and_says_why(monkeypatch, cap
     assert flags["continuity_ok"] is False
     assert session["continuity_broken_reason"].startswith("monitor_gap gap_ms=")
     assert any("Enrollment continuity broken" in r.getMessage() for r in caplog.records)
+
+
+def test_missing_camera_frame_breaks_continuity_immediately(monkeypatch):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch)
+    try:
+        response = client.post(
+            "/enroll/monitor", headers=headers,
+            json={"session_id": session_id, "frame": None},
+        )
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "monitor_frame_missing"
+    assert session["continuity_broken"] is True
+    assert session["continuity_broken_reason"] == "monitor_frame_missing"
+
+
+def test_consecutive_missing_faces_still_break_continuity(monkeypatch):
+    session_id, session = _session()
+    client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
+    try:
+        for _ in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE):
+            flags = _heartbeat(client, headers, session_id)
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert flags["continuity_ok"] is False
+    assert session["continuity_broken_reason"].startswith("consecutive_no_face")

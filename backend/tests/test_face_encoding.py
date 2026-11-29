@@ -267,11 +267,17 @@ def test_enrollment_frames_without_a_mediapipe_face_never_reach_dlib(monkeypatch
     )
     monkeypatch.setattr(
         main, "_decode_frame",
-        lambda data: np.full((8, 8, 3), 1 if data == "frame-with-face" else 2, np.uint8),
+        lambda data: (
+            np.full((8, 8, 3), 1, np.uint8)
+            if data == "frame-with-face"
+            else np.full((1, 1, 3), 3, np.uint8)
+            if data.startswith("frame-with-invalid-box")
+            else np.full((8, 8, 3), 2, np.uint8)
+        ),
     )
     stub_mediapipe(
         monkeypatch,
-        lambda frame: _face_points() if frame[0, 0, 0] == 1 else None,
+        lambda frame: _face_points() if frame[0, 0, 0] != 2 else None,
     )
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: True)
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
@@ -287,8 +293,15 @@ def test_enrollment_frames_without_a_mediapipe_face_never_reach_dlib(monkeypatch
     try:
         result = main._do_verify_prompt(
             phone, session_id, 0,
-            ["frame-with-face", "frame-without-face"], [1000.0, 1150.0], [], [], None,
-            **reveal_for_verify(main, phone, session_id, 0, 2),
+            [
+                "frame-with-face",
+                "frame-with-invalid-box-1",
+                "frame-with-invalid-box-2",
+                "frame-with-invalid-box-3",
+                "frame-without-face",
+            ],
+            [1000.0, 1150.0, 1300.0, 1450.0, 1600.0], [], [], None,
+            **reveal_for_verify(main, phone, session_id, 0, 5),
         )
     finally:
         sessions.SESSIONS.pop(session_id, None)

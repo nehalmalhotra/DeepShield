@@ -18,6 +18,7 @@ Usage:
   python scripts/gaze_dx_distribution.py server.log [--format attempt|debug]
 """
 import argparse
+import os
 import re
 import sys
 from collections import Counter
@@ -30,10 +31,19 @@ FIELD = re.compile(r"\b(dx|dy|x_required|y_required|gaze_passed|reason|gaze_reas
 
 
 def _cv_engine_minimum(name):
-    """Read GAZE_MOVEMENT_MIN_X/Y from cv_engine.py's source, so the report
-    never drifts from the real thresholds (and needs no mediapipe import)."""
+    """Read the configured threshold, with the source default as a fallback."""
+    configured = os.getenv(name)
+    if configured is not None:
+        return float(configured)
     source = (Path(__file__).resolve().parents[1] / "cv_engine.py").read_text(encoding="utf-8")
-    return float(re.search(rf"^{name}\s*=\s*([0-9.]+)", source, re.M).group(1))
+    match = re.search(
+        rf"^{name}\s*=\s*_positive_float_env\(['\"]{name}['\"],\s*([0-9.]+)",
+        source,
+        re.M,
+    )
+    if match is None:
+        raise ValueError(f"Could not find default value for {name} in cv_engine.py")
+    return float(match.group(1))
 
 
 MIN_X = _cv_engine_minimum("GAZE_MOVEMENT_MIN_X")

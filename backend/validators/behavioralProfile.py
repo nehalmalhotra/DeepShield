@@ -14,6 +14,8 @@ from validators.behavioralRisk import (
 
 BEHAVIORAL_PROFILE_VERSION = 1
 BEHAVIORAL_BASELINE_VERSION = 1
+# Enrollment prompts whose frames never feed baseline statistics.
+BASELINE_EXCLUDED_PROMPTS = frozenset({"occlusion"})
 
 
 def _read_positive_float(name, default):
@@ -812,6 +814,7 @@ def _successful_session_summary(session, session_id, created_at):
     attempts = session.get("behavioral_attempts", {})
     prompt_summaries = []
     attempt_summaries = []
+    excluded_prompts = []
     session_resolution = None
 
     if len(prompt_results) != len(session.get("prompts", [])):
@@ -832,6 +835,16 @@ def _successful_session_summary(session, session_id, created_at):
             or attempt.get("prompt_id") != prompt_id
         ):
             raise ValueError("behavioral_success_attempt_incomplete")
+
+        if prompt_id in BASELINE_EXCLUDED_PROMPTS:
+            # The step had to pass, but a hand over the face is not normal
+            # facial behavior: none of its frames feed the baseline.
+            excluded_prompts.append({
+                "prompt_index": prompt_index,
+                "prompt_id": prompt_id,
+                "successful_attempt_number": attempt_number,
+            })
+            continue
 
         summary = summarize_attempt(attempt)
         session_resolution = session_resolution or summary["capture_resolution"]
@@ -878,6 +891,8 @@ def _successful_session_summary(session, session_id, created_at):
         "prompt_summaries": prompt_summaries,
         "attempt_summaries": attempt_summaries,
     }
+    if excluded_prompts:
+        result["baseline_excluded_prompts"] = excluded_prompts
     if session_resolution is not None:
         result["capture_resolution"] = session_resolution
     return result

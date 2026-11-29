@@ -166,7 +166,7 @@ const PHASE = {
 };
 
 // Reveal / verify errors after which this enrollment session can't go on.
-const DEAD_SESSION_ERRORS = new Set(["session_dead", "attempts_exhausted"]);
+const DEAD_SESSION_ERRORS = new Set(["session_dead"]);
 // Stop capturing slightly before the window ends so the upload lands in it.
 const CAPTURE_MARGIN_MS = 150;
 
@@ -176,7 +176,8 @@ const ACTION_FAILURE_MESSAGES = {
   frames_outside_response_window: "The capture did not line up with the response window.",
   capture_timing_required: "The capture was missing timing data.",
   not_revealed: "That action had already been answered.",
-  attempts_exhausted: "Both attempts on this step were used.",
+  verify_required: "The last action is still open. Wait a few seconds, then try again.",
+  face_mismatch: "The face did not match the enrolled user. This session has ended.",
   session_dead: "This verification session has ended.",
   skipped: "Skipped (development only) — counted as a failure.",
 };
@@ -200,11 +201,9 @@ export default function VerificationPage() {
   const [countdownSeconds, setCountdownSeconds] = useState(3);
   const [skipAllowed, setSkipAllowed] = useState(false);
   // The action revealed for the current attempt: {prompt, instruction,
-  // param, attempt, max_attempts, response_window_ms}.
+  // param, attempt, response_window_ms}.
   const [currentAction, setCurrentAction] = useState(null);
   const [sessionDead, setSessionDead] = useState(false);
-  // Bumped by "Start over" to throw the dead session away and load a fresh one.
-  const [challengeRound, setChallengeRound] = useState(0);
   const [loading, setLoading] = useState(true);
   const [evidenceRetentionSeconds, setEvidenceRetentionSeconds] = useState(null);
   const [consentGiven, setConsentGiven] = useState(false);
@@ -261,8 +260,10 @@ export default function VerificationPage() {
   });
 
   // Monitor capture streams one bounded frame at a time to the server.
-  const monitorUploadInFlightRef = useRef(false);
   const monitorCanvasRef = useRef(null);
+  const cameraReadyRef = useRef(false);
+  const cameraLostRef = useRef(false);
+  const cameraLossReportedRef = useRef(false);
 
   /* ── Fetch challenge ── */
   useEffect(() => {
@@ -300,7 +301,7 @@ export default function VerificationPage() {
         setChallengeError("Could not load the enrollment challenge. Please try again.");
       })
       .finally(() => setLoading(false));
-  }, [navigate, token, challengeRound]);
+  }, [navigate, token]);
 
   /* ── Camera + canvas loop (action prompts only — the gaze step runs its
         own camera inside <GazeChallenge>, so only one stream is ever live) ── */
@@ -311,12 +312,22 @@ export default function VerificationPage() {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" }, audio: false });
         streamRef.current = stream;
+        cameraReadyRef.current = false;
+        cameraLostRef.current = false;
+        cameraLossReportedRef.current = false;
         if (!mounted) return;
         const video = videoRef.current;
         const canvas = canvasRef.current;
         video.srcObject = stream;
         video.playsInline = true;
         await video.play();
+        cameraReadyRef.current = true;
+        for (const track of stream.getVideoTracks()) {
+          track.addEventListener("ended", () => {
+            cameraReadyRef.current = false;
+            cameraLostRef.current = true;
+          });
+        }
         const ctx = canvas.getContext("2d");
 
         // Create off-screen canvas for monitor captures
@@ -352,7 +363,11 @@ export default function VerificationPage() {
           animRef.current = requestAnimationFrame(loop);
         };
         loop();
-      } catch (err) { console.error("Camera error:", err); }
+      } catch (err) {
+        console.error("Camera error:", err);
+        cameraReadyRef.current = false;
+        cameraLostRef.current = true;
+      }
     })();
     return () => {
       mounted = false;
@@ -361,26 +376,33 @@ export default function VerificationPage() {
     };
   }, [stage]);
 
-  /* ── Bounded server-side monitoring heartbeat (1 frame/sec) ── */
+  /* ── Independent server-side monitoring heartbeat (1 frame/sec) ── */
   useEffect(() => {
-    if (!monitoring || stage !== "actions" || !sessionId) return;
+    if (!monitoring || !sessionId) return;
     const id = setInterval(() => {
       const video = videoRef.current;
       const mCanvas = monitorCanvasRef.current;
-      if (
-        monitorUploadInFlightRef.current ||
-        !video ||
-        !mCanvas ||
-        video.readyState < 2
-      ) return;
-      const ctx = mCanvas.getContext("2d");
-      mCanvas.width = 480;
-      mCanvas.height = Math.round(480 * (video.videoHeight || 480) / (video.videoWidth || 640));
-      ctx.drawImage(video, 0, 0, mCanvas.width, mCanvas.height);
+      let frame = null;
+      if (video && mCanvas && video.readyState >= 2 && !cameraLostRef.current) {
+        const ctx = mCanvas.getContext("2d");
+        mCanvas.width = 480;
+        mCanvas.height = Math.round(480 * (video.videoHeight || 480) / (video.videoWidth || 640));
+        ctx.drawImage(video, 0, 0, mCanvas.width, mCanvas.height);
+        cameraReadyRef.current = true;
+        cameraLossReportedRef.current = false;
+      } else if (cameraReadyRef.current || cameraLostRef.current) {
+        if (cameraLossReportedRef.current) return;
+        cameraLossReportedRef.current = true;
+      } else {
+        return;
+      }
       try {
-        const frame = mCanvas.toDataURL("image/jpeg", 0.6);
+        if (!cameraLostRef.current && video?.readyState >= 2) {
+          frame = mCanvas.toDataURL("image/jpeg", 0.6);
+        }
         const requestId = createEnrollmentRequestId();
-        monitorUploadInFlightRef.current = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 2500);
         fetch("/enroll/monitor", {
           method: "POST",
           headers: {
@@ -389,6 +411,7 @@ export default function VerificationPage() {
             ...authHeaders(),
           },
           body: JSON.stringify({ session_id: sessionId, frame }),
+          signal: controller.signal,
         })
           .then(async response => {
             const data = await response.json().catch(() => ({}));
@@ -407,14 +430,14 @@ export default function VerificationPage() {
             });
           })
           .finally(() => {
-            monitorUploadInFlightRef.current = false;
+            clearTimeout(timeout);
           });
       } catch (error) {
         console.error("Enrollment monitor frame capture failed:", error);
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [monitoring, stage, sessionId]);
+  }, [monitoring, sessionId]);
 
   /* ── "Get ready" countdown, then late reveal, then capture at once ── */
   useEffect(() => {
@@ -424,8 +447,7 @@ export default function VerificationPage() {
       return () => clearTimeout(id);
     }
 
-    // Each reveal costs one of the step's two attempts, so it must never
-    // fire twice (an effect re-run, StrictMode's double invoke).
+    // A reveal must never fire twice (an effect re-run, StrictMode's double invoke).
     if (revealInFlightRef.current) return;
     revealInFlightRef.current = true;
     fetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
@@ -534,7 +556,7 @@ export default function VerificationPage() {
         const ok = !!data.ok;
         const dead = !!data.session_dead;
         console.log(
-          `[verify] step=${index} attempt=${data.attempt}/${data.max_attempts} ok=${ok} ` +
+          `[verify] step=${index} attempt=${data.attempt} ok=${ok} ` +
           `detail=${data.detail || ""} session_dead=${dead}`
         );
         setSessionDead(dead);
@@ -542,7 +564,6 @@ export default function VerificationPage() {
           ok,
           dead,
           detail: (dead && data.dead_reason) ? data.dead_reason : (data.detail || ""),
-          attemptsRemaining: data.attempts_remaining,
         });
         // Update the ref synchronously (source of truth for finalization)
         // alongside the state (source of truth for rendering) — see the
@@ -649,27 +670,6 @@ export default function VerificationPage() {
         setResults(resultsRef.current);
         advanceOrFinish();
       });
-  };
-
-  // A dead session can't be retried: start a whole new enrollment session
-  // (consent, gaze and a fresh set of actions).
-  const handleStartOver = () => {
-    clearTimeout(captureEndTimerRef.current);
-    capturingRef.current = false;
-    resultsRef.current = [];
-    setResults([]);
-    setIndex(0);
-    setCurrentAction(null);
-    setLastResult(null);
-    setSessionDead(false);
-    setSessionIntegrity(null);
-    setMonitoring(false);
-    setConsentGiven(false);
-    setSessionId(null);
-    setLoading(true);
-    setStage("consent");
-    setPhase(PHASE.INTRO);
-    setChallengeRound(n => n + 1);
   };
 
   const handleStartVerification = async () => {
@@ -794,7 +794,7 @@ export default function VerificationPage() {
               <div className="prompt-card">
                 <div className="prompt-label">
                   Step {index + 1} of {promptCount}
-                  {currentAction?.attempt > 1 ? ` · attempt ${currentAction.attempt} of ${currentAction.max_attempts}` : ""}
+                  {currentAction?.attempt > 1 ? ` · attempt ${currentAction.attempt}` : ""}
                 </div>
                 <div className="prompt-text">{phase === PHASE.COUNTDOWN ? "Get ready" : currentLabel}</div>
 
@@ -807,11 +807,6 @@ export default function VerificationPage() {
 
                 {phase === PHASE.CAPTURING && (
                   <>
-                    {currentAction?.param && (
-                      <div className="direction-reveal">
-                        {currentAction.param === "left" ? "← YOUR LEFT" : "YOUR RIGHT →"}
-                      </div>
-                    )}
                     <div className="countdown">{captureTimer}</div>
                     <div className="countdown-sub">Do it now</div>
                   </>
@@ -828,14 +823,12 @@ export default function VerificationPage() {
                     )}
                     {!lastResult.ok && (sessionDead || lastResult.dead ? (
                       <div style={{ marginTop: 12 }}>
-                        <div className="detail">This verification session has ended. Start again with a new set of actions.</div>
-                        <button className="retry-btn" onClick={handleStartOver}>Start over</button>
+                        <div className="detail">This verification session has ended and cannot be restarted from this step.</div>
                       </div>
                     ) : (
                       <div style={{ marginTop: 12 }}>
                         <button className="retry-btn" onClick={handleRetry}>
-                          Try again{typeof lastResult.attemptsRemaining === "number"
-                            ? ` (${lastResult.attemptsRemaining} left, new action)` : ""}
+                          Try again with a new action
                         </button>
                         {skipAllowed && (
                           <button className="skip-btn" onClick={handleSkip} title="Development only: counts as a failure">

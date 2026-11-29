@@ -12,20 +12,14 @@ const MiniAvatar = () => (
 
 function NavBar() {
   const location = useLocation();
-  const [isLoggedIn, setIsLoggedIn] = useState(() => (
+  // Read on every render: a route change re-renders via useLocation, and an
+  // auth event bumps authVersion to force a re-render.
+  const [, setAuthVersion] = useState(0);
+  const isLoggedIn = (
     !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
-  ));
+  );
 
-  const syncAuth = useCallback(() => {
-    setIsLoggedIn(
-      !!localStorage.getItem("ds_user") && !!localStorage.getItem("ds_token")
-    );
-  }, []);
-
-  useEffect(() => {
-    // Re-check on route change
-    syncAuth();
-  }, [location, syncAuth]);
+  const syncAuth = useCallback(() => setAuthVersion(v => v + 1), []);
 
   useEffect(() => {
     // Listen for custom auth event and cross-tab storage event

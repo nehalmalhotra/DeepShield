@@ -126,6 +126,11 @@ def gaze_env(monkeypatch):
             "x_required": True,
             "y_required": False,
             "reason": "pass" if state["passed"] else "no_x_movement",
+            "x_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_X,
+            "y_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_Y,
+            "opposite_y_threshold": main.cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+            "off_axis_tolerance": main.cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
+            "axis_epsilon": main.cv_engine.GAZE_TARGET_AXIS_EPS,
         },
     )
     main.CALL_TOKENS.clear()
@@ -242,7 +247,7 @@ def test_same_person_passes_after_one_gaze_retry(gaze_env):
     gaze["passed"] = False
     missed = driver.step(phone, session_id, 0, "A")
     assert missed["ok"] is False
-    assert missed["attempts_remaining"] == 1
+    assert missed["attempts_remaining"] == 4
     assert missed["session_dead"] is False
 
     gaze["passed"] = True
@@ -400,23 +405,25 @@ def test_step_frames_need_exactly_one_face(gaze_env, person, detail):
     # Not fatal on its own: it costs one attempt.
     assert result["session_dead"] is False
     assert result["final"] is None
-    assert result["attempts_remaining"] == 1
+    assert result["attempts_remaining"] == 4
 
 
-# ── retry cap ───────────────────────────────────────────────────────────────
+# ── join retry cap ─────────────────────────────────────────────────────────
 
-def test_two_failed_attempts_kill_the_session(gaze_env):
+def test_five_failed_attempts_kill_the_session(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
     gaze["passed"] = False
 
-    first = driver.step(phone, session_id, 0, "A")
-    assert (first["attempt"], first["session_dead"]) == (1, False)
-    second = driver.step(phone, session_id, 0, "A")
-    assert (second["attempt"], second["session_dead"]) == (2, True)
-    assert second["attempts_remaining"] == 0
-    assert second["dead_reason"] == "attempts_exhausted"
+    for attempt in range(1, 5):
+        result = driver.step(phone, session_id, 0, "A")
+        assert (result["attempt"], result["session_dead"]) == (attempt, False)
+        assert result["attempts_remaining"] == 5 - attempt
+    fifth = driver.step(phone, session_id, 0, "A")
+    assert (fifth["attempt"], fifth["session_dead"]) == (5, True)
+    assert fifth["attempts_remaining"] == 0
+    assert fifth["dead_reason"] == "attempts_exhausted"
 
     gaze["passed"] = True
     assert driver.reveal(phone, session_id, 0)["error"] == "gaze_session_dead"
@@ -424,17 +431,17 @@ def test_two_failed_attempts_kill_the_session(gaze_env):
     assert sessions.SESSIONS[session_id]["dead_reason"] == "attempts_exhausted"
 
 
-def test_third_reveal_of_a_failing_index_is_refused(gaze_env):
-    """Reveal-only probing also counts: the old flow let one session reveal
-    index 1 five times until it passed."""
-    driver, _ = gaze_env
+def test_sixth_reveal_of_a_failing_index_is_refused(gaze_env):
+    driver, gaze = gaze_env
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
+    gaze["passed"] = False
 
-    assert driver.reveal(phone, session_id, 0)["attempt"] == 1
-    assert driver.reveal(phone, session_id, 0)["attempt"] == 2
-    third = driver.reveal(phone, session_id, 0)
-    assert third["error"] == "gaze_attempts_exhausted"
+    for attempt in range(1, 5):
+        assert driver.reveal(phone, session_id, 0)["attempt"] == attempt
+        assert driver.verify(phone, session_id, 0, "A")["session_dead"] is False
+    assert driver.reveal(phone, session_id, 0)["attempt"] == 5
+    assert driver.verify(phone, session_id, 0, "A")["session_dead"] is True
     assert driver.reveal(phone, session_id, 0)["error"] == "gaze_session_dead"
 
 
@@ -457,7 +464,8 @@ def test_new_challenge_after_a_dead_session_has_fresh_attempts(gaze_env):
     phone = driver.enrolled_user()
     dead = driver.challenge(phone, dot_count=2)
     gaze["passed"] = False
-    driver.step(phone, dead, 0, "A")
+    for _ in range(4):
+        assert driver.step(phone, dead, 0, "A")["session_dead"] is False
     assert driver.step(phone, dead, 0, "A")["session_dead"] is True
 
     gaze["passed"] = True
@@ -485,12 +493,15 @@ def test_every_attempt_and_identity_check_is_logged(gaze_env, caplog):
     reveals = [m for m in messages if "GAZE_REVEAL" in m]
     identities = [m for m in messages if "GAZE_IDENTITY" in m]
     assert len(attempts) == len(reveals) == len(identities) == 3
-    assert "index=0 attempt=1/2 result=FAIL" in attempts[0]
+    assert "index=0 attempt=1/5 result=FAIL" in attempts[0]
     assert "dx=0.0200" in attempts[0]
-    assert "index=0 attempt=2/2 result=PASS" in attempts[1]
+    assert "index=0 attempt=2/5 result=PASS" in attempts[1]
     assert "identity=pending" in attempts[1]
-    assert "index=0 attempt=2/2 attempt_passed=True status=matched" in identities[1]
-    assert "index=1 attempt=1/2 attempt_passed=True status=face_mismatch" in identities[2]
+    assert "index=0 attempt=2/5 attempt_passed=True status=matched" in identities[1]
+    assert "index=1 attempt=1/5 attempt_passed=True status=face_mismatch" in identities[2]
+    assert "x_min=0.0400 y_min=0.0300" in attempts[0]
+    assert "y_opposite_max=0.0300 off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
+    assert "baseline_frames=3 min_frames=3" in attempts[0]
     assert "dead_reason=face_mismatch" in identities[2]
     assert phone not in " ".join(messages)
 
@@ -523,14 +534,15 @@ def test_test_mode_still_enforces_the_join_identity_chain(gaze_env, monkeypatch)
     }
 
 
-def test_test_mode_still_caps_retries(gaze_env, monkeypatch):
+def test_test_mode_still_caps_join_retries_at_five(gaze_env, monkeypatch):
     driver, gaze = gaze_env
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
     gaze["passed"] = False
 
-    driver.step(phone, session_id, 0, "A")
+    for _ in range(4):
+        assert driver.step(phone, session_id, 0, "A")["session_dead"] is False
     assert driver.step(phone, session_id, 0, "A")["session_dead"] is True
 
 
@@ -564,7 +576,7 @@ def test_no_face_frames_are_tolerated_down_to_80_percent(gaze_env, no_face_frame
     if not ok:
         assert result["detail"] == "no_face_detected"
         assert result["session_dead"] is False
-        assert result["attempts_remaining"] == 1
+        assert result["attempts_remaining"] == 4
 
 
 def test_a_frame_with_several_faces_fails_the_attempt_but_not_the_session(gaze_env):

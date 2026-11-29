@@ -83,6 +83,54 @@ def test_profile_keeps_blink_rates_separate_by_prompt_window():
     assert profile["features"]["eye"]["normalized_ear"]["mean"] == pytest.approx(0.4)
 
 
+def test_occlusion_frames_are_excluded_from_every_baseline_statistic():
+    occluded = _observation(0.0, 0.0, 99.0)
+    occluded["ear"] = 0.05  # a hand over the eyes: nothing like normal behavior
+    session = {
+        "prompts": ["still_prompt", "occlusion"],
+        "prompt_results_by_index": [
+            {"ok": True, "attempt_number": 1},
+            {"ok": True, "attempt_number": 2},
+        ],
+        "behavioral_attempts": {
+            (0, 1): _attempt(
+                "still_prompt",
+                [_observation(0.0, 0.0, None), _observation(1200.0, 1200.0, 0.0)],
+                blink_count=0,
+            ),
+            (1, 2): _attempt("occlusion", [occluded] * 5, blink_count=3),
+        },
+    }
+
+    profile = build_behavioral_profile(session, "session-1")
+    current = profile["enrollment_sessions"][-1]
+
+    assert profile["features"]["eye"]["normalized_ear"]["count"] == 2
+    assert profile["features"]["eye"]["normalized_ear"]["mean"] == pytest.approx(0.4)
+    assert profile["features"]["blink"]["completed_count"] == 0
+    assert [p["prompt_id"] for p in current["prompt_summaries"]] == ["still_prompt"]
+    assert current["quality"]["valid_frames"] == 2
+    assert current["total_observations"] == 2
+    assert current["baseline_excluded_prompts"] == [
+        {"prompt_index": 1, "prompt_id": "occlusion", "successful_attempt_number": 2},
+    ]
+
+
+def test_occlusion_step_must_still_have_passed():
+    session = {
+        "prompts": ["still_prompt", "occlusion"],
+        "prompt_results_by_index": [
+            {"ok": True, "attempt_number": 1},
+            {"ok": False, "attempt_number": 1},
+        ],
+        "behavioral_attempts": {
+            (0, 1): _attempt("still_prompt", [_observation(0.0, 0.0, None)], 0),
+        },
+    }
+    with pytest.raises(ValueError, match="behavioral_enrollment_not_successful"):
+        build_behavioral_profile(session, "session-1")
+
+
 def test_profile_requires_a_completed_successful_attempt_for_each_prompt():
     session = {
         "prompts": ["prompt"],

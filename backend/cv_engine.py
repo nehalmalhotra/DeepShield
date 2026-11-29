@@ -5,6 +5,7 @@
 # ONLY the functions in this module — it never touches MediaPipe, the
 # validators/ internals, or any model directly.
 import math
+import os
 import threading
 from collections import namedtuple
 
@@ -316,20 +317,44 @@ LEFT_EYE_IRIS = (473, 474, 475, 476, 477)
 # A single shared minimum tuned to the horizontal range (0.06) made every
 # straight-up target fail despite genuine movement, so each axis gets its
 # own threshold instead of forcing one number to fit both ranges.
-GAZE_MOVEMENT_MIN_X = 0.06   # horizontal — unchanged, matches measured ~0.11-0.14
-GAZE_MOVEMENT_MIN_Y = 0.03   # vertical — lower, matches measured ~0.02-0.05
+def _positive_float_env(name, default):
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise RuntimeError(f"{name} must be a positive number")
+    return value
+
+
+def _positive_int_env(name, default):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer") from None
+    if value < 1:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
+
+
+GAZE_MOVEMENT_MIN_X = _positive_float_env("GAZE_MOVEMENT_MIN_X", 0.04)
+GAZE_MOVEMENT_MIN_Y = _positive_float_env("GAZE_MOVEMENT_MIN_Y", 0.03)
+GAZE_OPPOSITE_MOVEMENT_MAX_Y = _positive_float_env(
+    "GAZE_OPPOSITE_MOVEMENT_MAX_Y", 0.03,
+)
+GAZE_OFF_AXIS_MAX_DRIFT = _positive_float_env("GAZE_OFF_AXIS_MAX_DRIFT", 0.35)
 
 # A target coordinate at/near 0 (GAZE_TARGET_POOL values are exactly one of
 # -1.0/0.0/1.0) doesn't call for movement on that axis at all — e.g. a
 # pure-left target only cares about x. 0.5 cleanly separates "axis is -1/1"
 # from "axis is 0" for that exact value set.
-GAZE_TARGET_AXIS_EPS = 0.5
+GAZE_TARGET_AXIS_EPS = _positive_float_env("GAZE_TARGET_AXIS_EPS", 0.5)
 
 # How many of the leading frames establish the "neutral" baseline gaze.
-GAZE_BASELINE_FRAMES = 3
+GAZE_BASELINE_FRAMES = _positive_int_env("GAZE_BASELINE_FRAMES", 3)
 
 # Need at least this many usable (landmarked) frames to evaluate at all.
-MIN_FRAMES_FOR_GAZE_CHECK = 3
+MIN_FRAMES_FOR_GAZE_CHECK = _positive_int_env("MIN_FRAMES_FOR_GAZE_CHECK", 3)
 
 
 def _eye_gaze(landmarks, iris_idxs, outer_idx, inner_idx, top_idx, bottom_idx):
@@ -397,7 +422,9 @@ def _peak_axis_drift(baseline_val, values):
     return max(abs(v - baseline_val) for v in values)
 
 
-def gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance=0.35):
+def gaze_check_detail(
+    landmarks_sequence, target_x, target_y, tolerance=GAZE_OFF_AXIS_MAX_DRIFT,
+):
     """Shared implementation behind check_gaze_at_target() — computes the
     baseline, the peak baseline-relative displacement per axis, and the
     pass/fail decision, and returns all of it (not just the bool) so
@@ -430,7 +457,14 @@ def gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance=0.35):
     frames = [lm for lm in landmarks_sequence if lm is not None]
     if len(frames) < MIN_FRAMES_FOR_GAZE_CHECK:
         return {"passed": False, "baseline": None, "dx": None, "dy": None,
-                "x_required": None, "y_required": None, "reason": "insufficient_frames"}
+                "x_required": None, "y_required": None, "reason": "insufficient_frames",
+                "x_threshold": GAZE_MOVEMENT_MIN_X,
+                "y_threshold": GAZE_MOVEMENT_MIN_Y,
+                "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+                "off_axis_tolerance": tolerance,
+                "axis_epsilon": GAZE_TARGET_AXIS_EPS,
+                "baseline_frames": GAZE_BASELINE_FRAMES,
+                "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
 
     gazes = [estimate_gaze(lm) for lm in frames]
 
@@ -441,13 +475,34 @@ def gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance=0.35):
     evaluation_gazes = gazes[baseline_n:] or gazes
     if not evaluation_gazes:
         return {"passed": False, "baseline": (baseline_x, baseline_y), "dx": None, "dy": None,
-                "x_required": None, "y_required": None, "reason": "no_evaluation_frames"}
+                "x_required": None, "y_required": None, "reason": "no_evaluation_frames",
+                "x_threshold": GAZE_MOVEMENT_MIN_X,
+                "y_threshold": GAZE_MOVEMENT_MIN_Y,
+                "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+                "off_axis_tolerance": tolerance,
+                "axis_epsilon": GAZE_TARGET_AXIS_EPS,
+                "baseline_frames": GAZE_BASELINE_FRAMES,
+                "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
 
     gx_values = [gx for gx, _ in evaluation_gazes]
     gy_values = [gy for _, gy in evaluation_gazes]
 
     x_required = abs(target_x) > GAZE_TARGET_AXIS_EPS
-    y_required = abs(target_y) > GAZE_TARGET_AXIS_EPS
+    y_required = target_y > GAZE_TARGET_AXIS_EPS
+    y_is_up_target = target_y < -GAZE_TARGET_AXIS_EPS
+    if y_is_up_target and not x_required:
+        return {
+            "passed": False, "baseline": (baseline_x, baseline_y),
+            "dx": None, "dy": None, "x_required": False, "y_required": False,
+            "reason": "unsupported_up_target",
+            "x_threshold": GAZE_MOVEMENT_MIN_X,
+            "y_threshold": GAZE_MOVEMENT_MIN_Y,
+            "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+            "off_axis_tolerance": tolerance,
+            "axis_epsilon": GAZE_TARGET_AXIS_EPS,
+            "baseline_frames": GAZE_BASELINE_FRAMES,
+            "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK,
+        }
 
     if x_required:
         dx = _peak_axis_displacement(baseline_x, gx_values, 1.0 if target_x > 0 else -1.0)
@@ -459,18 +514,36 @@ def gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance=0.35):
     if y_required:
         dy = _peak_axis_displacement(baseline_y, gy_values, 1.0 if target_y > 0 else -1.0)
         y_ok = dy >= GAZE_MOVEMENT_MIN_Y
+    elif y_is_up_target:
+        dy = _peak_axis_displacement(baseline_y, gy_values, 1.0)
+        y_ok = dy < GAZE_OPPOSITE_MOVEMENT_MAX_Y
     else:
         dy = _peak_axis_drift(baseline_y, gy_values)
         y_ok = dy <= tolerance
 
     passed = x_ok and y_ok
-    reason = "pass" if passed else ("no_x_movement" if not x_ok else "no_y_movement")
+    reason = (
+        "pass" if passed
+        else "no_x_movement" if not x_ok
+        else "opposite_y_movement" if y_is_up_target
+        else "no_y_movement"
+    )
 
     return {"passed": passed, "baseline": (baseline_x, baseline_y), "dx": dx, "dy": dy,
-            "x_required": x_required, "y_required": y_required, "reason": reason}
+            "x_required": x_required, "y_required": y_required, "reason": reason,
+            "x_threshold": GAZE_MOVEMENT_MIN_X,
+            "y_threshold": GAZE_MOVEMENT_MIN_Y,
+            "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
+            "off_axis_tolerance": tolerance,
+            "axis_epsilon": GAZE_TARGET_AXIS_EPS,
+            "baseline_frames": GAZE_BASELINE_FRAMES,
+            "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK}
 
 
-def check_gaze_at_target(landmarks_sequence, target_x, target_y, tolerance=0.35):
+def check_gaze_at_target(
+    landmarks_sequence, target_x, target_y,
+    tolerance=GAZE_OFF_AXIS_MAX_DRIFT,
+):
     """Given frames captured while a dot was shown at normalized position
     (target_x, target_y) in [-1,1], return True if the gaze moved the right
     way from its own neutral baseline. See gaze_check_detail() for the full

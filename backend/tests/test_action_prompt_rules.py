@@ -1,6 +1,5 @@
 """Enrollment action prompts: late reveal, a server-enforced response window,
-a new action on retry, at most 2 attempts per step, and a development-only
-Skip that can never produce a pass."""
+unlimited fresh-action retries, and a development-only Skip that cannot pass."""
 import logging
 import time
 
@@ -63,7 +62,7 @@ def test_the_challenge_does_not_disclose_any_action(enrollment, monkeypatch):
     assert "prompts" not in challenge
     assert challenge["prompt_count"] == 3
     assert challenge["countdown_seconds"] == 3
-    assert challenge["max_attempts"] == 2
+    assert "max_attempts" not in challenge
     text = str(challenge)
     assert not any(prompt in text for prompt in sessions.PROMPTS)
 
@@ -92,7 +91,6 @@ def test_a_verify_received_after_the_window_and_grace_fails(enrollment):
 
     assert result["ok"] is False
     assert result["detail"] == "response_window_expired"
-    assert result["attempts_remaining"] == 1
     assert session["prompt_results_by_index"][0]["ok"] is False
 
 
@@ -174,7 +172,7 @@ def test_one_reveal_allows_exactly_one_verify(enrollment):
     assert _verify(session_id, 0, timing)["detail"] == "not_revealed"
 
 
-# ── retry: a new action, at most 2 attempts ─────────────────────────────────
+# ── retry: a new action, no attempt cap ─────────────────────────────────────
 
 def test_a_retry_reveals_a_different_action(enrollment):
     for _ in range(25):
@@ -198,26 +196,104 @@ def test_a_retry_reveals_a_different_action(enrollment):
         sessions.SESSIONS.pop(session_id, None)
 
 
-def test_two_failed_attempts_kill_the_session(enrollment):
-    session_id, session, collection = enrollment(liveness=[False, False, True])
+def test_failures_do_not_kill_session_and_retries_keep_changing_action(
+    enrollment, monkeypatch,
+):
+    monkeypatch.setattr(main, "APP_ENV", "production")
+    monkeypatch.setenv("APP_ENV", "production")
+    session_id, session, collection = enrollment(
+        liveness=[False] * 10,
+        embeddings=[[0.0] * 128] * 10,
+        prompts=["blink_turn_left", "smile_nod", "slow_smile"],
+    )
+    previous_base = None
 
-    first = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
-    assert (first["ok"], first["attempts_remaining"], first["session_dead"]) == (False, 1, False)
-    second = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
-    assert (second["session_dead"], second["dead_reason"]) == (True, "attempts_exhausted")
+    for attempt in range(1, 6):
+        timing = reveal_for_verify(main, PHONE, session_id, 0, 2)
+        assert timing["attempt_number"] == attempt
+        base = sessions.make_unresolved(session["prompts"][0])
+        if previous_base is not None:
+            assert base != previous_base
+        previous_base = base
+        result = _verify(session_id, 0, timing)
+        assert result["ok"] is False
+        assert result["session_dead"] is False
+        assert session["dead_reason"] is None
+        assert "face_encoding" not in collection.document
 
-    # Nothing more on this session: not this step, not the others.
-    assert main._do_reveal(session_id, 0, PHONE)["error"] == "session_dead"
-    assert main._do_reveal(session_id, 1, PHONE)["error"] == "session_dead"
+    assert session["action_attempts"][0] == 5
     assert "face_encoding" not in collection.document
 
 
-def test_a_third_reveal_of_a_step_is_refused(enrollment):
-    session_id, session, _ = enrollment()
+def test_reveal_requires_verification_but_has_no_attempt_cap(enrollment):
+    session_id, session, _ = enrollment(liveness=[False] * 5)
     assert _reveal_raw(session_id, 0)["attempt"] == 1
-    assert _reveal_raw(session_id, 0)["attempt"] == 2
-    assert main._do_reveal(session_id, 0, PHONE)["error"] == "attempts_exhausted"
-    assert session["dead_reason"] == "attempts_exhausted"
+    assert main._do_reveal(session_id, 0, PHONE)["error"] == "verify_required"
+    for attempt in range(1, 6):
+        revealed_at = session["action_revealed_at"][0]
+        timing = {
+            "attempt_number": attempt,
+            "reveal_received_monotonic_ms": 0.0,
+            "monotonic_timestamps": [0.0],
+        }
+        _verify(session_id, 0, timing, received_ms=revealed_at + 100)
+        if attempt < 5:
+            assert _reveal_raw(session_id, 0)["attempt"] == attempt + 1
+    assert session["dead_reason"] is None
+
+
+@pytest.mark.parametrize("test_mode", [False, True])
+def test_a_face_mismatch_on_an_action_step_kills_the_session(
+    monkeypatch, test_mode,
+):
+    """Even on a step that failed liveness, a different face than the stored
+    one ends the session, in every mode, and nothing is persisted."""
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", test_mode)
+    stored = [0.0] * 128
+    session_id, session, collection = _setup_enrollment(
+        monkeypatch,
+        document={"phone": PHONE, "name": "Example", "face_encoding": stored},
+        embeddings=[[1.0] * 128] * 3,
+        liveness=[True],
+        prompts=["smile_nod", "slow_smile", "blink_smile"],
+    )
+    try:
+        result = _verify(session_id, 0, reveal_for_verify(main, PHONE, session_id, 0, 2))
+        assert result["ok"] is False
+        assert result["face_match"] is False
+        assert (result["session_dead"], result["dead_reason"]) == (True, "face_mismatch")
+        # Nothing more on this session: not this step, not the others.
+        assert main._do_reveal(session_id, 0, PHONE)["error"] == "session_dead"
+        assert main._do_reveal(session_id, 1, PHONE)["error"] == "session_dead"
+        assert collection.document["face_encoding"] == stored
+        assert "identity_verification" not in collection.document
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_an_unanswered_reveal_is_abandoned_after_its_window(enrollment):
+    """A verify upload that never reached the step (lost, 413, 422) must not
+    leave the step stuck: once window + grace has passed, the next reveal
+    counts the old one as failed and draws a NEW action."""
+    session_id, session, _ = enrollment()
+    first = sessions.reveal(session_id, 0, now_ms=1_000)
+    assert first["attempt"] == 1
+    window = first["response_window_ms"] + sessions.ACTION_NETWORK_GRACE_MS
+
+    still_open = sessions.reveal(session_id, 0, now_ms=1_000 + window)
+    assert still_open["error"] == "verify_required"
+
+    retry = sessions.reveal(session_id, 0, now_ms=1_000 + window + 1)
+    assert retry["attempt"] == 2
+    assert sessions.make_unresolved(retry["prompt"]) != sessions.make_unresolved(
+        first["prompt"]
+    )
+    assert session["dead_reason"] is None
+    # The abandoned reveal's verify is gone: only the new one can be answered.
+    timing, error = sessions.begin_action_verify(
+        session, 0, 1, received_ms=1_000 + window + 2,
+    )
+    assert (timing, error) == (None, "stale_attempt")
 
 
 def test_a_passed_step_cannot_be_revealed_again(enrollment):
@@ -237,8 +313,8 @@ def test_every_reveal_and_attempt_is_logged(enrollment, caplog):
     reveals = [m for m in messages if "ACTION_REVEAL" in m]
     attempts = [m for m in messages if "ACTION_ATTEMPT" in m]
     assert len(reveals) == len(attempts) == 2
-    assert "index=0 attempt=1/2" in attempts[0] and "result=FAIL" in attempts[0]
-    assert "index=0 attempt=2/2" in attempts[1] and "result=PASS" in attempts[1]
+    assert "index=0 attempt=1 action=" in attempts[0] and "result=FAIL" in attempts[0]
+    assert "index=0 attempt=2 action=" in attempts[1] and "result=PASS" in attempts[1]
     assert "elapsed_ms=" in attempts[0]
     assert PHONE not in " ".join(messages)
 

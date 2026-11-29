@@ -40,6 +40,16 @@ def _positive_float_env(name, default):
     return value
 
 
+def _positive_int_env(name, default):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer") from None
+    if value < 1:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
+
+
 # ── Action-prompt timing and retries (enrollment liveness steps) ────────────
 # Per step: the client shows a "Get ready" countdown that reveals nothing,
 # then asks the server to reveal the action, starts capturing at once, and
@@ -51,9 +61,9 @@ ACTION_NETWORK_GRACE_MS = _positive_float_env("ACTION_NETWORK_GRACE_MS", 1500)
 # Frame capture times may stray this far either side of [reveal, reveal +
 # window] (client clock jitter, the frame being captured on the next tick).
 ACTION_CAPTURE_TOLERANCE_MS = 250
-# One attempt = one reveal (a fresh action) + at most one verify of it.
-ACTION_MAX_ATTEMPTS_PER_STEP = 2
-
+# A heartbeat gap is excused only while a step submission is in flight, and
+# for at most (response window + network grace), never more than this.
+ACTION_SUBMISSION_GAP_CAP_MS = 10000.0
 # Gaze challenge attempts (reveal + verify) are logged one line each. The
 # server has no logging config, so without its own handler logger.info is
 # dropped under uvicorn; give this logger one so every attempt reaches stderr.
@@ -100,6 +110,10 @@ PROMPTS = [
     "smile_hold_2sec", "blink_hold_3sec", "move_closer",
     "continuous_blink_5sec", "slow_smile",
 ]
+ENROLLMENT_PROMPTS = [*PROMPTS, "occlusion"]
+ENROLLMENT_OCCLUSION_REQUIRED_MS = _positive_float_env(
+    "ENROLLMENT_OCCLUSION_REQUIRED_MS", 3000,
+)
 
 TIME_BASED_PROMPTS = {
     "smile_hold_2sec", "blink_hold_3sec", "move_closer",
@@ -162,7 +176,7 @@ def is_expired(session):
 def create_session(phone=None, prompt_count=3):
     """Create a new enrollment session, returns (session_id, session)."""
     evict_expired_sessions()
-    selected = random.sample(PROMPTS, prompt_count)
+    selected = random.sample(ENROLLMENT_PROMPTS, prompt_count)
     session_id = uuid4().hex
 
     session = {
@@ -185,6 +199,10 @@ def create_session(phone=None, prompt_count=3):
         "action_awaiting_verify": [False] * prompt_count,
         "action_revealed_at": [None] * prompt_count,
         "action_window_ms": [None] * prompt_count,
+        # Server time a step submission started processing, and how long
+        # that in-flight submission may excuse a heartbeat gap (None: idle).
+        "action_verify_started_ms": None,
+        "action_verify_gap_cap_ms": None,
         "action_history": [[] for _ in range(prompt_count)],
         "action_passed": [False] * prompt_count,
         "dead_reason": None,
@@ -193,6 +211,9 @@ def create_session(phone=None, prompt_count=3):
         "commit_blocked": None,
         "last_monitor_ts": None,
         "monitor_consecutive_no_face": 0,
+        # Response windows of revealed occlusion actions: only inside one of
+        # these may a heartbeat without a face be excused.
+        "occlusion_windows": [],
         "continuity_broken": False,
         "identity_inconsistent": False,
         "profile_committed": False,
@@ -403,6 +424,8 @@ def action_response_window_ms(prompt_key):
     definition needs a longer hold (slow_smile 4 s, continuous_blink_5sec
     5 s) get that duration plus 1 s; everything else ACTION_RESPONSE_WINDOW_MS."""
     required = THRESHOLDS.get(prompt_key, {}).get("duration")
+    if prompt_key == "occlusion":
+        return ENROLLMENT_OCCLUSION_REQUIRED_MS + 1000.0
     if prompt_key in TIME_BASED_PROMPTS and required:
         return max(ACTION_RESPONSE_WINDOW_MS, float(required) + 1000.0)
     return ACTION_RESPONSE_WINDOW_MS
@@ -432,22 +455,23 @@ def _retry_action(session, index, previous):
         if position != index
     }
     choices = [
-        prompt for prompt in PROMPTS
+        prompt for prompt in ENROLLMENT_PROMPTS
         if _base_action(prompt) != previous_base and _base_action(prompt) not in taken
-    ] or [prompt for prompt in PROMPTS if _base_action(prompt) != previous_base]
+    ] or [
+        prompt for prompt in ENROLLMENT_PROMPTS
+        if _base_action(prompt) != previous_base
+    ]
     return random.choice(choices)
 
 
 def reveal(session_id, index, now_ms=None):
     """Late-reveal step `index`'s action; the client learns it only now.
 
-    Each reveal is one attempt (ACTION_MAX_ATTEMPTS_PER_STEP per step). The
-    first attempt uses the action drawn when the session was created; a
+    The first attempt uses the action drawn when the session was created; a
     retry draws a NEW random action, never the one just failed. Directional
     actions get their left/right resolved here, server-side. The server's
-    reveal time and the action's response window are recorded for the one
-    verify this reveal allows. Asking for one attempt too many kills the
-    session; so does a reveal of a dead session (refused).
+    reveal time and response window are recorded for the one verify this
+    reveal allows.
     """
     session = SESSIONS.get(session_id)
     if not session:
@@ -476,16 +500,30 @@ def reveal(session_id, index, now_ms=None):
         if passed[index]:
             return {"param": None, "revealed_at": None, "error": "step_already_passed"}
         attempts = _action_list(session, "action_attempts", 0)
-        if attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP:
-            session["dead_reason"] = "attempts_exhausted"
+        awaiting = _action_list(session, "action_awaiting_verify", False)
+        revealed_at = time.time() * 1000 if now_ms is None else float(now_ms)
+        if awaiting[index]:
+            # The latest reveal was never answered. While its window (plus
+            # grace) is still open, the client must answer it. Once that has
+            # passed the reveal is abandoned (the upload was lost or refused
+            # before it reached the step). That counts as a failed attempt,
+            # and the retry below draws a new action, so a lost upload can
+            # never leave the step stuck.
+            previous_revealed = _action_list(session, "action_revealed_at", None)[index]
+            previous_window = _action_list(session, "action_window_ms", None)[index]
+            if (
+                previous_revealed is not None
+                and previous_window is not None
+                and revealed_at
+                <= previous_revealed + previous_window + ACTION_NETWORK_GRACE_MS
+            ):
+                return {"param": None, "revealed_at": None, "error": "verify_required"}
+            awaiting[index] = False
             ACTION_LOGGER.info(
-                "ACTION_REVEAL session=%s index=%d attempt=%d/%d result=REFUSED "
-                "error=attempts_exhausted",
-                tag, index, attempts[index] + 1, ACTION_MAX_ATTEMPTS_PER_STEP,
+                "ACTION_ATTEMPT session=%s index=%d attempt=%d action=%s "
+                "result=FAIL detail=abandoned_unanswered_reveal",
+                tag, index, attempts[index], session["prompts"][index],
             )
-            return {"param": None, "revealed_at": None, "error": "attempts_exhausted",
-                    "dead_reason": "attempts_exhausted"}
-
         history = _action_list(session, "action_history", list)
         previous = history[index][-1] if history[index] else None
         attempts[index] += 1
@@ -501,25 +539,28 @@ def reveal(session_id, index, now_ms=None):
         session["reveal_params"][index] = direction
         history[index].append(action)
 
-        revealed_at = time.time() * 1000 if now_ms is None else float(now_ms)
         window_ms = action_response_window_ms(action)
         _action_list(session, "action_revealed_at", None)[index] = revealed_at
         _action_list(session, "action_window_ms", None)[index] = window_ms
-        _action_list(session, "action_awaiting_verify", False)[index] = True
+        awaiting[index] = True
         session["prompt_results_by_index"][index] = None
         session["candidate_encodings"][index] = None
+        if action == "occlusion":
+            # The hand hides the face only inside this action's own window.
+            session.setdefault("occlusion_windows", []).append(
+                (revealed_at, revealed_at + window_ms)
+            )
         attempt = attempts[index]
 
     ACTION_LOGGER.info(
-        "ACTION_REVEAL session=%s index=%d attempt=%d/%d action=%s window_ms=%.0f",
-        tag, index, attempt, ACTION_MAX_ATTEMPTS_PER_STEP, action, window_ms,
+        "ACTION_REVEAL session=%s index=%d attempt=%d action=%s window_ms=%.0f",
+        tag, index, attempt, action, window_ms,
     )
     return {
         "param": direction,
         "revealed_at": revealed_at,
         "prompt": action,
         "attempt": attempt,
-        "max_attempts": ACTION_MAX_ATTEMPTS_PER_STEP,
         "response_window_ms": window_ms,
         "network_grace_ms": ACTION_NETWORK_GRACE_MS,
     }
@@ -538,14 +579,17 @@ def begin_action_verify(session, index, attempt_number, received_ms):
         attempts = _action_list(session, "action_attempts", 0)
         awaiting = _action_list(session, "action_awaiting_verify", False)
         if not awaiting[index]:
-            if attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP:
-                session["dead_reason"] = "attempts_exhausted"
-                return None, "attempts_exhausted"
             return None, "not_revealed"
         if attempt_number is not None and attempt_number != attempts[index]:
             return None, "stale_attempt"
         awaiting[index] = False
         revealed_at = session["action_revealed_at"][index]
+        window_ms = session["action_window_ms"][index]
+        session["action_verify_started_ms"] = float(received_ms)
+        session["action_verify_gap_cap_ms"] = min(
+            float(window_ms or ACTION_RESPONSE_WINDOW_MS) + ACTION_NETWORK_GRACE_MS,
+            ACTION_SUBMISSION_GAP_CAP_MS,
+        )
         return {
             "attempt": attempts[index],
             "revealed_at": revealed_at,
@@ -555,18 +599,16 @@ def begin_action_verify(session, index, attempt_number, received_ms):
 
 
 def finish_action_attempt(session, index, passed):
-    """Record a step attempt's outcome. A failure on the last allowed
-    attempt kills the session. Returns the dead_reason (None while alive)."""
+    """Record a step attempt's outcome and return the session's dead reason."""
     with _GAZE_SESSION_CLAIM_LOCK:
         _action_list(session, "action_passed", False)[index] = bool(passed)
-        attempts = _action_list(session, "action_attempts", 0)
-        if (
-            not passed
-            and attempts[index] >= ACTION_MAX_ATTEMPTS_PER_STEP
-            and session.get("dead_reason") is None
-        ):
-            session["dead_reason"] = "attempts_exhausted"
+        _clear_submission_in_flight(session)
         return session.get("dead_reason")
+
+
+def _clear_submission_in_flight(session):
+    session["action_verify_started_ms"] = None
+    session["action_verify_gap_cap_ms"] = None
 
 
 def skip_action(session, index):
@@ -600,6 +642,48 @@ def _break_continuity(session, reason):
     session["continuity_broken"] = True
 
 
+def mark_continuity_broken(session, reason):
+    """Expose the sticky continuity failure for explicit camera loss."""
+    _break_continuity(session, reason)
+
+
+def kill_enrollment_session(session, reason):
+    """Make an enrollment session unusable after an identity failure."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        if session.get("dead_reason") is None:
+            session["dead_reason"] = str(reason)
+        return session["dead_reason"]
+
+
+def _unexcused_gap_ms(session, start_ms, end_ms):
+    """How much of the heartbeat gap [start_ms, end_ms] is NOT excused.
+
+    Only an in-flight step submission excuses a gap, from the moment the
+    server began processing it for at most action_verify_gap_cap_ms
+    (response window + grace, capped at ACTION_SUBMISSION_GAP_CAP_MS).
+    A submission still "in flight" past its cap has timed out: the flag is
+    cleared so it cannot excuse anything later.
+    """
+    gap = end_ms - start_ms
+    started = session.get("action_verify_started_ms")
+    cap = session.get("action_verify_gap_cap_ms")
+    if started is None or cap is None:
+        return gap
+    excused_start = max(start_ms, started)
+    excused_end = min(end_ms, started + cap)
+    if end_ms >= started + cap:
+        _clear_submission_in_flight(session)
+    return gap - max(0.0, excused_end - excused_start)
+
+
+def _monitor_is_occlusion_exempt(session, timestamp_ms):
+    """True inside a revealed occlusion action's own response window."""
+    return any(
+        start <= timestamp_ms <= end
+        for start, end in session.get("occlusion_windows", [])
+    )
+
+
 def check_monitor_continuity(session, timestamps, face_present_flags):
     """Update session continuity flag from a batch of monitor frames.
 
@@ -612,15 +696,20 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
         ts = timestamps[i] if i < len(timestamps) else None
 
         if ts is not None and session["last_monitor_ts"] is not None:
-            gap = ts - session["last_monitor_ts"]
-            if gap > CONTINUITY_GAP_MS:
-                _break_continuity(session, f"monitor_gap gap_ms={gap:.0f}")
+            previous_ts = session["last_monitor_ts"]
+            unexcused_gap = _unexcused_gap_ms(session, previous_ts, ts)
+            if unexcused_gap > CONTINUITY_GAP_MS:
+                _break_continuity(
+                    session, f"monitor_gap gap_ms={unexcused_gap:.0f}"
+                )
 
         if ts is not None:
             session["last_monitor_ts"] = ts
 
         if present:
             consecutive_no_face = 0
+        elif ts is not None and _monitor_is_occlusion_exempt(session, ts):
+            pass
         else:
             consecutive_no_face += 1
 
@@ -630,6 +719,11 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
             )
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
+    if session.get("last_monitor_ts") is not None:
+        session["occlusion_windows"] = [
+            window for window in session.get("occlusion_windows", [])
+            if window[1] > session["last_monitor_ts"]
+        ]
 
 
 def l2_distance(a, b):
@@ -747,18 +841,26 @@ def session_flags(session):
 GAZE_TARGET_POOL = [
     (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0),  # corners
     (0.0, 0.0),                                           # center
-    (0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0),      # edge midpoints
+    (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0),                 # edge midpoints
 ]
 
 GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
 
-# Each dot index gets at most this many attempts. One attempt is one reveal
-# (a fresh random target) followed by at most one verify against it. When an
-# index has used them all without passing, the whole gaze session is dead:
-# reveal and verify both refuse it, it can never be claimed for a join, and
-# the client must request a new challenge (new session, new random targets).
-GAZE_MAX_ATTEMPTS_PER_STEP = 2
+# Join gaze gets this many attempts per dot. Enrollment gaze is unlimited.
+# One attempt is one reveal (a fresh random target) followed by at most one
+# verify against it. A join session is dead when a dot uses all its attempts.
+GAZE_JOIN_MAX_ATTEMPTS_PER_STEP = _positive_int_env(
+    "GAZE_JOIN_MAX_ATTEMPTS_PER_STEP", 5,
+)
+
+
+def gaze_attempt_limit(session):
+    """Enrollment gaze is unlimited; join gaze has a configurable per-dot cap."""
+    return (
+        None if session.get("enrollment_session_id")
+        else GAZE_JOIN_MAX_ATTEMPTS_PER_STEP
+    )
 
 
 def gaze_session_tag(session_id):
@@ -817,7 +919,7 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
         "gaze_revealed_at": [None] * dot_count,
         "gaze_verified_at": [None] * dot_count,
         "gaze_results": [None] * dot_count,
-        # Attempts used per index (see GAZE_MAX_ATTEMPTS_PER_STEP).
+        # Attempts used per index; limits depend on enrollment vs join.
         "gaze_attempts": [0] * dot_count,
         # True between a reveal and the one verify allowed against it.
         "gaze_awaiting_verify": [False] * dot_count,
@@ -848,8 +950,8 @@ def reveal_gaze(session_id, index):
     re-fetch) just return the already-recorded target rather than
     re-rolling a dot the user has already satisfied.
 
-    Each re-rolling reveal is one attempt (GAZE_MAX_ATTEMPTS_PER_STEP per
-    index). Asking for one more than that kills the session.
+    Each re-rolling reveal is one attempt. Join gaze is capped per dot;
+    enrollment gaze retries are unlimited.
     """
     session = SESSIONS.get(session_id)
     if not is_gaze_session(session):
@@ -894,12 +996,13 @@ def reveal_gaze(session_id, index):
             # and don't charge an attempt for a stale client re-fetch.
             target_x, target_y = last_targets[index]
         else:
-            if attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP:
+            attempt_limit = gaze_attempt_limit(session)
+            if attempt_limit is not None and attempts[index] >= attempt_limit:
                 session["dead_reason"] = "attempts_exhausted"
                 GAZE_LOGGER.info(
                     "GAZE_REVEAL session=%s index=%d attempt=%d/%d "
                     "result=REFUSED error=gaze_attempts_exhausted",
-                    tag, index, attempts[index] + 1, GAZE_MAX_ATTEMPTS_PER_STEP,
+                    tag, index, attempts[index] + 1, attempt_limit,
                 )
                 return {
                     "x": None,
@@ -920,15 +1023,19 @@ def reveal_gaze(session_id, index):
         attempt = attempts[index]
 
     GAZE_LOGGER.info(
-        "GAZE_REVEAL session=%s index=%d attempt=%d/%d target=(%.1f,%.1f)",
-        tag, index, attempt, GAZE_MAX_ATTEMPTS_PER_STEP, target_x, target_y,
+        "GAZE_REVEAL session=%s index=%d attempt=%d/%s target=(%.1f,%.1f)",
+        tag, index, attempt, gaze_attempt_limit(session) or "unlimited",
+        target_x, target_y,
     )
     return {
         "x": target_x,
         "y": target_y,
         "revealed_at": revealed_at,
         "attempt": attempt,
-        "max_attempts": GAZE_MAX_ATTEMPTS_PER_STEP,
+        **(
+            {"max_attempts": gaze_attempt_limit(session)}
+            if gaze_attempt_limit(session) is not None else {}
+        ),
     }
 
 
@@ -947,7 +1054,8 @@ def begin_gaze_verify(session, index):
         if not 0 <= index < len(awaiting):
             return None, "invalid_index"
         if not awaiting[index]:
-            if attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP:
+            attempt_limit = gaze_attempt_limit(session)
+            if attempt_limit is not None and attempts[index] >= attempt_limit:
                 session["dead_reason"] = "attempts_exhausted"
                 return None, "gaze_attempts_exhausted"
             return None, "not_revealed"
@@ -959,7 +1067,7 @@ def record_gaze_result(session, index, passed, step_encoding=None):
     """Store the pass/fail outcome for one dot.
 
     `step_encoding` is the mean face encoding of the step's frames; it is
-    kept only for a pass. A failure that uses the index's last attempt kills
+    kept only for a pass. A join failure on the index's last attempt kills
     the session. Returns the session's dead_reason (None while alive).
     """
     with _GAZE_SESSION_CLAIM_LOCK:
@@ -980,9 +1088,11 @@ def record_gaze_result(session, index, passed, step_encoding=None):
                 else None
             )
             attempts = _gaze_list(session, "gaze_attempts")
+            attempt_limit = gaze_attempt_limit(session)
             if (
                 not result
-                and attempts[index] >= GAZE_MAX_ATTEMPTS_PER_STEP
+                and attempt_limit is not None
+                and attempts[index] >= attempt_limit
                 and session.get("dead_reason") is None
             ):
                 session["dead_reason"] = "attempts_exhausted"

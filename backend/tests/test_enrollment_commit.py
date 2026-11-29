@@ -92,6 +92,10 @@ def _setup_enrollment(
         phone=PHONE, prompt_count=len(prompt_names)
     )
     session["prompts"] = prompt_names
+    if "occlusion" not in prompt_names:
+        # These stubs fake face actions only; a retry that drew the occlusion
+        # action (hands + clear/occluded/clear frames) could never pass them.
+        monkeypatch.setattr(sessions, "ENROLLMENT_PROMPTS", list(sessions.PROMPTS))
     session["participant_id"] = (
         document.get("member_id", "member-test") if document else "member-test"
     )
@@ -232,7 +236,7 @@ def test_partial_enrollment_does_not_commit_after_final_prompt_fails(monkeypatch
     session_id, _session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example", "member_id": "member-1"},
-        embeddings=[[0.0] * 128],
+        embeddings=[[0.0] * 128] * 2,
         liveness=[True, False],
     )
 
@@ -384,6 +388,46 @@ def test_inconsistent_prompt_encodings_do_not_commit_profile(monkeypatch):
     assert "face_encoding" not in collection.document
 
 
+@pytest.mark.parametrize(
+    "embeddings, expected_ok, expected_dead",
+    [
+        ([[0.0] * 128] * 6, True, False),
+        ([[0.0] * 128] * 3 + [[1.0] * 128] * 3, False, True),
+    ],
+)
+def test_occlusion_requires_the_same_face_before_and_after(
+    monkeypatch, embeddings, expected_ok, expected_dead,
+):
+    session_id, session, collection = _setup_enrollment(
+        monkeypatch,
+        document={"phone": PHONE, "name": "Example"},
+        embeddings=embeddings,
+        prompts=["occlusion"],
+    )
+    hand = [
+        Point(0.40 + (index % 7) * 0.03, 0.30 + (index // 7) * 0.12, 0.0)
+        for index in range(21)
+    ]
+    monkeypatch.setattr(
+        main.cv_engine, "extract_hand_landmarks",
+        lambda frame: [hand] if 4 <= int(frame[0, 0, 0]) <= 6 else [],
+    )
+    frames = [f"occlusion-frame-{index}" for index in range(9)]
+
+    try:
+        result = _verify(session_id, 0, frame_data=frames)
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+    assert result["ok"] is expected_ok
+    assert result["session_dead"] is expected_dead
+    if expected_dead:
+        assert result["dead_reason"] == "face_mismatch"
+        assert session["dead_reason"] == "face_mismatch"
+        assert "face_encoding" not in collection.document
+        assert "identity_verification" not in collection.document
+
+
 def test_failed_identity_continuity_does_not_commit_profile(monkeypatch):
     session_id, session, collection = _setup_enrollment(
         monkeypatch,
@@ -505,7 +549,7 @@ def test_failed_reenrollment_preserves_existing_face_and_baseline(monkeypatch):
             "face_encoding": list(existing_encoding),
             "baseline": dict(existing_baseline),
         },
-        embeddings=[[0.01] * 128],
+        embeddings=[[0.01] * 128] * 2,
         liveness=[True, False],
     )
 
@@ -525,7 +569,7 @@ def test_failed_enrollment_does_not_create_behavioral_profile(monkeypatch):
     session_id, _session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
-        embeddings=[[0.0] * 128],
+        embeddings=[[0.0] * 128] * 2,
         liveness=[True, False],
     )
 
@@ -563,7 +607,7 @@ def test_incomplete_reenrollment_does_not_modify_existing_behavioral_profile(
             "face_encoding": [0.0] * 128,
             "behavioral_profile": copy.deepcopy(existing_profile),
         },
-        embeddings=[[0.01] * 128],
+        embeddings=[[0.01] * 128] * 2,
         liveness=[True, False],
     )
 
@@ -581,7 +625,7 @@ def test_successful_enrollment_excludes_failed_attempts_from_profile(monkeypatch
     session_id, _session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
-        embeddings=[[0.0] * 128, [0.01] * 128],
+        embeddings=[[0.0] * 128, [0.01] * 128, [0.02] * 128],
         liveness=[False, True, True],
     )
 
@@ -638,7 +682,7 @@ def test_missing_consent_blocks_capture_and_face_commit(monkeypatch):
     session_id, session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
-        embeddings=[[0.0] * 128],
+        embeddings=[[0.0] * 128] * 2,
     )
     session["enrollment_consent"] = None
     decoded = []
@@ -685,6 +729,7 @@ def test_reveal_reports_the_server_expected_retry_number(monkeypatch):
     session_id, _session, _collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
+        embeddings=[[0.0] * 128],
         liveness=[False],
     )
 
@@ -702,7 +747,7 @@ def test_replayed_attempt_cannot_reprocess_or_replace_evidence(monkeypatch):
     session_id, _session, _collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example"},
-        embeddings=[[0.0] * 128],
+        embeddings=[[0.0] * 128] * 2,
         liveness=[False, True],
     )
 
@@ -745,7 +790,8 @@ def test_a_capture_without_timing_is_refused_and_costs_the_attempt(monkeypatch):
 
     assert result["ok"] is False
     assert result["detail"] == "capture_timing_required"
-    assert result["attempts_remaining"] == 1
+    assert result["attempt"] == 1
+    assert result["session_dead"] is False
     assert "face_encoding" not in collection.document
 
 

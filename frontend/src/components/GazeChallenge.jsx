@@ -107,9 +107,8 @@ const gazeStyles = `
 const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
 const GAZE_DOT_VISIBLE_MS = 1500;
 
-// The server allows two attempts per dot and kills the session after that
-// (or at once if a step shows a different face). A dead session can't be
-// retried; the only way on is a brand-new challenge with new targets.
+// A dead join-gaze session is replaced locally with a new challenge; a face
+// mismatch still kills that session immediately.
 const DEAD_SESSION_ERRORS = new Set(["gaze_session_dead", "gaze_attempts_exhausted"]);
 
 const FAILURE_MESSAGES = {
@@ -118,7 +117,7 @@ const FAILURE_MESSAGES = {
   no_face_detected: "Your face left the frame — keep it in view",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
-  attempts_exhausted: "Both attempts on this dot were used",
+  attempts_exhausted: "This gaze check ran out of attempts",
   gaze_identity_unverified: "The face check could not be completed",
 };
 
@@ -287,9 +286,12 @@ export default function GazeChallenge({
       .then(r => r.json())
       .then(data => {
         const ok = !!data.ok;
+        const attemptLabel = Number.isFinite(data.max_attempts)
+          ? `${data.attempt}/${data.max_attempts}`
+          : `${data.attempt}`;
         console.log(
           `[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""} ` +
-          `attempt=${data.attempt}/${data.max_attempts} session_dead=${!!data.session_dead}`
+          `attempt=${attemptLabel} session_dead=${!!data.session_dead}`
         );
         setResult({
           ok,
@@ -432,8 +434,10 @@ export default function GazeChallenge({
                 ? "Tracked!"
                 : result.dead
                   ? `${failureMessage(result.detail)} — this check has ended`
-                  : `${failureMessage(result.detail)} — ${result.attemptsRemaining ?? 1} ` +
-                    `attempt${(result.attemptsRemaining ?? 1) === 1 ? "" : "s"} left`}
+                  : Number.isFinite(result.attemptsRemaining)
+                    ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
+                      `${result.attemptsRemaining === 1 ? "" : "s"} left`
+                    : `${failureMessage(result.detail)} — you can retry`}
             </div>
             {!result.ok && (
               <div style={{ marginTop: 12 }}>
