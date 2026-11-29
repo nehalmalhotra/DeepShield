@@ -13,7 +13,7 @@ A fake frame is a label "PERSON[#n][@box]": PERSON is "A", "B", ... ("nobody"
 Each step's dlib check runs in the background; `verify()` waits for it and
 reports the session's dead_reason afterwards as result["final"].
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import count
 import logging
 import threading
@@ -237,6 +237,56 @@ def test_same_person_on_every_step_passes_join(gaze_env):
     joined = driver.join(phone, session_id)
     assert joined["ok"] is True, joined
     assert joined["call_token"] in main.CALL_TOKENS
+
+
+def test_a_double_clicked_ready_costs_nothing_and_join_still_passes(gaze_env, caplog):
+    driver, _ = gaze_env
+    caplog.set_level(logging.INFO, logger="deepshield.gaze")
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+
+    for index in range(2):
+        first = driver.reveal(phone, session_id, index)
+        repeat = driver.reveal(phone, session_id, index)
+        assert (repeat["x"], repeat["y"], repeat["attempt"]) == (first["x"], first["y"], 1)
+        result = driver.verify(phone, session_id, index, "A")
+        assert (result["ok"], result["attempt"], result["attempts_remaining"]) == (True, 1, 4)
+        # The duplicate verify a double click used to send is refused, and
+        # neither kills the session nor changes the passed dot.
+        late = driver.verify(phone, session_id, index, "A")
+        assert late["ok"] is False
+        assert late["final"] is None  # the session is still alive
+        assert sessions.SESSIONS[session_id]["gaze_results"][index] is True
+
+    assert driver.join(phone, session_id)["ok"] is True
+    join_lines = [r.getMessage() for r in caplog.records if "JOIN_VERIFY" in r.getMessage()]
+    assert "result=PASS" in join_lines[-1]
+    assert "max_enrolled_distance=0.0000" in join_lines[-1]
+    assert "threshold=0.60" in join_lines[-1]
+    assert "template_encoder=mediapipe_box" in join_lines[-1]
+
+
+def test_identity_logs_say_when_the_template_predates_the_mediapipe_encoder(
+    gaze_env, caplog,
+):
+    driver, _ = gaze_env
+    caplog.set_level(logging.INFO, logger="deepshield.gaze")
+    phone = driver.enrolled_user()
+    driver.users.documents[phone]["identity_verification"]["verified_at"] = (
+        main.MEDIAPIPE_BOX_ENCODER_SINCE - timedelta(days=1)
+    )
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.step(phone, session_id, 0, "A")
+
+    identity = [r.getMessage() for r in caplog.records if "GAZE_IDENTITY" in r.getMessage()]
+    assert "template_encoder=predates_mediapipe_box" in identity[-1]
+    assert "max_enrolled_distance=0.0000" in identity[-1]
+
+    # A development partial enrollment has no verification date.
+    driver.users.documents[phone]["identity_verification"]["verified_at"] = None
+    driver.step(phone, session_id, 1, "A")
+    identity = [r.getMessage() for r in caplog.records if "GAZE_IDENTITY" in r.getMessage()]
+    assert "template_encoder=unknown template_verified_at=-" in identity[-1]
 
 
 def test_same_person_passes_after_one_gaze_retry(gaze_env):

@@ -155,6 +155,31 @@ export default function GazeChallenge({
   const animRef = useRef(null);
   const streamRef = useRef(null);
 
+  // One dot attempt at a time: Ready -> reveal -> 1.5 s capture -> ONE verify
+  // -> result. attemptBusyRef is the synchronous guard (a second click lands
+  // before React re-renders); `revealing` only disables the button.
+  const attemptBusyRef = useRef(false);
+  const [revealing, setRevealing] = useState(false);
+  // Bumped on restart and unmount: a response or timer from an older round
+  // (an old gaze session, an unmounted component) is dropped.
+  const roundRef = useRef(0);
+  const showTimerRef = useRef(null);
+  const advanceTimerRef = useRef(null);
+  const passedRef = useRef(false);
+
+  const clearAttemptTimers = useCallback(() => {
+    clearTimeout(showTimerRef.current);
+    clearTimeout(advanceTimerRef.current);
+    showTimerRef.current = null;
+    advanceTimerRef.current = null;
+    capturingRef.current = false;
+  }, []);
+
+  useEffect(() => () => {
+    roundRef.current += 1;
+    clearAttemptTimers();
+  }, [clearAttemptTimers]);
+
   // The caller's handlers are read through refs so this component's effects
   // never re-run just because the parent re-rendered with fresh closures.
   const onPassRef = useRef(onPass);
@@ -250,6 +275,10 @@ export default function GazeChallenge({
   const advanceOrFinish = useCallback(() => {
     const next = index + 1;
     if (next >= totalDots) {
+      // Exactly one hand-off per gaze session: a second call would make the
+      // parent run /call/join-verify on an already-claimed session.
+      if (passedRef.current) return;
+      passedRef.current = true;
       console.log(`[gaze] all ${totalDots} dots passed — gaze step complete`);
       onPassRef.current?.(sessionId, [...joinFramesRef.current]);
     } else {
@@ -262,6 +291,7 @@ export default function GazeChallenge({
   }, [index, totalDots, sessionId]);
 
   const submitFrames = useCallback(() => {
+    const round = roundRef.current;
     const frames = [...framesRef.current];
     const timestamps = [...timestampsRef.current];
     framesRef.current = [];
@@ -285,6 +315,7 @@ export default function GazeChallenge({
     })
       .then(r => r.json())
       .then(data => {
+        if (round !== roundRef.current) return;
         const ok = !!data.ok;
         const attemptLabel = Number.isFinite(data.max_attempts)
           ? `${data.attempt}/${data.max_attempts}`
@@ -300,9 +331,21 @@ export default function GazeChallenge({
           attemptsRemaining: data.attempts_remaining,
         });
         setPhase(PHASE.RESULT);
-        if (ok) setTimeout(() => advanceOrFinish(), 1200);
+        if (ok) {
+          // Still busy until the next dot is READY, so Retry/Ready can't race it.
+          advanceTimerRef.current = setTimeout(() => {
+            advanceTimerRef.current = null;
+            if (round !== roundRef.current) return;
+            attemptBusyRef.current = false;
+            advanceOrFinish();
+          }, 1200);
+        } else {
+          attemptBusyRef.current = false;
+        }
       })
       .catch(() => {
+        if (round !== roundRef.current) return;
+        attemptBusyRef.current = false;
         setResult({ ok: false, detail: "Network error" });
         setPhase(PHASE.RESULT);
       });
@@ -314,11 +357,22 @@ export default function GazeChallenge({
   useEffect(() => { submitFramesRef.current = submitFrames; }, [submitFrames]);
 
   const handleReady = useCallback(() => {
+    // Exactly one reveal per attempt, however fast or often Ready is clicked.
+    if (attemptBusyRef.current || !sessionId) return;
+    attemptBusyRef.current = true;
+    setRevealing(true);
+    const round = roundRef.current;
+    const settle = () => {
+      attemptBusyRef.current = false;
+      setRevealing(false);
+    };
     console.log(`[gaze] requesting gaze-reveal index=${index} (dot ${index + 1}/${totalDots})`);
     fetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
       .then(r => r.json())
       .then(d => {
+        if (round !== roundRef.current) return;
         if (DEAD_SESSION_ERRORS.has(d.error)) {
+          settle();
           console.warn(`[gaze] session dead at index=${index}: ${d.error} (${d.dead_reason || ""})`);
           // A background face check may have ended the session while this
           // dot was being prepared; its reason is more useful than "dead".
@@ -327,11 +381,16 @@ export default function GazeChallenge({
           return;
         }
         if (d.error || d.x == null) {
+          settle();
           console.warn(`[gaze] reveal failed for index=${index}:`, d.error || "no target");
           onFailRef.current?.("reveal_failed");
           return;
         }
-        console.log(`[gaze] revealed dot for index=${index} at (${d.x}, ${d.y})`);
+        console.log(
+          `[gaze] revealed dot for index=${index} at (${d.x}, ${d.y})` +
+          `${d.repeated ? " (repeat of the outstanding reveal)" : ""}`
+        );
+        setRevealing(false);
         setDot({ x: d.x, y: d.y });
 
         framesRef.current = [];
@@ -340,25 +399,40 @@ export default function GazeChallenge({
         capturingRef.current = true;
         setPhase(PHASE.SHOW);
 
-        setTimeout(() => {
+        // attemptBusyRef stays set: the verify response clears it.
+        clearTimeout(showTimerRef.current);
+        showTimerRef.current = setTimeout(() => {
+          showTimerRef.current = null;
           capturingRef.current = false;
+          if (round !== roundRef.current) return;
           submitFramesRef.current();
         }, GAZE_DOT_VISIBLE_MS);
       })
-      .catch(() => onFailRef.current?.("network"));
+      .catch(() => {
+        if (round !== roundRef.current) return;
+        settle();
+        onFailRef.current?.("network");
+      });
   }, [sessionId, index, totalDots]);
 
   // Explicit retry only: the user must press the button, so a failed dot
   // never auto-reposts. Re-enters READY at the SAME index (no increment).
   const handleRetry = () => {
+    if (attemptBusyRef.current) return;
     console.log(`[gaze] explicit retry requested for index=${index}`);
     setResult(null);
     setPhase(PHASE.READY);
   };
 
-  // A dead session restarts from dot 1 on a new server session.
+  // A dead session restarts from dot 1 on a new server session. Anything
+  // still in flight for the old session is dropped (new round).
   const handleRestart = () => {
     console.log("[gaze] gaze session dead — requesting a new challenge");
+    roundRef.current += 1;
+    clearAttemptTimers();
+    attemptBusyRef.current = false;
+    passedRef.current = false;
+    setRevealing(false);
     setSessionId(null);
     setIndex(0);
     setDot(null);
@@ -414,7 +488,7 @@ export default function GazeChallenge({
         {phase === PHASE.READY && (
           <>
             <div className="gz-instruction">Follow the dot with your eyes — keep your head still.</div>
-            <button className="gz-ready" onClick={handleReady}>Ready</button>
+            <button className="gz-ready" onClick={handleReady} disabled={revealing}>Ready</button>
           </>
         )}
 

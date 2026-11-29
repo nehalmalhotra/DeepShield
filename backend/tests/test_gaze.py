@@ -231,6 +231,54 @@ def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():
         assert (again["x"], again["y"]) != (first["x"], first["y"])
 
 
+def test_a_repeated_reveal_before_its_verify_is_free_and_identical(monkeypatch):
+    """A double-clicked Ready (or a client retry of the reveal request) must
+    not roll a second target or burn one of the join's 5 attempts."""
+    clock = [1000.0]
+    monkeypatch.setattr(sessions.time, "time", lambda: clock[0])
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
+    try:
+        first = sessions.reveal_gaze(session_id, 0)
+        clock[0] += 0.3
+        again = sessions.reveal_gaze(session_id, 0)
+        assert (again["x"], again["y"], again["attempt"]) == (first["x"], first["y"], 1)
+        assert again["repeated"] is True
+        assert session["gaze_attempts"][0] == 1
+        # Still exactly one verify for that reveal.
+        assert sessions.begin_gaze_verify(session, 0) == (1, None)
+        assert sessions.begin_gaze_verify(session, 0) == (None, "not_revealed")
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_an_abandoned_reveal_is_rerolled_and_charged(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(sessions.time, "time", lambda: clock[0])
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
+    try:
+        first = sessions.reveal_gaze(session_id, 0)
+        clock[0] += sessions.GAZE_REVEAL_REPEAT_MS / 1000 + 0.1
+        later = sessions.reveal_gaze(session_id, 0)
+        assert later["attempt"] == 2
+        assert "repeated" not in later
+        assert (later["x"], later["y"]) != (first["x"], first["y"])
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_reveal_after_a_recorded_failure_is_a_new_attempt():
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
+    try:
+        first = sessions.reveal_gaze(session_id, 0)
+        assert sessions.begin_gaze_verify(session, 0) == (1, None)
+        sessions.record_gaze_result(session, 0, False)
+        retry = sessions.reveal_gaze(session_id, 0)
+        assert retry["attempt"] == 2
+        assert (retry["x"], retry["y"]) != (first["x"], first["y"])
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
 def test_reveal_gaze_keeps_position_fixed_once_passed():
     """Once a dot has PASSED, its position is fixed in history — a later
     reveal_gaze() call for that index (e.g. a stale client re-fetch) must

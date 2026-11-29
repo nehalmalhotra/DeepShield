@@ -2614,17 +2614,30 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         return {"ok": False, "detail": "no_usable_face_encoding"}
 
     distance = sessions.l2_distance(enrolled_encoding, mean_encoding)
+    # The worst enrolled-face distance over the join frames and the gaze
+    # steps' encodings: what a face_mismatch here was decided on.
+    compared = list(join_encodings) + [
+        encoding for encoding in (gaze_session.get("gaze_step_encodings") or [])
+        if encoding is not None
+    ]
+    max_enrolled = max(
+        (sessions.l2_distance(enrolled_encoding, value) for value in compared),
+        default=None,
+    )
+    template = _template_provenance(user)
     if not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD:
-        _log_join_verify(gaze_session_id, False, "face_mismatch", distance)
+        _log_join_verify(gaze_session_id, False, "face_mismatch", distance,
+                         max_enrolled, template)
         return {"ok": False, "detail": "face_mismatch"}
 
     chain_failure = _join_identity_chain_failure(
         gaze_session, enrolled_encoding, join_encodings, mean_encoding,
     )
     if chain_failure is not None:
-        _log_join_verify(gaze_session_id, False, chain_failure, distance)
+        _log_join_verify(gaze_session_id, False, chain_failure, distance,
+                         max_enrolled, template)
         return {"ok": False, "detail": chain_failure}
-    _log_join_verify(gaze_session_id, True, "ok", distance)
+    _log_join_verify(gaze_session_id, True, "ok", distance, max_enrolled, template)
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
@@ -2688,13 +2701,18 @@ def _join_identity_chain_failure(gaze_session, enrolled, join_encodings, join_me
     return None
 
 
-def _log_join_verify(gaze_session_id, ok, detail, distance=None):
+def _log_join_verify(gaze_session_id, ok, detail, distance=None,
+                     max_enrolled_distance=None, template=None):
     sessions.GAZE_LOGGER.info(
-        "JOIN_VERIFY session=%s result=%s detail=%s join_distance=%s test_mode=%s",
+        "JOIN_VERIFY session=%s result=%s detail=%s join_distance=%s "
+        "max_enrolled_distance=%s threshold=%.2f %s test_mode=%s",
         sessions.gaze_session_tag(gaze_session_id),
         "PASS" if ok else "FAIL",
         detail,
         _log_number(distance),
+        _log_number(max_enrolled_distance),
+        JOIN_FACE_MATCH_THRESHOLD,
+        _log_template_provenance(template or {}),
         liveness_thresholds.LIVENESS_TEST_MODE,
     )
 
@@ -2863,6 +2881,43 @@ GAZE_MIN_SINGLE_FACE_FRACTION = 0.8
 # How long /call/join-verify waits for a session's background face checks.
 GAZE_IDENTITY_WAIT_SECONDS = 60.0
 # A session killed for one of these reasons reports it from join-verify.
+# Since e6029c1 enrollment templates are dlib at MediaPipe's face box, the
+# same path gaze/join use. Older templates came from dlib's own HOG detector
+# box, which encodes the same face at a measurably different point, so a
+# borderline user can drift past the 0.6 match threshold. No encoder marker
+# is stored, so the full verification date is the evidence (commit time; a
+# server still running older code after it would be misclassified).
+MEDIAPIPE_BOX_ENCODER_SINCE = datetime(2026, 11, 29, 9, 25, 30, tzinfo=timezone.utc)
+
+
+def _template_provenance(user):
+    """Which encoder most likely wrote the stored face template, for logs:
+    "predates_mediapipe_box" (fully verified before e6029c1),
+    "mediapipe_box" (verified after it), or "unknown" (no verification date,
+    e.g. a development partial enrollment)."""
+    if not isinstance(user, dict):
+        return {"encoder": "unknown", "verified_at": None}
+    identity = user.get("identity_verification")
+    verified_at = identity.get("verified_at") if isinstance(identity, dict) else None
+    if not isinstance(verified_at, datetime):
+        return {"encoder": "unknown", "verified_at": None}
+    if verified_at.tzinfo is None:
+        verified_at = verified_at.replace(tzinfo=timezone.utc)  # pymongo: naive UTC
+    encoder = (
+        "predates_mediapipe_box" if verified_at < MEDIAPIPE_BOX_ENCODER_SINCE
+        else "mediapipe_box"
+    )
+    return {"encoder": encoder, "verified_at": verified_at}
+
+
+def _log_template_provenance(provenance):
+    verified_at = provenance.get("verified_at")
+    return (
+        f"template_encoder={provenance.get('encoder', 'unknown')} "
+        f"template_verified_at={verified_at.isoformat() if verified_at else '-'}"
+    )
+
+
 JOIN_REPORTED_DEAD_REASONS = frozenset({
     "face_mismatch", "face_inconsistent_across_steps", "gaze_identity_unverified",
 })
@@ -2936,11 +2991,13 @@ def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phon
         "single_face_frames": len(boxed),
         "sampled": 0,
         "face_jumps": 0,
+        "template": {"encoder": "unknown", "verified_at": None},
     }
     if session.get("enrollment_session_id"):
         return check
 
     user = users_collection.find_one({"phone": phone})
+    check["template"] = _template_provenance(user)
     if user is None or not user.get("face_encoding"):
         check["status"] = "not_enrolled"
         return check
@@ -2976,13 +3033,14 @@ def _start_gaze_identity_job(session_id, session, index, attempt, passed, check)
         _run_gaze_identity_job,
         session_id, session, index, attempt, passed,
         check["enrolled"], check["samples"], check["face_jumps"],
+        check.get("template"),
     )
     sessions.add_gaze_identity_job(session, job)
     return job
 
 
 def _run_gaze_identity_job(session_id, session, index, attempt, passed,
-                           enrolled, samples, face_jumps):
+                           enrolled, samples, face_jumps, template=None):
     started = time.perf_counter()
     try:
         outcome = _gaze_identity_outcome(session, index, passed, enrolled, samples)
@@ -2996,7 +3054,7 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
     sessions.GAZE_LOGGER.info(
         "GAZE_IDENTITY session=%s index=%d attempt=%s/%s attempt_passed=%s "
         "status=%s sampled=%d face_jumps=%d max_enrolled_distance=%s "
-        "max_step_distance=%s duration_ms=%.0f dead_reason=%s",
+        "max_step_distance=%s threshold=%.2f %s duration_ms=%.0f dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt,
@@ -3007,6 +3065,8 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
         face_jumps,
         _log_number(outcome.get("max_enrolled_distance")),
         _log_number(outcome.get("max_step_distance")),
+        JOIN_FACE_MATCH_THRESHOLD,
+        _log_template_provenance(template or {}),
         (time.perf_counter() - started) * 1000,
         sessions.gaze_session_dead_reason(session) or "-",
     )

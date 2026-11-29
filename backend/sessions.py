@@ -847,6 +847,11 @@ GAZE_TARGET_POOL = [
 GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
 
+# A reveal repeated this soon while its verify is still outstanding returns
+# the same target for free (the client shows a dot for 1.5 s, then uploads).
+# Later than this the old reveal is abandoned: a new target, a new attempt.
+GAZE_REVEAL_REPEAT_MS = 5000
+
 # Join gaze gets this many attempts per dot. Enrollment gaze is unlimited.
 # One attempt is one reveal (a fresh random target) followed by at most one
 # verify against it. A join session is dead when a dot uses all its attempts.
@@ -991,10 +996,40 @@ def reveal_gaze(session_id, index):
             }
         attempts = _gaze_list(session, "gaze_attempts")
         awaiting = _gaze_list(session, "gaze_awaiting_verify")
+        now_ms = time.time() * 1000
+        previous_revealed_at = session["gaze_revealed_at"][index]
         if results[index]:
             # Already passed — position is fixed in history, don't re-roll it
             # and don't charge an attempt for a stale client re-fetch.
             target_x, target_y = last_targets[index]
+        elif (
+            awaiting[index]
+            and previous_revealed_at is not None
+            and now_ms - previous_revealed_at <= GAZE_REVEAL_REPEAT_MS
+        ):
+            # A repeat of a reveal that is still waiting for its verify (a
+            # double click, a client retry): the SAME target and attempt, no
+            # new roll and no charge. It discloses nothing new, and the one
+            # verify this reveal allows still decides the attempt.
+            target_x, target_y = last_targets[index]
+            attempt = attempts[index]
+            GAZE_LOGGER.info(
+                "GAZE_REVEAL session=%s index=%d attempt=%d/%s result=REPEATED "
+                "target=(%.1f,%.1f)",
+                tag, index, attempt, gaze_attempt_limit(session) or "unlimited",
+                target_x, target_y,
+            )
+            return {
+                "x": target_x,
+                "y": target_y,
+                "revealed_at": previous_revealed_at,
+                "attempt": attempt,
+                "repeated": True,
+                **(
+                    {"max_attempts": gaze_attempt_limit(session)}
+                    if gaze_attempt_limit(session) is not None else {}
+                ),
+            }
         else:
             attempt_limit = gaze_attempt_limit(session)
             if attempt_limit is not None and attempts[index] >= attempt_limit:
@@ -1018,7 +1053,7 @@ def reveal_gaze(session_id, index):
             target_x, target_y = random.choice(choices)
             last_targets[index] = (target_x, target_y)
 
-        revealed_at = time.time() * 1000
+        revealed_at = now_ms
         session["gaze_revealed_at"][index] = revealed_at
         attempt = attempts[index]
 
@@ -1075,6 +1110,9 @@ def record_gaze_result(session, index, passed, step_encoding=None):
         if results is not None and 0 <= index < len(results):
             result = bool(passed)
             results[index] = result
+            # A recorded outcome answers the outstanding reveal, so the next
+            # reveal is a real retry (new target), never a free repeat.
+            _gaze_list(session, "gaze_awaiting_verify")[index] = False
             verified_at = session.setdefault(
                 "gaze_verified_at",
                 [None] * len(results),
