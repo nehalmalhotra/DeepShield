@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import math
+import os
 import time
 
 import cv2
@@ -13,10 +14,12 @@ from livekit import api as livekit_api
 from livekit import rtc
 
 import cv_engine
+import ml_signals
 import rooms
 import sessions
 import verification_fusion
 import verification_log
+from api.face_utils import FaceEncodingError, validate_face_encoding
 from config import settings
 from database.mongo import PyMongoError, users_collection
 from deepfake.worker import DeepfakeInferenceWorker
@@ -58,6 +61,33 @@ DEVIATION_STALE_AFTER_SECONDS = 3.0
 # One private tracking-mode Face Mesh per subscribed participant stream
 # (patchable in tests). Enrollment and challenges keep the shared instance.
 FACE_TRACKER_FACTORY = cv_engine.FaceLandmarkTracker
+
+
+def _recheck_seconds():
+    raw = os.getenv("DEEPSHIELD_FACE_RECHECK_SECONDS", "10")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("DEEPSHIELD_FACE_RECHECK_SECONDS must be a number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError("DEEPSHIELD_FACE_RECHECK_SECONDS must be >= 0")
+    return value
+
+
+# In-call face re-check: every this many seconds per participant, one
+# quality-approved frontal frame the monitor already decoded is encoded by
+# the existing dlib worker process and compared with the enrolled template;
+# the latest distance replaces the join distance. 0 disables it (the join
+# distance is then kept for the whole call). Default, not a calibrated value.
+FACE_RECHECK_SECONDS = _recheck_seconds()
+# Known-box dlib encoder (patchable in tests). One re-check at a time across
+# the whole server: the encoder process is shared with join verification
+# and enrollment, so a busy encoder skips the re-check instead of queueing.
+FACE_ENCODER = ml_signals.compute_encoding_at
+_face_recheck_in_flight = False
+# The Trust Dashboard entry is recomputed at most this often per participant
+# (a badge change is sent at once), and broadcast only when it changed.
+TRUST_DASHBOARD_MIN_INTERVAL_SECONDS = 1.0
 
 DEVIATION_ID_MISMATCH = verification_fusion.REASON_ID_MISMATCH
 DEVIATION_NO_BASELINE = verification_fusion.REASON_NO_BASELINE
@@ -137,6 +167,15 @@ def _empty_summary(
 ):
     member = member or {}
     deepfake_summary = deepfake_summary or _default_deepfake_summary()
+    evidence_signals, overrides = verification_fusion.evidence_inputs(
+        member.get("trust_evidence")
+    )
+    fused = verification_fusion.fuse_verification(
+        member.get("identity_verification_status"),
+        evidence_signals,
+        None,
+        **overrides,
+    )
     return {
         "type": "monitoring_update",
         "room_id": room_id,
@@ -176,10 +215,9 @@ def _empty_summary(
         "visual_deepfake_detection": deepfake_summary,
         "last_processed_frame_at": None,
         "last_valid_observation_at": None,
-        "verification_result": verification_fusion.public_result(
-            verification_fusion.fuse_verification(
-                member.get("identity_verification_status"), {}, None
-            )
+        "verification_result": verification_fusion.public_result(fused),
+        "trust_dashboard": verification_fusion.public_dashboard(
+            fused, verification_fusion.badge_for(fused)
         ),
     }
 
@@ -385,7 +423,52 @@ def _sanitize_summary(event, room_id, identity):
                 verification_fusion.REASON_INSUFFICIENT_SIGNALS,
             ),
         },
+        "trust_dashboard": _sanitize_trust_dashboard(
+            event.get("trust_dashboard"), safe_unit, safe_timestamp
+        ),
         **_sanitize_verification_debug(event.get("verification_debug")),
+    }
+
+
+def _sanitize_trust_dashboard(dashboard, safe_unit, safe_timestamp):
+    """Exactly the verification_fusion.public_dashboard() shape, re-validated:
+    unknown keys are dropped, scores are unit values rounded to 2 decimals."""
+    dashboard = dashboard if isinstance(dashboard, dict) else {}
+    badge = dashboard.get("badge")
+    badge = (
+        badge
+        if isinstance(badge, str) and badge in verification_fusion.BADGE_LABELS
+        else verification_fusion.GREY
+    )
+    reason = dashboard.get("reason")
+    signals = dashboard.get("signals")
+    signals = signals if isinstance(signals, dict) else {}
+
+    def rounded(value):
+        number = safe_unit(value)
+        return None if number is None else round(number, 2)
+
+    clean = {}
+    for name in verification_fusion.PUBLIC_SIGNAL_NAMES.values():
+        item = signals.get(name)
+        item = item if isinstance(item, dict) else {}
+        score = rounded(item.get("score"))
+        clean[name] = {
+            "score": score,
+            "available": score is not None,
+            "weight": rounded(item.get("weight")) or 0.0,
+        }
+    return {
+        "overall": rounded(dashboard.get("overall")),
+        "badge": badge,
+        "label": verification_fusion.BADGE_LABELS[badge],
+        "reason": (
+            reason
+            if isinstance(reason, str) and reason in verification_fusion.REASONS
+            else verification_fusion.REASON_INSUFFICIENT_SIGNALS
+        ),
+        "signals": clean,
+        "updated_at": safe_timestamp(dashboard.get("updated_at")),
     }
 
 
@@ -542,8 +625,13 @@ def process_livekit_video_frame(
     include_deepfake_input=False,
     face_tracker=None,
     enrollment_aspect=None,
+    include_face_input=False,
 ):
-    """Analyze behavior and optionally return internal single-face crop inputs."""
+    """Analyze behavior and optionally return internal single-face crop inputs.
+
+    include_face_input returns the decoded frame and its landmarks as
+    face_frame_bgr / face_landmarks (server-internal, for the face re-check).
+    """
     frame = _frame_to_bgr(video_frame)
     if frame is None:
         observation = sessions.process_live_behavioral_frame(
@@ -563,6 +651,8 @@ def process_livekit_video_frame(
             "risk": None,
             "deepfake_frame_bgr": None,
             "deepfake_landmarks": None,
+            "face_frame_bgr": None,
+            "face_landmarks": None,
         }
 
     if not cv_engine.occlusion_frame_quality(frame):
@@ -606,6 +696,8 @@ def process_livekit_video_frame(
     risk = None
     deepfake_frame_bgr = None
     deepfake_landmarks = None
+    face_frame_bgr = None
+    face_landmarks = None
 
     if usable_landmarks is not None and observation.get("frame_quality_status") == "valid":
         gaze_x, gaze_y = cv_engine.estimate_gaze(usable_landmarks)
@@ -635,6 +727,9 @@ def process_livekit_video_frame(
         if include_deepfake_input:
             deepfake_frame_bgr = frame
             deepfake_landmarks = usable_landmarks
+        if include_face_input:
+            face_frame_bgr = frame
+            face_landmarks = usable_landmarks
 
     return {
         "valid": measurements is not None,
@@ -651,7 +746,26 @@ def process_livekit_video_frame(
         "risk": risk,
         "deepfake_frame_bgr": deepfake_frame_bgr,
         "deepfake_landmarks": deepfake_landmarks,
+        "face_frame_bgr": face_frame_bgr,
+        "face_landmarks": face_landmarks,
     }
+
+
+def _face_distance_to_template(frame, landmarks, enrolled_encoding):
+    """Distance from the enrolled template to the one frontal face in a
+    quality-approved frame, or None when the frame is not usable. Runs off
+    the event loop; the encoder itself runs in the dlib worker process."""
+    if frame is None or not landmarks or not cv_engine.is_identity_frontal(landmarks):
+        return None
+    box = cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
+    if box is None:
+        return None
+    try:
+        encoding = validate_face_encoding(FACE_ENCODER(frame, box))
+    except FaceEncodingError:
+        return None
+    distance = _finite(sessions.l2_distance(enrolled_encoding, encoding))
+    return distance if distance is not None and distance >= 0 else None
 
 
 def _record_rejected_frame(
@@ -681,6 +795,7 @@ class ParticipantPipeline:
         user_found=True,
         baseline_log_detail=None,
         enrollment_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT,
+        enrolled_encoding=None,
     ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
@@ -692,6 +807,11 @@ class ParticipantPipeline:
         # never sent to other participants.
         self.baseline_log_detail = list(baseline_log_detail or [])
         self.enrollment_aspect = enrollment_aspect
+        # Enrolled face template, for the in-call face re-check only.
+        self.enrolled_encoding = enrolled_encoding
+        self.last_face_check_monotonic = None
+        self.last_dashboard = None
+        self.last_dashboard_monotonic = None
         self.last_valid_monotonic = None
         self._logged_deviation_reason = ()
         # Verification window and the last real behavioral assessment.
@@ -761,11 +881,78 @@ class ParticipantPipeline:
         result["last_valid_observation_at"] = self.last_valid_observation_at
         fused = self.verification()
         result["verification_result"] = verification_fusion.public_result(fused)
+        result["trust_dashboard"] = self.trust_dashboard(fused)
         if verification_fusion.debug_enabled():
             result["verification_debug"] = verification_fusion.debug_result(
                 fused, self.baseline_log_detail
             )
         return result
+
+    def trust_dashboard(self, fused):
+        """public_dashboard() for this participant, recomputed at most every
+        TRUST_DASHBOARD_MIN_INTERVAL_SECONDS (a badge change goes at once).
+        updated_at moves only when the content changed."""
+        now = time.monotonic()
+        badge = verification_fusion.badge_for(fused)
+        previous = self.last_dashboard
+        if (
+            previous is not None
+            and previous["badge"] == badge
+            and now - self.last_dashboard_monotonic
+            < TRUST_DASHBOARD_MIN_INTERVAL_SECONDS
+        ):
+            return previous
+        self.last_dashboard_monotonic = now
+        dashboard = verification_fusion.public_dashboard(fused, badge)
+        if previous is not None and {
+            **dashboard, "updated_at": previous["updated_at"]
+        } == previous:
+            return previous
+        dashboard["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self.last_dashboard = dashboard
+        return dashboard
+
+    def face_recheck_due(self, now):
+        evidence = (self.member or {}).get("trust_evidence")
+        return (
+            FACE_RECHECK_SECONDS > 0
+            and not _face_recheck_in_flight
+            and self.enrolled_encoding is not None
+            and isinstance(evidence, dict)
+            and evidence.get("face_threshold") is not None
+            and (
+                self.last_face_check_monotonic is None
+                or now - self.last_face_check_monotonic >= FACE_RECHECK_SECONDS
+            )
+        )
+
+    async def recheck_face(self, frame, landmarks):
+        """Refresh trust_evidence.face_distance from one live frame."""
+        global _face_recheck_in_flight
+        if _face_recheck_in_flight:
+            return
+        evidence = (self.member or {}).get("trust_evidence")
+        if not isinstance(evidence, dict):
+            return
+        _face_recheck_in_flight = True
+        try:
+            distance = await asyncio.to_thread(
+                _face_distance_to_template, frame, landmarks, self.enrolled_encoding
+            )
+        except Exception:
+            logger.exception(
+                "In-call face re-check failed room=%s participant=%s.",
+                self.room_id,
+                self.identity,
+            )
+            return
+        finally:
+            _face_recheck_in_flight = False
+        if distance is None:
+            return
+        evidence["face_distance"] = distance
+        evidence["face_source"] = "recheck"
+        evidence["face_checked_at"] = time.time()
 
     def verification(self):
         """Fused result over the signals available right now."""
@@ -787,13 +974,18 @@ class ParticipantPipeline:
             else now - self.track_started_monotonic
         )
         identity_status = (self.member or {}).get("identity_verification_status")
+        evidence_signals, overrides = verification_fusion.evidence_inputs(
+            (self.member or {}).get("trust_evidence")
+        )
         fused = verification_fusion.fuse_verification(
             identity_status,
             {
+                "face_match": evidence_signals["face_match"],
                 "behavioral": behavioral,
                 "genconvit": self.room_monitor.service.deepfake_worker.advisory_consistency(
                     self.room_id, self.identity
                 ),
+                "liveness": evidence_signals["liveness"],
             },
             window_elapsed,
             baseline_unavailable_reason=(
@@ -801,6 +993,7 @@ class ParticipantPipeline:
                 if deviation_reason in verification_fusion.BASELINE_UNAVAILABLE_REASONS
                 else None
             ),
+            **overrides,
         )
         if fused["status"] != self._logged_verification:
             self._logged_verification = fused["status"]
@@ -1022,6 +1215,7 @@ class ParticipantPipeline:
                             "risk": None,
                         }
                     else:
+                        face_due = self.face_recheck_due(now)
                         frame_work_args = (
                             frame_event.frame,
                             self.behavioral_state,
@@ -1036,7 +1230,20 @@ class ParticipantPipeline:
                             deepfake_due,
                             face_tracker,
                             self.enrollment_aspect,
+                            face_due,
                         )
+                        if (
+                            face_due
+                            and result.get("valid")
+                            and result.get("face_frame_bgr") is not None
+                        ):
+                            self.last_face_check_monotonic = now
+                            self.room_monitor.spawn(
+                                self.recheck_face(
+                                    result["face_frame_bgr"],
+                                    result["face_landmarks"],
+                                )
+                            )
                 except FrameProcessingBusy:
                     self.video_track_status = "processing_limited"
                     continue
@@ -1311,6 +1518,7 @@ class RoomMonitor:
             user_found = True
             baseline_log_detail = []
             enrollment_aspect = FALLBACK_ENROLLMENT_FRAME_ASPECT
+            enrolled_encoding = None
         else:
             user_found = isinstance(user, dict)
             profile = user.get("behavioral_profile") if user_found else None
@@ -1328,6 +1536,14 @@ class RoomMonitor:
                 )[:8]
             ]
             enrollment_aspect = _enrollment_aspect(profile, self.room_id, identity)
+            try:
+                enrolled_encoding = (
+                    validate_face_encoding(user.get("face_encoding"))
+                    if user_found and user.get("face_encoding") is not None
+                    else None
+                )
+            except FaceEncodingError:
+                enrolled_encoding = None
 
         pipeline = ParticipantPipeline(
             self,
@@ -1338,6 +1554,7 @@ class RoomMonitor:
             user_found=user_found,
             baseline_log_detail=baseline_log_detail,
             enrollment_aspect=enrollment_aspect,
+            enrolled_encoding=enrolled_encoding,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())
@@ -1615,6 +1832,9 @@ class LiveKitMonitoringService:
                 "Dropped monitoring event with mismatched room or identity."
             )
             return
+        if monitor.latest.get(identity) == sanitized:
+            # Nothing changed (same trust dashboard, same measurements).
+            return
         monitor.latest[identity] = sanitized
         await rooms.broadcast(monitor.room_id, sanitized)
 
@@ -1645,6 +1865,11 @@ class LiveKitMonitoringService:
             )
             for identity, member in room["members"].items()
         ]
+
+    async def refresh_participant(self, room_id, identity):
+        """Re-publish one participant's summary now (e.g. after a liveness
+        outcome changed their trust evidence)."""
+        await self._publish_deepfake_participant(room_id, identity)
 
     async def remove_member(self, room_id, identity):
         monitor = self.monitors.get(room_id)

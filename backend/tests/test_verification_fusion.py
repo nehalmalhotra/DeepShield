@@ -178,12 +178,23 @@ def test_pipeline_fuses_a_recent_assessment_after_the_window(caplog):
 
             pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.1}
             pipeline.last_assessed_monotonic = now
+            # Behavioral alone (0.35) is below the minimum available weight.
+            assert pipeline.verification()["reason"] == "insufficient_signals"
+
+            pipeline.member["trust_evidence"] = {
+                "face_distance": 0.06, "face_threshold": 0.6,
+                "liveness_outcomes": [1.0],
+            }
             fused = pipeline.verification()
             assert fused["status"] == "verified"
-            assert fused["score"] == pytest.approx(0.9)  # GenConViT unavailable
-            assert fused["signals_used"] == ["behavioral"]
+            # GenConViT unavailable: renormalized over face, behavioral, liveness.
+            assert fused["score"] == pytest.approx(
+                (0.30 * 0.9 + 0.35 * 0.9 + 0.20 * 1.0) / 0.85
+            )
+            assert fused["signals_used"] == ["behavioral", "face_match", "liveness"]
 
-            # A too-old assessment is no longer available.
+            # A too-old assessment is no longer available: face + liveness
+            # alone (0.50) do not decide.
             pipeline.last_assessed_monotonic = now - 60.0
             assert pipeline.verification()["status"] == "checking"
         finally:

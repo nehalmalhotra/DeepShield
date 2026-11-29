@@ -153,3 +153,29 @@ def test_doc_records_the_signalling_relay_fields():
     assert "| `to` | string | client |" in text
     # Grouped by room, not by token — the whole point of the rewrite.
     assert "not by call token" in text
+
+
+def test_trust_dashboard_contract_is_documented():
+    import verification_fusion as fusion
+
+    text = _doc_text()
+    assert "#### `trust_dashboard`" in text
+    assert "**every member of the\nroom**" in text
+    for field in ("overall", "badge", "label", "reason", "updated_at"):
+        assert f"| `{field}` |" in text, field
+    for field in ("score", "available", "weight"):
+        assert f"| `signals.<name>.{field}` |" in text, field
+    for name in fusion.PUBLIC_SIGNAL_NAMES.values():
+        assert f'"{name}": {{"score"' in text, name
+    for badge, label in fusion.BADGE_LABELS.items():
+        assert f'`"{badge}"`' in text and f'`"{label}"`' in text
+    for reason in fusion.REASONS:
+        assert f'`"{reason}"`' in text, reason
+    assert fusion.BADGE_GREEN_MIN == 0.80 and "(≥ 0.80)" in text
+    assert fusion.BADGE_YELLOW_MIN == 0.50 and "(≥ 0.50)" in text
+    assert fusion.FUSION_MIN_AVAILABLE_WEIGHT == 0.55 and "0.55 of weight" in text
+    weights = fusion.FUSION_WEIGHTS
+    assert (
+        f"face match {weights['face_match']:.2f}, behavioral {weights['behavioral']:.2f},\n"
+        f"GenConViT {weights['genconvit']:.2f}, liveness {weights['liveness']:.2f}"
+    ) in text

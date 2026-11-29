@@ -307,36 +307,92 @@ users:
 | Field | Type | Values |
 |---|---|---|
 | `status` | string | `"checking"`, `"verified"`, `"unverified"` |
-| `reason` | string | `"identity_not_verified"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
+| `reason` | string | `"identity_not_verified"`, `"face_mismatch"`, `"liveness_challenge_failed"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
 
 Identity verification is a gate (not verified → `unverified`, no score is
-computed). Otherwise the server takes a weighted mean over the signals that
-are available (behavioral consistency weighted highest, GenConViT advisory),
-renormalizing the weights over what is present and never substituting a
-value for a missing signal. `checking` covers only the verification window
+computed). So are two hard overrides: a join face mismatch (`face_mismatch`)
+and a latest liveness challenge that failed or timed out
+(`liveness_challenge_failed`). Otherwise the server takes a weighted mean over
+the four signals that are available (face match 0.30, behavioral 0.35,
+GenConViT 0.15, liveness 0.20), renormalizing the weights over what is present
+and never substituting a value for a missing signal. At least 0.55 of weight
+must be available, so neither one signal nor face match + liveness alone
+decides. `checking` covers only the verification window
 (15 s of the current camera track) and, after it, a temporary shortfall of
 valid data while a behavioral baseline exists (`insufficient_signals`). Once
 the window has elapsed, a participant without a usable baseline is
 `unverified` with the reason `ID_MISMATCH`, `NO_BASELINE` or
-`BASELINE_PROVISIONAL`. Weights and thresholds are in `backend/verification_fusion.py`.
-By default the score, weights and per-signal values are never sent.
+`BASELINE_PROVISIONAL`. Weights and thresholds are in `backend/verification_fusion.py`;
+all are configurable defaults, not calibrated values.
+
+#### `trust_dashboard`
+
+Every `monitoring_update` (and every entry of `monitoring_snapshot`) carries
+the participant's Trust Dashboard entry. Updates go to **every member of the
+room**, so each participant sees every participant's scores. It is recomputed
+at most once per second per participant (a badge change is sent at once), and
+an update identical to the last one is not re-broadcast.
+
+```json
+{
+  "trust_dashboard": {
+    "overall": 0.87,
+    "badge": "green",
+    "label": "Verified",
+    "reason": "fused_score_passed",
+    "signals": {
+      "face_match": {"score": 0.8, "available": true, "weight": 0.3},
+      "behavioral": {"score": 0.9, "available": true, "weight": 0.35},
+      "deepfake": {"score": null, "available": false, "weight": 0.15},
+      "liveness": {"score": 1.0, "available": true, "weight": 0.2}
+    },
+    "updated_at": "2026-11-29T12:00:00+00:00"
+  }
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `overall` | number \| null | Weighted mean of the available signals, 2 decimals. `null` while `grey` or under a hard override. |
+| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
+| `label` | string | `"Verified"`, `"Uncertain"`, `"High risk"`, `"Checking"`. |
+| `reason` | string | The same code as `verification_result.reason`. |
+| `signals.<name>.score` | number \| null | Consistency in [0, 1], 2 decimals; `null` when unavailable. |
+| `signals.<name>.available` | boolean | `false` exactly when `score` is `null`. |
+| `signals.<name>.weight` | number | Configured weight (before renormalization). |
+| `updated_at` | string \| null | When the content last changed (server clock). |
+
+Signals: `face_match` = 1 − face distance / `JOIN_FACE_MATCH_THRESHOLD`
+(clamped; the join distance, refreshed every `DEEPSHIELD_FACE_RECHECK_SECONDS`
+from the server-subscribed track); `behavioral` = 1 − behavioral deviation;
+`deepfake` = the GenConViT advisory consistency (`null` while the worker is
+disabled or has too few observations); `liveness` = mean of the last 3
+challenge outcomes (join gaze pass and in-call passes 1, failed or timed-out
+challenges 0).
+
+`verification_result.status` and the badge always agree: `verified` → green
+or yellow, `unverified` → red, `checking` → grey. The dashboard never carries
+raw face distances, encodings, landmarks, frames, logits, phone numbers or
+baseline statistics; per-signal contributions stay in `verification_debug`.
 
 Debug only: when the server sets `DEEPSHIELD_VERIFICATION_DEBUG=true` (unset
 means on only with `APP_ENV=development`), each `monitoring_update` also
 carries `verification_debug`, shown solely in the `?debug=1` monitoring panel;
-the user-facing badge still reads `verification_result.status` only. Leave it
+the user-facing badge reads `trust_dashboard` only. Leave it
 off for any run with real users.
 
 ```json
 {
   "verification_debug": {
-    "score": 0.82,
+    "score": 0.86,
     "available_weight": 1.0,
-    "min_available_weight": 0.5,
+    "min_available_weight": 0.55,
     "verified_min_score": 0.5,
     "signals": {
-      "behavioral": {"value": 0.9, "weight": 0.8, "contribution": 0.72},
-      "genconvit": {"value": 0.5, "weight": 0.2, "contribution": 0.1}
+      "face_match": {"value": 0.8, "weight": 0.3, "contribution": 0.24},
+      "behavioral": {"value": 0.9, "weight": 0.35, "contribution": 0.315},
+      "genconvit": {"value": 0.5, "weight": 0.15, "contribution": 0.075},
+      "liveness": {"value": 1.0, "weight": 0.2, "contribution": 0.2}
     },
     "baseline_detail": ["too_few_sessions"]
   }
@@ -444,13 +500,16 @@ Visual deepfake detection is not implemented. `state` remains `unknown`,
 `score` and `signals` remain `null`, and unavailable detector output must not
 be converted to GREEN. Behavioral consistency is a quality-aware behavioral
 risk indicator, not a deepfake probability or visual-authenticity result.
-The only combined result is `monitoring_update.verification_result` (§4): an
-unavailable signal is excluded from it, never counted as passing.
+The only combined result is `monitoring_update.verification_result` with its
+`trust_dashboard` (§4): an unavailable signal is excluded from it, never
+counted as passing.
 
 Facial liveness challenges are scheduled independently of detector state and
 behavioral measurements. A failed/timed-out facial challenge revokes its call
-token; an occlusion challenge outcome is informational and does not alone
-revoke it.
+token; an occlusion challenge outcome does not alone revoke it. Both feed the
+dashboard's liveness score (a failed or timed-out one also makes the badge
+red until a later challenge passes); an occlusion result of
+`insufficient_camera_quality` counts as no evidence.
 
 | Constant | Value | Source |
 |---|---|---|
