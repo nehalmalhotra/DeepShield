@@ -2,157 +2,104 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import GazeChallenge from "../components/GazeChallenge";
+import Stepper from "../components/Stepper";
+import { CheckIcon, CloseIcon } from "../components/icons";
 import { promptLabel } from "../utils/promptLabels";
 import { getEnrollmentCaptureSize } from "../utils/enrollmentCapture";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
+  .vp { flex: 1; background: var(--ds-bg); color: var(--ds-text); font-family: var(--font-sans);
+        --ds-cam-chrome: 236px; }
+  .vp-inner { max-width: 1180px; margin: 0 auto; padding: var(--sp-6) var(--sp-6) var(--sp-8); }
 
-  :root {
-    --bg: #060d16;
-    --card: rgba(13,21,36,0.9);
-    --border: rgba(255,255,255,0.08);
-    --cyan: #00bcd4;
-    --cyan-dim: rgba(0,188,212,0.12);
-    --green: #00e676;
-    --red: #e53935;
-    --amber: #ffb74d;
-    --text: #e8eaf0;
-    --muted: #7a8fa8;
-    --dimmer: #3d5068;
-  }
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  /* Header: title on the left, stepper on the right (stacks when narrow). */
+  .vp-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-6);
+             flex-wrap: wrap; margin-bottom: var(--sp-6); }
+  .vp-head h1 { margin: 0; font-size: var(--fs-24); font-weight: 600; letter-spacing: -0.01em; }
+  .vp-head p { margin: 2px 0 0; font-size: var(--fs-14); color: var(--ds-muted); }
 
-  .vp { min-height: 100vh; background: var(--bg); color: var(--text);
-        font-family: var(--font-sans); overflow-x: hidden; }
-  .vp::before {
-    content: ''; position: fixed; top: -10%; left: 50%; transform: translateX(-50%);
-    width: 80%; height: 50%;
-    background: radial-gradient(ellipse, rgba(0,212,255,.1) 0%, transparent 70%);
-    pointer-events: none; z-index: 0;
-  }
-  /* Gaze stage: the whole page is locked to one viewport-height column
-     (NavBar + hero + camera + status card) with NO page scroll, so the
-     "GAZE CHECK n OF 3" card and Ready/Retry buttons are always visible
-     alongside the camera on a normal ~768-900px-tall laptop screen. */
-  .vp--gaze { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+  .stepper { display: flex; align-items: center; gap: var(--sp-2); list-style: none; margin: 0; padding: 0; }
+  .stepper li { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-14); line-height: 24px;
+                color: var(--ds-muted); white-space: nowrap; }
+  .stepper li + li::before { content: ""; width: 28px; height: 1px; background: var(--ds-border); margin-right: var(--sp-1); }
+  .stepper .num { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+                  border: 1px solid var(--ds-border-strong); font-size: var(--fs-12); font-weight: 600; }
+  .stepper li.current { color: var(--ds-text); font-weight: 500; }
+  .stepper li.current .num { background: var(--ds-accent); border-color: var(--ds-accent); color: #fff; }
+  .stepper li.done .num { background: var(--ds-success-soft); border-color: transparent; color: var(--ds-success); }
+  @media (max-width: 640px) { .stepper .label { display: none; } .stepper li.current .label { display: inline; } }
 
-  .vp-inner { position: relative; z-index: 1; max-width: 860px; margin: 0 auto; padding: 32px 24px 80px; }
-  .vp-inner--gaze { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 24px 20px; width: 100%; }
+  /* Actions stage: camera left, instruction panel right. */
+  .vp-grid { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--sp-6); align-items: start; }
+  @media (max-width: 900px) { .vp-grid { grid-template-columns: 1fr; } }
 
-  .vp-hero { text-align: center; margin-bottom: 36px; }
-  .vp-hero--gaze { margin-bottom: 10px; flex: 0 0 auto; }
-  .vp-hero h1 { font-family: var(--font-sans); font-size: clamp(26px,4vw,40px); font-weight: 600; color: #fff; margin-bottom: 8px; }
-  .vp-hero--gaze h1 { font-size: clamp(18px,2.4vw,26px); margin-bottom: 4px; }
-  .vp-hero p  { font-size: 16px; color: var(--muted); font-weight: 300; }
-  .vp-hero--gaze p { font-size: 13px; }
-  .vp-grid { display: grid; grid-template-columns: 1fr 340px; gap: 24px; }
-  @media(max-width:700px){ .vp-grid { grid-template-columns: 1fr; } }
+  .cam-card { position: relative; overflow: hidden; width: 100%; aspect-ratio: 4 / 3; justify-self: center;
+              max-width: calc((100dvh - var(--ds-cam-chrome) - var(--banner-offset, 0px)) * 4 / 3);
+              min-width: min(320px, 100%);
+              background: #05080c; border: 1px solid var(--ds-border); border-radius: var(--r-lg); }
+  .cam-card canvas { width: 100%; height: 100%; display: block; object-fit: cover; transform: scaleX(-1); }
+  .cam-label { position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px;
+               padding: 4px 10px; border-radius: var(--r-full); background: rgba(8,11,15,.68);
+               backdrop-filter: blur(6px); color: #fff; font-size: var(--fs-12); font-weight: 500; }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ds-danger); }
+  .face-guide { position: absolute; left: 50%; top: 48%; width: 44%; height: 70%;
+                transform: translate(-50%, -50%); border-radius: 50%;
+                border: 2px dashed rgba(255,255,255,.28); pointer-events: none; }
 
-  /* Single column, and — unlike a plain grid row — a flex column that can
-     actually SHRINK (min-height:0) so the camera box below is free to
-     size itself against the real remaining space instead of overflowing
-     the viewport. */
-  .vp-grid--gaze {
-    display: flex; flex-direction: column; align-items: center;
-    flex: 1; min-height: 0; gap: 14px;
-  }
-  .panel--gaze { flex: 0 0 auto; width: 100%; max-width: 480px; }
+  .panel { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .prompt-card { background: var(--ds-surface); border: 1px solid var(--ds-border);
+                 border-radius: var(--r-lg); padding: var(--sp-6); }
+  .prompt-label { font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); margin-bottom: var(--sp-2); }
+  .prompt-text { font-size: var(--fs-24); font-weight: 600; line-height: 1.25; letter-spacing: -0.01em;
+                 color: var(--ds-text); margin-bottom: var(--sp-4); }
 
-  .cam-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; position: relative; }
-  .cam-card canvas { width: 100%; display: block; border-radius: 14px; transform: scaleX(-1); }
-  /* Fixed 4:3 box (matches the 640x480 capture) that fills whatever
-     vertical space the flex column above actually has left — bounded by
-     explicit max-width/max-height caps so it can never grow past a
-     sensible on-screen size or push the card below off-screen. flex
-     lets it shrink (min-height:0 is required for that in a flex column);
-     aspect-ratio + width:auto then derive the width FROM the resolved
-     height, so the box is never distorted. */
-  .cam-card--gaze {
-    flex: 1 1 0; min-height: 0; width: auto;
-    max-width: min(720px, 92vw);
-    max-height: 60vh;
-    aspect-ratio: 4 / 3;
-    margin: 0 auto;
-  }
-  /* object-fit: cover is the safety net if the live camera doesn't hand
-     back exactly 4:3 frames — it fills the fixed box without distortion
-     (cropping instead of stretching), so the dot-overlay math below (a
-     plain % of this same box) still lines up with what's on screen. */
-  .cam-card--gaze canvas { height: 100%; object-fit: cover; }
-  .cam-label { position: absolute; top: 12px; left: 12px; display: flex; align-items: center; gap: 6px; background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.1); border-radius: 20px; padding: 4px 12px; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--cyan); }
-  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: blinkanim 1.4s infinite; }
-  @keyframes blinkanim { 0%,100%{opacity:1} 50%{opacity:.3} }
+  .countdown { display: grid; place-items: center; width: 112px; height: 112px; margin: var(--sp-2) 0 var(--sp-3);
+               border-radius: 50%; border: 4px solid var(--ds-accent);
+               font-size: var(--fs-40); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ds-text); }
+  .countdown.go { border-color: var(--ds-success); }
+  .countdown-sub { font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.5; }
+  .checking { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 0; }
 
-  .panel { display: flex; flex-direction: column; gap: 16px; }
-  .prompt-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 28px 24px; text-align: center; flex: 1; }
-  .prompt-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--cyan); margin-bottom: 10px; }
-  .prompt-text { font-family: var(--font-sans); font-size: 20px; color: #fff; line-height: 1.3; margin-bottom: 12px; }
-  .prompt-instruction { font-size: 14px; color: var(--muted); line-height: 1.6; margin-bottom: 18px; font-weight: 300; }
-  .prompt-instruction strong { color: var(--text); font-weight: 400; }
-  .prompt-progress { font-size: 13px; color: var(--dimmer); margin-bottom: 20px; }
+  .result-inline { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .result-head { display: flex; align-items: center; gap: var(--sp-3); }
+  .result-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0; }
+  .result-icon.ok { background: var(--ds-success-soft); color: var(--ds-success); }
+  .result-icon.fail { background: var(--ds-danger-soft); color: var(--ds-danger); }
+  .result-inline .msg { font-size: var(--fs-16); font-weight: 500; }
+  .result-inline .msg.ok { color: var(--ds-success); }
+  .result-inline .detail { font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.5; }
+  .result-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; margin-top: var(--sp-3); }
 
-  .countdown { font-family: var(--font-sans); font-size: 64px; font-weight: 700; color: var(--cyan); line-height: 1; margin-bottom: 8px; text-shadow: 0 0 30px rgba(0,188,212,.5); }
-  .countdown-sub { font-size: 13px; color: var(--muted); }
-
-  .start-btn, .ready-btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 32px; border: none; border-radius: 8px; cursor: pointer; font-family: var(--font-sans); font-size: 14px; font-weight: 600; letter-spacing: .08em; transition: all .2s; background: var(--cyan); color: #020d14; }
-  .start-btn:hover:not(:disabled), .ready-btn:hover:not(:disabled) { background: #00e5ff; box-shadow: 0 6px 24px rgba(0,188,212,.4); transform: translateY(-1px); }
-  .start-btn:disabled, .ready-btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
-
-  .retry-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--red); border-radius: 8px; background: transparent; color: var(--red); cursor: pointer; font-family: var(--font-sans); font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; margin-right: 10px; }
-  .retry-btn:hover { background: rgba(229,57,53,.1); }
-  .skip-btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 24px; border: 1px solid var(--dimmer); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; font-family: var(--font-sans); font-size: 13px; font-weight: 600; letter-spacing: .06em; transition: all .2s; }
-  .skip-btn:hover { background: rgba(255,255,255,.04); color: var(--text); }
-
-  .result-inline { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 16px 0; }
-  .result-inline .icon { font-size: 36px; }
-  .result-inline .msg { font-size: 16px; font-weight: 400; }
-  .result-inline .detail { font-size: 13px; color: var(--muted); }
-
-  .spinner { width: 32px; height: 32px; border: 3px solid var(--dimmer); border-top-color: var(--cyan); border-radius: 50%; animation: spin .8s linear infinite; margin: 0 auto 12px; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  .results-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
-  .results-title { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 14px; }
-  .result-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,.04); font-size: 14px; }
+  .results-card { background: var(--ds-surface); border: 1px solid var(--ds-border);
+                  border-radius: var(--r-lg); padding: var(--sp-4) var(--sp-6); }
+  .results-title { font-size: var(--fs-14); font-weight: 600; margin-bottom: var(--sp-2); }
+  .result-row { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 0;
+                border-bottom: 1px solid var(--ds-border); font-size: var(--fs-14); }
   .result-row:last-child { border-bottom: none; }
-  .result-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-  .result-dot.ok { background: var(--green); box-shadow: 0 0 6px var(--green); }
-  .result-dot.fail { background: var(--red); box-shadow: 0 0 6px var(--red); }
-  .result-name { flex: 1; color: var(--text); }
-  .result-badge { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; }
-  .result-badge.ok { color: var(--green); }
-  .result-badge.fail { color: var(--red); }
+  .result-name { flex: 1; color: var(--ds-text); }
 
-  .overlay { position: fixed; inset: 0; z-index: 100; background: rgba(6,13,22,.92); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; }
-  .overlay-card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 40px 36px; max-width: 420px; text-align: center; }
-  .overlay-card h2 { font-family: var(--font-sans); font-size: 22px; color: #fff; margin-bottom: 16px; }
-  .overlay-card p { font-size: 15px; color: var(--muted); line-height: 1.7; margin-bottom: 28px; font-weight: 300; }
-  .consent-check { display: flex; align-items: flex-start; gap: 10px; text-align: left; margin: 0 0 20px; color: var(--text); font-size: 14px; line-height: 1.5; }
-  .consent-check input { flex: 0 0 auto; margin-top: 4px; accent-color: var(--cyan); }
-  .consent-error { color: #ff8a80; font-size: 13px; margin: 0 0 16px; }
+  .done-card { text-align: left; }
+  .done-card .result-icon { width: 48px; height: 48px; margin-bottom: var(--sp-4); }
 
-  .direction-reveal { font-family: var(--font-sans); font-size: 28px; font-weight: 700; color: var(--cyan); margin-bottom: 12px; text-shadow: 0 0 20px rgba(0,188,212,.4); }
+  /* Consent */
+  .consent-wrap { display: flex; justify-content: center; padding-top: var(--sp-4); }
+  .consent-card { width: 100%; max-width: 520px; background: var(--ds-surface); border: 1px solid var(--ds-border);
+                  border-radius: var(--r-lg); padding: var(--sp-8); }
+  .consent-card h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-20); font-weight: 600; }
+  .consent-card .lead { margin: 0 0 var(--sp-4); font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.6; }
+  .consent-list { list-style: none; margin: 0 0 var(--sp-6); padding: 0; display: grid; gap: var(--sp-3); }
+  .consent-list li { display: flex; gap: var(--sp-3); font-size: var(--fs-14); line-height: 1.5; color: var(--ds-text); }
+  .consent-list svg { flex-shrink: 0; margin-top: 1px; color: var(--ds-accent); }
+  .consent-check { display: flex; align-items: flex-start; gap: var(--sp-3); margin: 0 0 var(--sp-4);
+                   padding: var(--sp-3) var(--sp-4); border: 1px solid var(--ds-border); border-radius: var(--r-sm);
+                   background: var(--ds-bg); color: var(--ds-text); font-size: var(--fs-14); line-height: 1.5; cursor: pointer; }
+  .consent-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--ds-accent); }
+  .consent-error { color: var(--ds-danger); font-size: var(--fs-14); margin: 0 0 var(--sp-4); }
 
-  .loading { text-align:center; padding:80px 24px; font-family:var(--font-sans); font-size:22px; color:#fff; }
-
-  .gaze-dot {
-    /* Sized relative to the (now bounded, max ~720px) video box via a vw
-       clamp rather than a flat px value, so it stays large/high-contrast
-       whether the box is at its max size or shrunk on a short viewport. */
-    position: absolute; width: clamp(22px, 4.5vw, 36px); height: clamp(22px, 4.5vw, 36px);
-    border-radius: 50%;
-    background: var(--cyan); border: 3px solid #fff;
-    box-shadow: 0 0 24px 8px rgba(0,188,212,.85);
-    transform: translate(-50%, -50%);
-    transition: left .45s cubic-bezier(.4,0,.2,1), top .45s cubic-bezier(.4,0,.2,1);
-    z-index: 5; pointer-events: none;
-  }
-  .gaze-dot::after {
-    content: ''; position: absolute; inset: -9px; border-radius: 50%;
-    border: 2px solid rgba(0,188,212,.5); animation: gazepulse 1.2s ease-out infinite;
-  }
-  @keyframes gazepulse { 0%{ transform:scale(.6); opacity:1; } 100%{ transform:scale(1.8); opacity:0; } }
+  .loading { display: flex; flex-direction: column; align-items: center; gap: var(--sp-4);
+             text-align: center; padding: var(--sp-16) var(--sp-6); font-size: var(--fs-16); color: var(--ds-muted); }
+  .loading.error { color: var(--ds-danger); }
 `;
 
 // Per step: COUNTDOWN ("Get ready", the action is not known yet) ->
@@ -189,6 +136,7 @@ const createEnrollmentRequestId = () => (
 // Dots to follow before the action prompts. The gaze step itself lives in
 // <GazeChallenge>, which owns its own camera, gaze session and dot overlay.
 const GAZE_DOT_COUNT = 3;
+const ENROLL_STEPS = ["Consent", "Gaze check", "Actions", "Done"];
 const MAX_ACTION_FRAMES_PER_REQUEST = 96;
 
 export default function VerificationPage() {
@@ -717,146 +665,174 @@ export default function VerificationPage() {
   }, []);
 
   /* ─── Render ── */
-  if (loading) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading">Preparing liveness check…</div></div>);
-  if (challengeError) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" role="alert" style={{ color: "#e53935" }}>{challengeError}</div></div>);
-  if (!promptCount) return (<div className="vp"><style>{styles}</style><NavBar /><div className="loading" style={{ color: "#e53935" }}>No prompts available — is the backend running?</div></div>);
+  if (loading) return (
+    <div className="vp"><style>{styles}</style><NavBar />
+      <div className="loading"><div className="spinner" aria-hidden="true" />Preparing liveness check…</div>
+    </div>
+  );
+  if (challengeError) return (
+    <div className="vp"><style>{styles}</style><NavBar />
+      <div className="loading error" role="alert">{challengeError}</div>
+    </div>
+  );
+  if (!promptCount) return (
+    <div className="vp"><style>{styles}</style><NavBar />
+      <div className="loading error">No prompts available — is the backend running?</div>
+    </div>
+  );
 
   // The action stays hidden until the server reveals it.
   const currentLabel = currentAction ? promptLabel(currentAction.prompt) : "Get ready";
   const passed = results.filter(r => r.ok).length;
   const failureText = detail => ACTION_FAILURE_MESSAGES[detail] || detail;
+  const retention = evidenceRetentionSeconds
+    ? (evidenceRetentionSeconds % 86400 === 0
+      ? `${evidenceRetentionSeconds / 86400} days`
+      : `${Math.ceil(evidenceRetentionSeconds / 3600)} hours`)
+    : "the configured retention period";
+  const stepIndex = stage === "consent" ? 0 : stage === "gaze" ? 1 : phase === PHASE.DONE ? 4 : 2;
 
   return (
-    <div className={`vp ${stage === "gaze" ? "vp--gaze" : ""}`}>
+    <div className="vp">
       <style>{styles}</style>
       <NavBar />
 
-      {stage === "consent" && (
-        <div className="overlay">
-          <div className="overlay-card">
-            <h2>Consent for verification</h2>
-            <p>Verification uses your camera for gaze and liveness checks. A successful enrollment stores a face template for future authentication. Failed or incomplete attempts retain limited check metadata for up to {evidenceRetentionSeconds
-              ? (evidenceRetentionSeconds % 86400 === 0
-                ? `${evidenceRetentionSeconds / 86400} days`
-                : `${Math.ceil(evidenceRetentionSeconds / 3600)} hours`)
-              : "the configured retention period"}; raw frames, landmarks, and failed-attempt face templates are not retained.</p>
-            <label className="consent-check">
-              <input
-                type="checkbox"
-                checked={consentGiven}
-                onChange={event => setConsentGiven(event.target.checked)}
-              />
-              <span>I consent to biometric processing for this enrollment.</span>
-            </label>
-            {consentError && <div className="consent-error" role="alert">{consentError}</div>}
-            <button
-              className="start-btn"
-              onClick={handleStartVerification}
-              disabled={!consentGiven || consentBusy || !sessionId}
-            >
-              {consentBusy ? "Recording consent…" : "Continue"}
-            </button>
+      <div className="vp-inner">
+        <div className="vp-head">
+          <div>
+            <h1>Liveness verification</h1>
+            <p>Follow the on-screen prompts to confirm you are a real person.</p>
           </div>
-        </div>
-      )}
-
-      <div className={`vp-inner ${stage === "gaze" ? "vp-inner--gaze" : ""}`}>
-        <div className={`vp-hero ${stage === "gaze" ? "vp-hero--gaze" : ""}`}>
-          <h1>Liveness Verification</h1>
-          <p>Follow the on-screen prompts to confirm you are a real person</p>
+          <Stepper steps={ENROLL_STEPS} current={stepIndex} />
         </div>
 
-        <div className={`vp-grid ${stage === "gaze" ? "vp-grid--gaze" : ""}`}>
-          {stage === "consent" ? null : stage === "gaze" ? (
-            <GazeChallenge
-              dotCount={GAZE_DOT_COUNT}
-              enrollmentSessionId={sessionId}
-              onPass={handleGazePass}
-              onFail={handleGazeFail}
-            />
-          ) : (
-          <>
-          <div className="cam-card">
-            <canvas ref={canvasRef} />
-            <video ref={videoRef} style={{ display: "none" }} playsInline muted autoPlay />
-            <div className="cam-label"><div className="live-dot" />Live Camera</div>
+        {stage === "consent" && (
+          <div className="consent-wrap">
+            <div className="consent-card">
+              <h2>Consent for verification</h2>
+              <p className="lead">
+                Verification uses your camera for gaze and liveness checks. Here is what is kept:
+              </p>
+              <ul className="consent-list">
+                <li><CheckIcon size={18} /><span>A successful enrollment stores a face template for future authentication.</span></li>
+                <li><CheckIcon size={18} /><span>Failed or incomplete attempts retain limited check metadata for up to {retention}.</span></li>
+                <li><CheckIcon size={18} /><span>Raw frames, landmarks, and failed-attempt face templates are not retained.</span></li>
+              </ul>
+              <label className="consent-check">
+                <input
+                  type="checkbox"
+                  checked={consentGiven}
+                  onChange={event => setConsentGiven(event.target.checked)}
+                />
+                <span>I consent to biometric processing for this enrollment.</span>
+              </label>
+              {consentError && <div className="consent-error" role="alert">{consentError}</div>}
+              <button
+                className="btn btn-primary btn-lg btn-block start-btn"
+                onClick={handleStartVerification}
+                disabled={!consentGiven || consentBusy || !sessionId}
+              >
+                {consentBusy ? "Recording consent…" : "Continue"}
+              </button>
+            </div>
           </div>
+        )}
 
-          <div className="panel">
-            {phase === PHASE.DONE ? (
-              <div className="prompt-card">
-                <div style={{ color: "var(--green)", fontSize: 40, marginBottom: 12 }}>✓</div>
-                <div className="prompt-text">Verification Complete</div>
-                <p style={{ color: "var(--muted)", fontSize: 15 }}>{passed} / {promptCount} checks passed. Redirecting…</p>
-              </div>
-            ) : (
-              <div className="prompt-card">
-                <div className="prompt-label">
-                  Step {index + 1} of {promptCount}
-                  {currentAction?.attempt > 1 ? ` · attempt ${currentAction.attempt}` : ""}
+        {stage === "gaze" && (
+          <GazeChallenge
+            dotCount={GAZE_DOT_COUNT}
+            enrollmentSessionId={sessionId}
+            onPass={handleGazePass}
+            onFail={handleGazeFail}
+          />
+        )}
+
+        {stage !== "consent" && stage !== "gaze" && (
+          <div className="vp-grid">
+            <div className="cam-card">
+              <canvas ref={canvasRef} />
+              <video ref={videoRef} style={{ display: "none" }} playsInline muted autoPlay />
+              <div className="cam-label"><div className="live-dot" />Live camera</div>
+              <div className="face-guide" aria-hidden="true" />
+            </div>
+
+            <div className="panel">
+              {phase === PHASE.DONE ? (
+                <div className="prompt-card done-card">
+                  <div className="result-icon ok"><CheckIcon size={26} strokeWidth={2.25} /></div>
+                  <div className="prompt-text">Verification complete</div>
+                  <p className="countdown-sub">{passed} / {promptCount} checks passed. Redirecting…</p>
                 </div>
-                <div className="prompt-text">{phase === PHASE.COUNTDOWN ? "Get ready" : currentLabel}</div>
+              ) : (
+                <div className="prompt-card">
+                  <div className="prompt-label">
+                    Step {index + 1} of {promptCount}
+                    {currentAction?.attempt > 1 ? ` · attempt ${currentAction.attempt}` : ""}
+                  </div>
+                  <div className="prompt-text">{phase === PHASE.COUNTDOWN ? "Get ready" : currentLabel}</div>
 
-                {phase === PHASE.COUNTDOWN && (
-                  <>
-                    <div className="countdown">{countdownVal > 0 ? countdownVal : "…"}</div>
-                    <div className="countdown-sub">Face the camera — the action appears when the countdown ends</div>
-                  </>
-                )}
+                  {phase === PHASE.COUNTDOWN && (
+                    <>
+                      <div className="countdown">{countdownVal > 0 ? countdownVal : "…"}</div>
+                      <div className="countdown-sub">Face the camera — the action appears when the countdown ends</div>
+                    </>
+                  )}
 
-                {phase === PHASE.CAPTURING && (
-                  <>
-                    <div className="countdown">{captureTimer}</div>
-                    <div className="countdown-sub">Do it now</div>
-                  </>
-                )}
+                  {phase === PHASE.CAPTURING && (
+                    <>
+                      <div className="countdown go">{captureTimer}</div>
+                      <div className="countdown-sub">Do it now</div>
+                    </>
+                  )}
 
-                {phase === PHASE.CHECKING && (<div style={{ padding: "20px 0" }}><div className="spinner" /><div className="countdown-sub">Checking…</div></div>)}
+                  {phase === PHASE.CHECKING && (
+                    <div className="checking"><div className="spinner" aria-hidden="true" /><div className="countdown-sub">Checking…</div></div>
+                  )}
 
-                {phase === PHASE.RESULT && lastResult && (
-                  <div className="result-inline">
-                    <div className="icon" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "✓" : "✗"}</div>
-                    <div className="msg" style={{ color: lastResult.ok ? "var(--green)" : "var(--red)" }}>{lastResult.ok ? "Passed!" : "Not detected — try again"}</div>
-                    {lastResult.detail && !lastResult.ok && (
-                      <div className="detail">{failureText(lastResult.detail)}</div>
-                    )}
-                    {!lastResult.ok && (sessionDead || lastResult.dead ? (
-                      <div style={{ marginTop: 12 }}>
+                  {phase === PHASE.RESULT && lastResult && (
+                    <div className="result-inline">
+                      <div className="result-head">
+                        <div className={`result-icon ${lastResult.ok ? "ok" : "fail"}`}>
+                          {lastResult.ok ? <CheckIcon size={18} strokeWidth={2.25} /> : <CloseIcon size={18} strokeWidth={2.25} />}
+                        </div>
+                        <div className={`msg ${lastResult.ok ? "ok" : ""}`}>{lastResult.ok ? "Passed!" : "Not detected — try again"}</div>
+                      </div>
+                      {lastResult.detail && !lastResult.ok && (
+                        <div className="detail">{failureText(lastResult.detail)}</div>
+                      )}
+                      {!lastResult.ok && (sessionDead || lastResult.dead ? (
                         <div className="detail">This verification session has ended and cannot be restarted from this step.</div>
-                      </div>
-                    ) : (
-                      <div style={{ marginTop: 12 }}>
-                        <button className="retry-btn" onClick={handleRetry}>
-                          Try again with a new action
-                        </button>
-                        {skipAllowed && (
-                          <button className="skip-btn" onClick={handleSkip} title="Development only: counts as a failure">
-                            Skip (dev)
+                      ) : (
+                        <div className="result-actions">
+                          <button className="btn btn-primary retry-btn" onClick={handleRetry}>
+                            Try again with a new action
                           </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
+                          {skipAllowed && (
+                            <button className="btn btn-secondary skip-btn" onClick={handleSkip} title="Development only: counts as a failure">
+                              Skip (dev)
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
-            {results.length > 0 && (
-              <div className="results-card">
-                <div className="results-title">Results</div>
-                {results.map((r, i) => (
-                  <div className="result-row" key={i}>
-                    <div className={`result-dot ${r.ok ? "ok" : "fail"}`} />
-                    <div className="result-name">{r.prompt}</div>
-                    <div className={`result-badge ${r.ok ? "ok" : "fail"}`}>{r.ok ? "Pass" : "Fail"}</div>
-                  </div>
-                ))}
-              </div>
-            )}
+              {results.length > 0 && (
+                <div className="results-card">
+                  <div className="results-title">Results</div>
+                  {results.map((r, i) => (
+                    <div className="result-row" key={i}>
+                      <div className="result-name">{r.prompt}</div>
+                      <span className={`pill ${r.ok ? "pill-success" : "pill-danger"}`}>{r.ok ? "Pass" : "Fail"}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-          </>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );

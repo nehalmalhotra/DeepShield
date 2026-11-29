@@ -62,7 +62,7 @@ describe("VerificationPage enrollment consent", () => {
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
-    await screen.findByText("Follow the Dot");
+    await screen.findByText("Follow the dot");
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         expect.stringMatching(/^\/enroll\/gaze-challenge\?/),
