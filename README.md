@@ -125,6 +125,15 @@ python -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload 2>&1 |
   ForEach-Object { "$_" } | Tee-Object -FilePath logs\server.log
 ```
 
+What to look for in it: successful `/enroll/monitor` heartbeats are not
+access-logged (failures still are); instead each writes one `ENROLL_MONITOR`
+line (gap since the previous heartbeat, face count, lock wait, processing
+time, continuity), each enrollment step an `ENROLL_FACE_SAMPLES` line (frames,
+single-face frames, dlib samples, face-box jumps, dlib time), and a broken
+continuity a `WARNING ... Enrollment continuity broken` line with the reason.
+The harmless Windows `ConnectionResetError [WinError 10054]` callback
+tracebacks (a browser dropping a keep-alive connection) are filtered out.
+
 `ForEach-Object { "$_" }` turns Windows PowerShell 5.1's stderr error records
 back into plain lines; on PowerShell 7 `2>&1 | Tee-Object logs\server.log`
 is enough. Use `-Append` on `Tee-Object` to keep earlier runs. `backend/logs/`
