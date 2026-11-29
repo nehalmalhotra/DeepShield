@@ -385,6 +385,40 @@ def _sanitize_summary(event, room_id, identity):
                 verification_fusion.REASON_INSUFFICIENT_SIGNALS,
             ),
         },
+        **_sanitize_verification_debug(event.get("verification_debug")),
+    }
+
+
+def _sanitize_verification_debug(debug):
+    """{"verification_debug": ...} when the event carries one, else {}.
+
+    Present only when the server enabled it (verification_fusion
+    .debug_enabled()); signal names are limited to the fusion's own.
+    """
+    if not isinstance(debug, dict) or not verification_fusion.debug_enabled():
+        return {}
+    signals = debug.get("signals")
+    signals = signals if isinstance(signals, dict) else {}
+    detail = debug.get("baseline_detail")
+    detail = detail if isinstance(detail, list) else []
+    return {
+        "verification_debug": {
+            "score": _finite(debug.get("score")),
+            "available_weight": _finite(debug.get("available_weight")),
+            "min_available_weight": _finite(debug.get("min_available_weight")),
+            "verified_min_score": _finite(debug.get("verified_min_score")),
+            "signals": {
+                name: {
+                    key: _finite(value.get(key))
+                    for key in ("value", "weight", "contribution")
+                }
+                for name, value in signals.items()
+                if name in verification_fusion.FUSION_WEIGHTS and isinstance(value, dict)
+            },
+            "baseline_detail": [
+                item[:64] for item in detail[:8] if isinstance(item, str)
+            ],
+        }
     }
 
 
@@ -725,9 +759,12 @@ class ParticipantPipeline:
         result["signal_quality"] = dict(self.latest_signal_quality)
         result["last_processed_frame_at"] = self.latest_frame_at
         result["last_valid_observation_at"] = self.last_valid_observation_at
-        result["verification_result"] = verification_fusion.public_result(
-            self.verification()
-        )
+        fused = self.verification()
+        result["verification_result"] = verification_fusion.public_result(fused)
+        if verification_fusion.debug_enabled():
+            result["verification_debug"] = verification_fusion.debug_result(
+                fused, self.baseline_log_detail
+            )
         return result
 
     def verification(self):

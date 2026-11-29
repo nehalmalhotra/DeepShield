@@ -191,3 +191,43 @@ def _unit_free_seconds(value):
 def public_result(fused):
     """The only part of a fused result that may be sent to clients."""
     return {"status": fused["status"], "reason": fused["reason"]}
+
+
+def _debug_enabled_from(environ, app_env):
+    raw = str(environ.get("DEEPSHIELD_VERIFICATION_DEBUG", "")).strip().lower()
+    if not raw:
+        return app_env == "development"
+    return raw in {"1", "true", "yes", "on"}
+
+
+def debug_enabled(environ=None, app_env=None):
+    """Whether debug_result() may leave the server.
+
+    DEEPSHIELD_VERIFICATION_DEBUG=true/false; unset means on only when
+    APP_ENV=development. The ?debug=1 page parameter is client-controlled,
+    so it can only choose to SHOW what the server already chose to send.
+    """
+    environ = os.environ if environ is None else environ
+    if app_env is None:
+        app_env = str(environ.get("APP_ENV", "production")).strip().lower()
+    return _debug_enabled_from(environ, app_env)
+
+
+def debug_result(fused, baseline_detail=()):
+    """Score detail for the ?debug=1 monitoring panel. Never sent to clients
+    unless debug_enabled(); public_result() stays the only default output."""
+    return {
+        "score": fused.get("score"),
+        "available_weight": fused.get("available_weight"),
+        "min_available_weight": FUSION_MIN_AVAILABLE_WEIGHT,
+        "verified_min_score": FUSION_VERIFIED_MIN_SCORE,
+        "signals": {
+            name: {
+                "value": detail.get("value"),
+                "weight": detail.get("weight"),
+                "contribution": detail.get("contribution"),
+            }
+            for name, detail in (fused.get("signals") or {}).items()
+        },
+        "baseline_detail": [str(item) for item in baseline_detail],
+    }

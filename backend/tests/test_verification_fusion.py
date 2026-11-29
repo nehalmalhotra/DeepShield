@@ -258,3 +258,43 @@ def test_pipeline_ends_checking_without_a_usable_baseline(baseline_status, user_
             await service.close()
 
     asyncio.run(run())
+
+
+# ── debug detail (?debug=1 panel) ──────────────────────────────────────────
+
+def test_debug_result_reports_score_weight_and_each_contribution():
+    fused = _fuse(signals={"behavioral": 0.9, "genconvit": 0.5})
+    debug = fusion.debug_result(fused, ["too_few_sessions"])
+
+    assert debug["score"] == pytest.approx(0.82)
+    assert debug["available_weight"] == pytest.approx(1.0)
+    assert debug["signals"]["behavioral"] == {
+        "value": 0.9, "weight": 0.8, "contribution": pytest.approx(0.72),
+    }
+    assert debug["signals"]["genconvit"]["contribution"] == pytest.approx(0.1)
+    assert sum(s["contribution"] for s in debug["signals"].values()) == pytest.approx(
+        debug["score"]
+    )
+    assert debug["baseline_detail"] == ["too_few_sessions"]
+    assert debug["verified_min_score"] == fusion.FUSION_VERIFIED_MIN_SCORE
+    assert debug["min_available_weight"] == fusion.FUSION_MIN_AVAILABLE_WEIGHT
+
+
+def test_debug_result_has_no_contributions_without_a_score():
+    fused = _fuse(signals={"behavioral": None, "genconvit": 0.5})
+    debug = fusion.debug_result(fused)
+    assert debug["score"] is None
+    assert debug["available_weight"] == pytest.approx(0.2)
+    assert debug["signals"]["behavioral"]["value"] is None
+    assert all(s["contribution"] is None for s in debug["signals"].values())
+
+
+@pytest.mark.parametrize("environ, expected", [
+    ({"APP_ENV": "development"}, True),
+    ({"APP_ENV": "production"}, False),
+    ({}, False),
+    ({"APP_ENV": "development", "DEEPSHIELD_VERIFICATION_DEBUG": "false"}, False),
+    ({"APP_ENV": "production", "DEEPSHIELD_VERIFICATION_DEBUG": "true"}, True),
+])
+def test_debug_detail_leaves_the_server_only_when_enabled(environ, expected):
+    assert fusion.debug_enabled(environ) is expected

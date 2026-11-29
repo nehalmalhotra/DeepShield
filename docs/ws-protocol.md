@@ -319,7 +319,34 @@ valid data while a behavioral baseline exists (`insufficient_signals`). Once
 the window has elapsed, a participant without a usable baseline is
 `unverified` with the reason `ID_MISMATCH`, `NO_BASELINE` or
 `BASELINE_PROVISIONAL`. Weights and thresholds are in `backend/verification_fusion.py`.
-The score, weights and per-signal values are never sent.
+By default the score, weights and per-signal values are never sent.
+
+Debug only: when the server sets `DEEPSHIELD_VERIFICATION_DEBUG=true` (unset
+means on only with `APP_ENV=development`), each `monitoring_update` also
+carries `verification_debug`, shown solely in the `?debug=1` monitoring panel;
+the user-facing badge still reads `verification_result.status` only. Leave it
+off for any run with real users.
+
+```json
+{
+  "verification_debug": {
+    "score": 0.82,
+    "available_weight": 1.0,
+    "min_available_weight": 0.5,
+    "verified_min_score": 0.5,
+    "signals": {
+      "behavioral": {"value": 0.9, "weight": 0.8, "contribution": 0.72},
+      "genconvit": {"value": 0.5, "weight": 0.2, "contribution": 0.1}
+    },
+    "baseline_detail": ["too_few_sessions"]
+  }
+}
+```
+
+`score` and every `contribution` are `null` until a score is computed;
+`contribution` is weight-renormalized over the available signals, so the
+contributions sum to `score`. `baseline_detail` is the stored profile's
+baseline establishment reasons (at most 8).
 
 ```json
 {

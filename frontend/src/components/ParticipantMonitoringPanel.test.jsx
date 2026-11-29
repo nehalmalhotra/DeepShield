@@ -208,4 +208,55 @@ describe("ParticipantMonitoringPanel", () => {
     expect(card.getAllByText("Insufficient data", { selector: "dd" }).length).toBeGreaterThan(0);
     expect(card.getAllByText(/UNAVAILABLE \(STALE \/ UNAVAILABLE\)/)).toHaveLength(2);
   });
+
+  it("shows the fused score, available weight, each contribution and baseline detail", () => {
+    render(
+      <ParticipantMonitoringPanel
+        members={[member]}
+        monitoring={{
+          "member-a": summary({
+            verification_result: { status: "verified", reason: "fused_score_passed" },
+            verification_debug: {
+              score: 0.82,
+              available_weight: 1.0,
+              min_available_weight: 0.5,
+              verified_min_score: 0.5,
+              signals: {
+                behavioral: { value: 0.9, weight: 0.8, contribution: 0.72 },
+                genconvit: { value: 0.5, weight: 0.2, contribution: 0.1 },
+              },
+              baseline_detail: ["too_few_sessions", "low_coverage"],
+            },
+          }),
+        }}
+        roomId="room-1"
+        now={now}
+      />,
+    );
+
+    const card = within(screen.getByTestId("monitoring-member-a"));
+    expect(card.getByText("verified (fused_score_passed)")).toBeTruthy();
+    expect(card.getByTestId("fused-score").textContent).toBe("0.820 (verified at ≥ 0.50)");
+    expect(card.getByTestId("available-weight").textContent).toBe("1.00 (needs ≥ 0.50)");
+    expect(card.getByTestId("signal-behavioral").textContent).toBe(
+      "value 0.900 × weight 0.80 → contribution 0.720",
+    );
+    expect(card.getByTestId("signal-genconvit").textContent).toBe(
+      "value 0.500 × weight 0.20 → contribution 0.100",
+    );
+    expect(card.getByTestId("baseline-detail").textContent).toBe("too_few_sessions, low_coverage");
+  });
+
+  it("says when the server withholds score detail", () => {
+    render(
+      <ParticipantMonitoringPanel
+        members={[member]}
+        monitoring={{ "member-a": summary() }}
+        roomId="room-1"
+        now={now}
+      />,
+    );
+    const card = within(screen.getByTestId("monitoring-member-a"));
+    expect(card.getByText(/Not sent by server/)).toBeTruthy();
+  });
 });

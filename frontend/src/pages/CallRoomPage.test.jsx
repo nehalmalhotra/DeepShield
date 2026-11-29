@@ -81,10 +81,28 @@ describe("CallRoomPage monitoring events", () => {
       }],
     });
 
+    // Even if the server sends score detail, only ?debug=1 renders it.
+    sendMessage({
+      type: "monitoring_update",
+      room_id: "ROOM1",
+      participant_identity: "member-a",
+      video_track_status: "subscribed",
+      verification_result: { status: "verified", reason: "fused_score_passed" },
+      verification_debug: {
+        score: 0.8123,
+        available_weight: 1.0,
+        signals: { behavioral: { value: 0.9, weight: 0.8, contribution: 0.72 } },
+        baseline_detail: ["too_few_sessions"],
+      },
+    });
+
     expect(screen.getByText("Alice")).toBeTruthy();
     expect(screen.queryByTestId("monitoring-member-a")).toBeNull();
     expect(screen.queryByText("Participant monitoring")).toBeNull();
     expect(screen.queryByText(/NOT IMPLEMENTED/i)).toBeNull();
+    expect(screen.queryByText(/Fused score/)).toBeNull();
+    expect(screen.queryByText(/0\.812/)).toBeNull();
+    expect(screen.queryByText(/too_few_sessions/)).toBeNull();
   });
 
   it("renders worker snapshots and accepts only current room participant updates", async () => {

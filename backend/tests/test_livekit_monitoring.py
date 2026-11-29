@@ -836,3 +836,44 @@ def test_monitor_bot_token_is_hidden_and_cannot_publish(monkeypatch):
     assert grants.get("canPublishData", False) is False
     assert grants["canSubscribe"] is True
     asyncio.run(service.close())
+
+
+def test_verification_debug_reaches_clients_only_when_the_server_enables_it(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+    monkeypatch.setattr(
+        monitoring.users_collection,
+        "find_one",
+        lambda _query: {
+            "behavioral_profile": {
+                "status": "provisional",
+                "baseline": {"establishment_reasons": ["too_few_sessions", "low_coverage"]},
+            }
+        },
+    )
+
+    async def run():
+        room_monitor = _room_monitor_in_loop(service, room_id)
+        pipeline = await room_monitor._ensure_pipeline("member-a")
+
+        monkeypatch.setenv("DEEPSHIELD_VERIFICATION_DEBUG", "true")
+        await service.publish(pipeline.summary())
+        debug = room_monitor.latest["member-a"]["verification_debug"]
+        assert set(debug["signals"]) == set(monitoring.verification_fusion.FUSION_WEIGHTS)
+        assert debug["baseline_detail"] == ["too_few_sessions", "low_coverage"]
+        assert "score" in debug and "available_weight" in debug
+        # The badge-level result is unchanged and still status + reason only.
+        assert set(room_monitor.latest["member-a"]["verification_result"]) == {
+            "status", "reason",
+        }
+
+        monkeypatch.setenv("DEEPSHIELD_VERIFICATION_DEBUG", "false")
+        summary = pipeline.summary()
+        assert "verification_debug" not in summary
+        # Even a summary that carries one is stripped while disabled.
+        summary["verification_debug"] = debug
+        await service.publish(summary)
+        assert "verification_debug" not in room_monitor.latest["member-a"]
+        await service.close()
+
+    asyncio.run(run())

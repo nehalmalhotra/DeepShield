@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 
 function formatValue(value, digits = 3) {
   return typeof value === "number" && Number.isFinite(value)
@@ -103,6 +103,52 @@ function deepfakeModelAvailability(deepfake) {
   return "Unavailable";
 }
 
+/*
+ * Fused-score detail. The server sends verification_debug only when it has
+ * DEEPSHIELD_VERIFICATION_DEBUG on (default: APP_ENV=development); this panel
+ * is itself only mounted with ?debug=1. End users only ever see the badge.
+ */
+function VerificationDebug({ debug }) {
+  if (!debug || typeof debug !== "object") {
+    return (
+      <>
+        <dt>Fused score</dt>
+        <dd>Not sent by server (DEEPSHIELD_VERIFICATION_DEBUG off)</dd>
+      </>
+    );
+  }
+  const signals = debug.signals && typeof debug.signals === "object" ? debug.signals : {};
+  const detail = Array.isArray(debug.baseline_detail) ? debug.baseline_detail : [];
+  return (
+    <>
+      <dt>Fused score</dt>
+      <dd data-testid="fused-score">
+        {typeof debug.score === "number" && Number.isFinite(debug.score)
+          ? `${debug.score.toFixed(3)} (verified at ≥ ${formatValue(debug.verified_min_score, 2)})`
+          : "Not computed"}
+      </dd>
+      <dt>Available weight</dt>
+      <dd data-testid="available-weight">
+        {formatValue(debug.available_weight, 2)} (needs ≥ {formatValue(debug.min_available_weight, 2)})
+      </dd>
+      {Object.keys(signals).sort().map(name => {
+        const signal = signals[name] || {};
+        return (
+          <Fragment key={name}>
+            <dt>Signal: {name}</dt>
+            <dd data-testid={`signal-${name}`}>
+              value {formatValue(signal.value)} × weight {formatValue(signal.weight, 2)}
+              {" → "}contribution {formatValue(signal.contribution)}
+            </dd>
+          </Fragment>
+        );
+      })}
+      <dt>Baseline detail</dt>
+      <dd data-testid="baseline-detail">{formatReasons(detail)}</dd>
+    </>
+  );
+}
+
 function ParticipantCard({ member, summary, now }) {
   const identity = member.member_id;
   const timestamp = summary?.last_processed_frame_at;
@@ -134,6 +180,7 @@ function ParticipantCard({ member, summary, now }) {
             ? `${summary.verification_result.status} (${summary.verification_result.reason})`
             : "UNAVAILABLE"}
         </dd>
+        <VerificationDebug debug={summary?.verification_debug} />
         <dt>Video-track status</dt>
         <dd>{summary?.video_track_status || "UNAVAILABLE"}</dd>
         <dt>Monitoring</dt>
