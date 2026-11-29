@@ -48,7 +48,7 @@ import sessions
 import rooms
 import livekit_monitoring
 from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
-from api.face_utils import FaceEncodingError, validate_face_encoding
+from api.face_utils import FaceEncodingError, face_encoder_busy, validate_face_encoding
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import (
     PyMongoError,
@@ -1290,6 +1290,11 @@ def _process_monitor_frame(session, frame, timestamp_ms):
             last_encoding_ts is None
             or timestamp_ms - last_encoding_ts >= 5000
         )
+        # A verify-prompt may hold the encoder for tens of seconds; waiting
+        # here would stall the client's heartbeat (it sends the next frame
+        # only after this one returns) and break continuity. The sample is
+        # taken on a later heartbeat instead.
+        and not face_encoder_busy()
     )
     if should_sample_encoding:
         try:
@@ -1314,6 +1319,10 @@ def _process_monitor_frame(session, frame, timestamp_ms):
 
 
 def _do_enrollment_monitor_frame(phone, session_id, frame_data):
+    # Continuity is about the client's heartbeat, so stamp the frame when it
+    # arrives: time spent waiting for the session lock or the face encoder
+    # behind a verify-prompt must not look like a camera gap.
+    arrived_ms = time.time() * 1000
     session = sessions.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="invalid_session")
@@ -1339,9 +1348,7 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
 
     with session["behavioral_lock"]:
         with _enrollment_stage("monitor.frame_processing"):
-            face_present = _process_monitor_frame(
-                session, frame, time.time() * 1000
-            )
+            face_present = _process_monitor_frame(session, frame, arrived_ms)
     return {
         "ok": True,
         "face_present": face_present,
@@ -1432,6 +1439,9 @@ def _process_verify_prompt(
     landmarks_sequence = []
     candidate_frames = []
     ts_sequence = []
+    # The session's behavioral lock is held per frame only, around the
+    # behavioral bookkeeping: holding it across ~40 MediaPipe calls blocked
+    # /enroll/monitor for seconds and broke enrollment continuity.
     with session["behavioral_lock"]:
         # The resolution the landmarks are normalized against; stored with the
         # behavioral profile so live frames can be rescaled to this aspect.
@@ -1450,42 +1460,41 @@ def _process_verify_prompt(
                 for idx in range(len(frames))
             ]
         )
-        try:
-            for idx, frame in enumerate(decoded_frames[:len(frames)]):
-                ts = timestamps[idx] if idx < len(timestamps) else idx * 150
-                feature_ts = (
-                    monotonic_timestamps[idx]
-                    if monotonic_timestamps is not None else None
+    try:
+        for idx, frame in enumerate(decoded_frames[:len(frames)]):
+            ts = timestamps[idx] if idx < len(timestamps) else idx * 150
+            feature_ts = (
+                monotonic_timestamps[idx]
+                if monotonic_timestamps is not None else None
+            )
+            digest = hashlib.sha256()
+            digest.update(np.asarray(frame.shape, dtype=np.int64).tobytes())
+            digest.update(frame.tobytes())
+            frame_hash = digest.hexdigest()
+            with _enrollment_stage(
+                "verify_prompt.face_mesh", frame_index=idx
+            ):
+                landmarks = cv_engine.extract_landmarks(frame)
+
+            with session["behavioral_lock"], _enrollment_stage(
+                "verify_prompt.behavioral_features", frame_index=idx
+            ):
+                sessions.record_behavioral_frame(
+                    session,
+                    attempt,
+                    effective_frame_ids[idx],
+                    effective_frame_indices[idx],
+                    frame_hash,
+                    landmarks,
+                    feature_ts,
                 )
-                frame_hash = None
-                landmarks = None
-                digest = hashlib.sha256()
-                digest.update(np.asarray(frame.shape, dtype=np.int64).tobytes())
-                digest.update(frame.tobytes())
-                frame_hash = digest.hexdigest()
-                with _enrollment_stage(
-                    "verify_prompt.face_mesh", frame_index=idx
-                ):
-                    landmarks = cv_engine.extract_landmarks(frame)
 
-                with _enrollment_stage(
-                    "verify_prompt.behavioral_features", frame_index=idx
-                ):
-                    sessions.record_behavioral_frame(
-                        session,
-                        attempt,
-                        effective_frame_ids[idx],
-                        effective_frame_indices[idx],
-                        frame_hash,
-                        landmarks,
-                        feature_ts,
-                    )
-
-                if landmarks is not None:
-                    landmarks_sequence.append(landmarks)
-                    candidate_frames.append(frame)
-                    ts_sequence.append(ts)
-        finally:
+            if landmarks is not None:
+                landmarks_sequence.append(landmarks)
+                candidate_frames.append(frame)
+                ts_sequence.append(ts)
+    finally:
+        with session["behavioral_lock"]:
             sessions.close_behavioral_attempt(session, attempt)
 
     if len(landmarks_sequence) == 0:

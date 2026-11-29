@@ -11,6 +11,11 @@ ENCODING_DIM = 128
 _FACE_ENCODING_LOCK = threading.Lock()
 
 
+def face_encoder_busy():
+    """True while another thread is running dlib. Advisory only (racy)."""
+    return _FACE_ENCODING_LOCK.locked()
+
+
 class FaceEncodingError(ValueError):
     """Raised when a frame cannot produce exactly one valid face encoding."""
 

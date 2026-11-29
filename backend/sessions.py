@@ -372,6 +372,18 @@ def reveal(session_id, index):
     return {"param": direction, "revealed_at": time.time() * 1000}
 
 
+def _break_continuity(session, reason):
+    """Mark enrollment continuity broken (sticky) and log why, once."""
+    if not session.get("continuity_broken"):
+        session["continuity_broken_reason"] = reason
+        logging.getLogger("deepshield.enrollment").warning(
+            "Enrollment continuity broken session=%s reason=%s",
+            gaze_session_tag(session.get("session_id")),
+            reason,
+        )
+    session["continuity_broken"] = True
+
+
 def check_monitor_continuity(session, timestamps, face_present_flags):
     """Update session continuity flag from a batch of monitor frames.
 
@@ -386,7 +398,7 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
         if ts is not None and session["last_monitor_ts"] is not None:
             gap = ts - session["last_monitor_ts"]
             if gap > CONTINUITY_GAP_MS:
-                session["continuity_broken"] = True
+                _break_continuity(session, f"monitor_gap gap_ms={gap:.0f}")
 
         if ts is not None:
             session["last_monitor_ts"] = ts
@@ -397,7 +409,9 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
             consecutive_no_face += 1
 
         if consecutive_no_face >= CONTINUITY_MAX_CONSECUTIVE_NO_FACE:
-            session["continuity_broken"] = True
+            _break_continuity(
+                session, f"consecutive_no_face count={consecutive_no_face}"
+            )
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
 
