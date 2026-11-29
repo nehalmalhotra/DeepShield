@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 import api.auth as auth
 import api.main as main
+from test_support import stub_face_pipeline
 import sessions
 from auth_jwt import decode_token
 
@@ -124,7 +125,7 @@ def test_call_session_name_is_the_enrolled_name(client, monkeypatch):
         main, "_decode_frame",
         lambda _data: np.zeros((8, 8, 3), dtype=np.uint8),
     )
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.1] * 128)
 
     response = client.post(
         "/call/join-verify",

@@ -759,6 +759,44 @@ def record_gaze_result(session, index, passed, step_encoding=None):
         return session.get("dead_reason")
 
 
+def add_gaze_identity_job(session, job):
+    """Remember a background face check started for this gaze session."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        session.setdefault("gaze_identity_jobs", []).append(job)
+
+
+def gaze_identity_jobs(session):
+    with _GAZE_SESSION_CLAIM_LOCK:
+        return list(session.get("gaze_identity_jobs") or [])
+
+
+def store_gaze_step_encoding(session, index, encoding, max_distance, store):
+    """Atomically check a step's mean face encoding against every other
+    finished step, then (when `store`, i.e. the attempt passed) keep it.
+
+    Steps finish in the background in any order; whichever of two steps
+    finishes second compares itself with the first, so every pair is
+    checked. A distance at or beyond `max_distance` kills the session.
+    Returns (consistent, max_step_distance or None).
+    """
+    with _GAZE_SESSION_CLAIM_LOCK:
+        step_encodings = _gaze_list(session, "gaze_step_encodings")
+        distances = [
+            l2_distance(other, encoding)
+            for position, other in enumerate(step_encodings)
+            if position != index and other is not None
+        ]
+        worst = max(distances) if distances else None
+        if any(not math.isfinite(d) or d >= max_distance for d in distances):
+            if session.get("dead_reason") is None:
+                session["dead_reason"] = "face_inconsistent_across_steps"
+            return False, worst
+        results = session.get("gaze_results") or []
+        if store and 0 <= index < len(results) and results[index] is True:
+            step_encodings[index] = [float(value) for value in encoding]
+        return True, worst
+
+
 def gaze_step_passed(session):
     """The gaze step as a whole passes only once every dot has been
     verified, and every one of them passed."""

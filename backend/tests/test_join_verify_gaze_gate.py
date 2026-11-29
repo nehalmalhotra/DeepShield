@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 import api.main as m
 import sessions
 from auth_jwt import issue_token
-from test_support import VALID_JPEG_DATA_URL
+from test_support import VALID_JPEG_DATA_URL, stub_face_pipeline
 
 
 @pytest.fixture()
@@ -62,7 +62,7 @@ def test_join_verify_succeeds_end_to_end_with_passed_gaze_session(client, monkey
     headers = {"Authorization": f"Bearer {token}"}
     m.users_collection.insert_one(_verified_user("1111222233", "Alice"))
     monkeypatch.setattr(m, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8))
-    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    stub_face_pipeline(monkeypatch, m, lambda _frame: [0.1] * 128)
 
     gaze_session_id = _passed_gaze_session("1111222233", dot_count=2)
 
@@ -193,7 +193,7 @@ def test_join_verify_consumes_a_valid_gaze_session_once(client, monkeypatch):
     headers = {"Authorization": f"Bearer {token}"}
     m.users_collection.insert_one(_verified_user("1717171717", "Alice"))
     monkeypatch.setattr(m, "_decode_frame", lambda _data: np.zeros((8, 8, 3), dtype=np.uint8))
-    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    stub_face_pipeline(monkeypatch, m, lambda _frame: [0.1] * 128)
     gaze_session_id = _passed_gaze_session("1717171717", dot_count=2)
     request = {
         "frames": ["fresh-frame"],

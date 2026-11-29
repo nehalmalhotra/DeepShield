@@ -118,6 +118,8 @@ const FAILURE_MESSAGES = {
   no_face_detected: "Your face left the frame — keep it in view",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
+  attempts_exhausted: "Both attempts on this dot were used",
+  gaze_identity_unverified: "The face check could not be completed",
 };
 
 function failureMessage(detail) {
@@ -291,7 +293,7 @@ export default function GazeChallenge({
         );
         setResult({
           ok,
-          detail: data.detail || "",
+          detail: (data.session_dead && data.dead_reason) || data.detail || "",
           dead: !!data.session_dead || DEAD_SESSION_ERRORS.has(data.detail),
           attemptsRemaining: data.attempts_remaining,
         });
@@ -316,7 +318,9 @@ export default function GazeChallenge({
       .then(d => {
         if (DEAD_SESSION_ERRORS.has(d.error)) {
           console.warn(`[gaze] session dead at index=${index}: ${d.error} (${d.dead_reason || ""})`);
-          setResult({ ok: false, detail: d.error, dead: true, attemptsRemaining: 0 });
+          // A background face check may have ended the session while this
+          // dot was being prepared; its reason is more useful than "dead".
+          setResult({ ok: false, detail: d.dead_reason || d.error, dead: true, attemptsRemaining: 0 });
           setPhase(PHASE.RESULT);
           return;
         }

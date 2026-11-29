@@ -64,3 +64,62 @@ def get_face_encoding(image_bgr):
         raise FaceEncodingError("multiple_faces_detected")
 
     return validate_face_encoding(encodings[0])
+
+
+# dlib aligns every face to a 150 x 150 chip before its ResNet, so a source
+# face wider than this only costs resize/predictor time, never accuracy.
+MIN_ENCODING_FACE_WIDTH_PX = 150
+
+
+def get_face_encoding_at(image_bgr, face_location):
+    """Encode the face at a known (top, right, bottom, left) pixel box.
+
+    Skips dlib's HOG detector: the caller already found exactly one face
+    (MediaPipe Face Mesh) and passes its box. The image is downscaled to the
+    smallest size that keeps the box at least MIN_ENCODING_FACE_WIDTH_PX
+    wide. One pass (num_jitters=1, face_recognition's documented default:
+    more jitters resample the chip N times for a small accuracy gain at N
+    times the cost), 5-point "small" landmark model, as get_face_encoding().
+    """
+    if not isinstance(image_bgr, np.ndarray) or (
+        image_bgr.ndim != 3
+        or image_bgr.shape[0] == 0
+        or image_bgr.shape[1] == 0
+        or image_bgr.shape[2] != 3
+        or image_bgr.dtype != np.uint8
+    ):
+        raise FaceEncodingError("invalid_frame")
+    try:
+        top, right, bottom, left = (int(value) for value in face_location)
+    except (TypeError, ValueError) as exc:
+        raise FaceEncodingError("invalid_face_location") from exc
+    height, width = image_bgr.shape[:2]
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise FaceEncodingError("invalid_face_location")
+
+    scale = min(1.0, MIN_ENCODING_FACE_WIDTH_PX / (right - left))
+    if scale < 1.0:
+        image_bgr = cv2.resize(
+            image_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA,
+        )
+        top, right, bottom, left = (
+            int(round(value * scale)) for value in (top, right, bottom, left)
+        )
+
+    try:
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    except cv2.error as exc:
+        raise FaceEncodingError("invalid_frame") from exc
+    try:
+        with _FACE_ENCODING_LOCK:
+            encodings = face_recognition.face_encodings(
+                image_rgb,
+                known_face_locations=[(top, right, bottom, left)],
+                num_jitters=1,
+                model="small",
+            )
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise FaceEncodingError("face_encoding_generation_failed") from exc
+    if len(encodings) != 1:
+        raise FaceEncodingError("face_encoding_generation_failed")
+    return validate_face_encoding(encodings[0])

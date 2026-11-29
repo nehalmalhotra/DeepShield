@@ -276,7 +276,7 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monke
         m, "users_collection",
         MagicMock(find_one=lambda query: enrolled if query == {"phone": "9876543210"} else None),
     )
-    monkeypatch.setattr(m.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    monkeypatch.setattr(m.ml_signals, "compute_encoding_at", lambda _frame, _box: [0.1] * 128)
 
     headers = {"Authorization": f"Bearer {issue_token('9876543210')}"}
 
@@ -311,6 +311,10 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monke
 
     body = r.json()
     assert body["ok"] is True, body
+    # The step's dlib check runs in the background at MediaPipe's face box.
+    session = sessions.SESSIONS[session_id]
+    assert m._await_gaze_identity(session, timeout=10)
+    assert session["gaze_step_encodings"][0] == pytest.approx([0.1] * 128)
 
 
 def _tiny_png_b64():

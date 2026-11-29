@@ -1,5 +1,6 @@
 import base64 as _base64
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 from contextlib import contextmanager
 from contextvars import ContextVar
 import faulthandler
@@ -2159,10 +2160,24 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     enrolled user and one by someone else no longer pass just because the
     join frames taken at the end match.
     """
-    gaze_session =sessions.claim_gaze_session_for_join(gaze_session_id, phone)
+    # Each step's dlib check ran in the background while the next dot was
+    # shown; every one must be final before the session can be claimed.
+    pending_session = sessions.SESSIONS.get(gaze_session_id) if gaze_session_id else None
+    if pending_session is not None:
+        sessions.assert_owner(pending_session, phone)
+        if not _await_gaze_identity(pending_session):
+            _log_join_verify(gaze_session_id, False, "gaze_identity_unverified")
+            return {"ok": False, "detail": "gaze_identity_unverified"}
+
+    gaze_session = sessions.claim_gaze_session_for_join(gaze_session_id, phone)
     if gaze_session is None:
-        _log_join_verify(gaze_session_id, False, "gaze_check_failed")
-        return {"ok": False, "detail": "gaze_check_failed"}
+        dead_reason = sessions.gaze_session_dead_reason(pending_session)
+        detail = (
+            dead_reason if dead_reason in JOIN_REPORTED_DEAD_REASONS
+            else "gaze_check_failed"
+        )
+        _log_join_verify(gaze_session_id, False, detail)
+        return {"ok": False, "detail": detail}
 
     # A user who verified an OTP but never enrolled has a record with no
     # face_encoding — that is "not enrolled" just as much as no record.
@@ -2190,10 +2205,29 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     except FaceEncodingError:
         return {"ok": False, "detail": "invalid_enrollment"}
 
-    join_encodings = []
+    # MediaPipe on every join frame: each must show exactly one face. dlib
+    # then encodes JOIN_IDENTITY_SAMPLE_FRAMES evenly spaced ones (plus both
+    # sides of any face-box jump) at their MediaPipe boxes.
+    face_boxes = []
     for frame in decoded_frames:
+        landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
+        if face_count >= 2:
+            return {"ok": False, "detail": "multiple_faces_detected"}
+        box = (
+            cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
+            if face_count == 1 else None
+        )
+        if box is None:
+            return {"ok": False, "detail": "no_face_detected"}
+        face_boxes.append(box)
+
+    positions, _jumps = _face_sample_positions(face_boxes, JOIN_IDENTITY_SAMPLE_FRAMES)
+    join_encodings = []
+    for position in positions:
         try:
-            encoding = ml_signals.compute_encoding(frame)
+            encoding = ml_signals.compute_encoding_at(
+                decoded_frames[position], face_boxes[position],
+            )
             join_encodings.append(validate_face_encoding(encoding))
         except FaceEncodingError as exc:
             return {"ok": False, "detail": str(exc)}
@@ -2381,6 +2415,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     landmarks_sequence = []
     decoded_frames = []
     face_counts = []
+    face_boxes = []
     for i, dataurl in enumerate(frames):
         frame = _decode_frame(dataurl)
         if frame is None:
@@ -2394,6 +2429,10 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         # drives the per-frame face rules, dlib only sees a few samples.
         landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
         face_counts.append(face_count)
+        face_boxes.append(
+            cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
+            if face_count == 1 else None
+        )
         if landmarks is not None:
             landmarks_sequence.append(landmarks)
 
@@ -2414,40 +2453,51 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
                                  target_x, target_y, gaze_detail)
 
-    identity = _gaze_step_identity(session, index, decoded_frames, face_counts, phone)
-    identity_ok = identity["status"] in ("matched", "not_applicable")
+    check = _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phone)
 
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
-    # thresholds, never face matching.
-    if identity_ok:
+    # thresholds, never face matching. The MediaPipe face rules decide this
+    # attempt now; the dlib identity check finishes in the background.
+    if check["status"] in ("pending", "not_applicable"):
         passed = gaze_passed
         detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
     else:
         passed = False
-        detail = identity["status"]
-        if identity["status"] in GAZE_IDENTITY_FATAL:
-            # A different face is not a gaze miss to retry: the whole
-            # session is dead and the client must start a new challenge.
-            sessions.kill_gaze_session(session, identity["status"])
+        detail = check["status"]
 
-    return _finish_gaze_attempt(
+    response = _finish_gaze_attempt(
         session_id, session, index, attempt, passed, detail, len(frames),
         gaze_detail=gaze_detail,
-        identity=identity,
-        step_encoding=identity["encoding"] if passed and identity_ok else None,
+        identity=check,
     )
+    if check["samples"]:
+        # Every attempt's samples are identity-checked, passed or not, so a
+        # different face kills the session even on a missed dot.
+        _start_gaze_identity_job(session_id, session, index, attempt, passed, check)
+        response["identity_pending"] = True
+    return response
 
 
-# Identity outcomes on a join gaze step that kill the whole session rather
-# than costing one attempt.
-GAZE_IDENTITY_FATAL = frozenset({"face_mismatch", "face_inconsistent_across_steps"})
-
-# dlib runs on this many evenly spaced single-face frames per gaze step
-# (about 1.5 s per frame on a laptop CPU, so not on every frame).
+# dlib runs on this many evenly spaced single-face frames per gaze step,
+# plus both frames around every face-box jump (cv_engine.face_box_jumps).
 GAZE_IDENTITY_SAMPLE_FRAMES = 3
+# The same for the join frames.
+JOIN_IDENTITY_SAMPLE_FRAMES = 3
 # At least this share of a step's frames must show exactly one face.
 # Frames with no face below that are tolerated (blinks, motion blur).
 GAZE_MIN_SINGLE_FACE_FRACTION = 0.8
+# How long /call/join-verify waits for a session's background face checks.
+GAZE_IDENTITY_WAIT_SECONDS = 60.0
+# A session killed for one of these reasons reports it from join-verify.
+JOIN_REPORTED_DEAD_REASONS = frozenset({
+    "face_mismatch", "face_inconsistent_across_steps", "gaze_identity_unverified",
+})
+
+# One worker: dlib calls serialize on face_utils' lock anyway. A step's
+# check runs while the user is shown the next dot.
+_GAZE_IDENTITY_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="gaze-identity",
+)
 
 
 def _evenly_spaced(count, samples):
@@ -2460,115 +2510,168 @@ def _evenly_spaced(count, samples):
     })
 
 
-def _gaze_step_identity(session, index, decoded_frames, face_counts, phone):
-    """Face evidence for one gaze step of a JOIN gaze session.
+def _face_sample_positions(face_boxes, samples):
+    """Frames dlib must encode: `samples` evenly spaced frames among those
+    with a single-face box, plus both frames around every box jump."""
+    boxed = [position for position, box in enumerate(face_boxes) if box is not None]
+    positions = {boxed[i] for i in _evenly_spaced(len(boxed), samples)}
+    jumps = cv_engine.face_box_jumps(face_boxes)
+    for before, after in jumps:
+        positions.update((before, after))
+    return sorted(positions), len(jumps)
 
-    Per-frame face counts come from MediaPipe (every frame). Identity comes
-    from dlib on GAZE_IDENTITY_SAMPLE_FRAMES evenly spaced frames that show
-    exactly one face. In order of precedence:
 
-    - a sampled face beyond JOIN_FACE_MATCH_THRESHOLD of the enrolled one:
-      "face_mismatch" (fatal);
-    - the mean of the samples beyond the threshold of an earlier passed
-      step: "face_inconsistent_across_steps" (fatal);
-    - any frame with several faces: "multiple_faces_detected" (attempt fails);
-    - fewer than GAZE_MIN_SINGLE_FACE_FRACTION of frames with exactly one
-      face, or a sample dlib finds no face in: "no_face_detected" (attempt
-      fails).
+def _gaze_step_face_check(session, decoded_frames, face_counts, face_boxes, phone):
+    """The synchronous part of a JOIN gaze step's face rules (MediaPipe face
+    count on every frame), plus the frames the background dlib check needs.
 
-    Enrollment gaze sessions (no enrolled face yet) report "not_applicable";
-    they never carry step encodings, so they can never be claimed for a join.
+    status, in order: "not_applicable" (enrollment gaze session: no enrolled
+    face yet; it never gets step encodings, so it can never be claimed for a
+    join), "not_enrolled" / "invalid_enrollment", "multiple_faces_detected"
+    (any frame), "no_face_detected" (fewer than GAZE_MIN_SINGLE_FACE_FRACTION
+    of frames show exactly one face), else "pending" for the dlib check.
+    Samples are returned whenever the enrolled face is known, even when the
+    attempt already failed, so a different face still kills the session.
     """
     frame_count = len(decoded_frames)
-    single = [i for i, faces in enumerate(face_counts) if faces == 1]
-    result = {
+    boxed = [position for position, box in enumerate(face_boxes) if box is not None]
+    check = {
         "status": "not_applicable",
-        "encoding": None,
-        "max_enrolled_distance": None,
-        "max_step_distance": None,
-        "single_face_frames": len(single),
+        "samples": [],
+        "enrolled": None,
         "frames": frame_count,
+        "single_face_frames": len(boxed),
         "sampled": 0,
+        "face_jumps": 0,
     }
     if session.get("enrollment_session_id"):
-        return result
+        return check
 
     user = users_collection.find_one({"phone": phone})
     if user is None or not user.get("face_encoding"):
-        result["status"] = "not_enrolled"
-        return result
+        check["status"] = "not_enrolled"
+        return check
     try:
-        enrolled = validate_face_encoding(user["face_encoding"])
+        check["enrolled"] = validate_face_encoding(user["face_encoding"])
     except FaceEncodingError:
-        result["status"] = "invalid_enrollment"
-        return result
+        check["status"] = "invalid_enrollment"
+        return check
 
-    sample_positions = [
-        single[i] for i in _evenly_spaced(len(single), GAZE_IDENTITY_SAMPLE_FRAMES)
+    positions, jumps = _face_sample_positions(face_boxes, GAZE_IDENTITY_SAMPLE_FRAMES)
+    check["samples"] = [
+        (position, decoded_frames[position], face_boxes[position])
+        for position in positions
     ]
-    result["sampled"] = len(sample_positions)
-    encodings = []
-    sample_failure = None
-    for position in sample_positions:
-        try:
-            encodings.append(
-                validate_face_encoding(ml_signals.compute_encoding(decoded_frames[position]))
-            )
-        except FaceEncodingError as exc:
-            sample_failure = sample_failure or str(exc)
+    check["sampled"] = len(positions)
+    check["face_jumps"] = jumps
 
-    step_mean = None
-    if encodings:
-        enrolled_distances = [sessions.l2_distance(enrolled, value) for value in encodings]
-        result["max_enrolled_distance"] = max(enrolled_distances)
-        if any(
-            not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD
-            for distance in enrolled_distances
-        ):
-            result["status"] = "face_mismatch"
-            return result
-
-        try:
-            step_mean = _mean_encoding(encodings)
-        except FaceEncodingError:
-            result["status"] = "invalid_face_encoding"
-            return result
-        previous_steps = [
-            encoding
-            for position, encoding in enumerate(session.get("gaze_step_encodings") or [])
-            if position != index and encoding is not None
-        ]
-        step_distances = [
-            sessions.l2_distance(np.asarray(previous, dtype=np.float64), step_mean)
-            for previous in previous_steps
-        ]
-        if step_distances:
-            result["max_step_distance"] = max(step_distances)
-        if any(
-            not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD
-            for distance in step_distances
-        ):
-            result["status"] = "face_inconsistent_across_steps"
-            return result
-
-    if any(faces >= 2 for faces in face_counts) or sample_failure == "multiple_faces_detected":
-        result["status"] = "multiple_faces_detected"
-        return result
-    if (
+    if any(faces >= 2 for faces in face_counts):
+        check["status"] = "multiple_faces_detected"
+    elif (
         frame_count == 0
-        or len(single) < GAZE_MIN_SINGLE_FACE_FRACTION * frame_count
-        or step_mean is None
-        or sample_failure == "no_face_detected"
+        or not boxed
+        or len(boxed) < GAZE_MIN_SINGLE_FACE_FRACTION * frame_count
     ):
-        result["status"] = "no_face_detected"
-        return result
-    if sample_failure is not None:
-        result["status"] = sample_failure
-        return result
+        check["status"] = "no_face_detected"
+    else:
+        check["status"] = "pending"
+    return check
 
-    result["status"] = "matched"
-    result["encoding"] = step_mean
-    return result
+
+def _start_gaze_identity_job(session_id, session, index, attempt, passed, check):
+    job = _GAZE_IDENTITY_EXECUTOR.submit(
+        _run_gaze_identity_job,
+        session_id, session, index, attempt, passed,
+        check["enrolled"], check["samples"], check["face_jumps"],
+    )
+    sessions.add_gaze_identity_job(session, job)
+    return job
+
+
+def _run_gaze_identity_job(session_id, session, index, attempt, passed,
+                           enrolled, samples, face_jumps):
+    started = time.perf_counter()
+    try:
+        outcome = _gaze_identity_outcome(session, index, passed, enrolled, samples)
+    except Exception:
+        logger.exception(
+            "Gaze identity check failed session=%s index=%d.",
+            sessions.gaze_session_tag(session_id), index,
+        )
+        sessions.kill_gaze_session(session, "gaze_identity_unverified")
+        outcome = {"status": "identity_check_error"}
+    sessions.GAZE_LOGGER.info(
+        "GAZE_IDENTITY session=%s index=%d attempt=%s/%d attempt_passed=%s "
+        "status=%s sampled=%d face_jumps=%d max_enrolled_distance=%s "
+        "max_step_distance=%s duration_ms=%.0f dead_reason=%s",
+        sessions.gaze_session_tag(session_id),
+        index,
+        attempt,
+        sessions.GAZE_MAX_ATTEMPTS_PER_STEP,
+        passed,
+        outcome["status"],
+        len(samples),
+        face_jumps,
+        _log_number(outcome.get("max_enrolled_distance")),
+        _log_number(outcome.get("max_step_distance")),
+        (time.perf_counter() - started) * 1000,
+        sessions.gaze_session_dead_reason(session) or "-",
+    )
+    return outcome
+
+
+def _gaze_identity_outcome(session, index, passed, enrolled, samples):
+    """dlib on the sampled frames at their MediaPipe boxes (no detector).
+
+    A sampled face beyond JOIN_FACE_MATCH_THRESHOLD of the enrolled one, or
+    a step mean beyond it of another finished step, kills the session. A
+    passed step whose samples cannot all be encoded also kills it, since
+    the step can never carry face evidence for the join.
+    """
+    outcome = {"status": "matched", "max_enrolled_distance": None,
+               "max_step_distance": None}
+    encodings = []
+    failure = None
+    for _position, frame, box in samples:
+        try:
+            encodings.append(validate_face_encoding(ml_signals.compute_encoding_at(frame, box)))
+        except FaceEncodingError as exc:
+            failure = failure or str(exc)
+
+    if encodings:
+        distances = [sessions.l2_distance(enrolled, value) for value in encodings]
+        outcome["max_enrolled_distance"] = max(distances)
+        if any(
+            not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD
+            for distance in distances
+        ):
+            sessions.kill_gaze_session(session, "face_mismatch")
+            outcome["status"] = "face_mismatch"
+            return outcome
+
+    if failure is not None or not encodings:
+        if passed:
+            sessions.kill_gaze_session(session, "gaze_identity_unverified")
+        outcome["status"] = failure or "no_face_detected"
+        return outcome
+
+    consistent, worst = sessions.store_gaze_step_encoding(
+        session, index, _mean_encoding(encodings), JOIN_FACE_MATCH_THRESHOLD, passed,
+    )
+    outcome["max_step_distance"] = worst
+    if not consistent:
+        outcome["status"] = "face_inconsistent_across_steps"
+    return outcome
+
+
+def _await_gaze_identity(session, timeout=GAZE_IDENTITY_WAIT_SECONDS):
+    """Block until every background face check of this session finished.
+    Returns False if any is still running after `timeout` seconds."""
+    jobs = sessions.gaze_identity_jobs(session)
+    if not jobs:
+        return True
+    _done, pending = wait_for_futures(jobs, timeout=timeout)
+    return not pending
 
 
 def _gaze_verify_response(session, index, passed, detail):
@@ -2584,6 +2687,7 @@ def _gaze_verify_response(session, index, passed, detail):
             0 if dead_reason else max(0, sessions.GAZE_MAX_ATTEMPTS_PER_STEP - used)
         ),
         "session_dead": dead_reason is not None,
+        "dead_reason": dead_reason,
     }
 
 
@@ -2615,8 +2719,8 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
     sessions.GAZE_LOGGER.info(
         "GAZE_ATTEMPT session=%s index=%d attempt=%s/%d result=%s detail=%s "
         "gaze_passed=%s gaze_reason=%s dx=%s dy=%s x_required=%s y_required=%s "
-        "frames=%d single_face_frames=%s sampled=%s identity=%s "
-        "max_enrolled_distance=%s max_step_distance=%s test_mode=%s dead_reason=%s",
+        "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
+        "test_mode=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt if attempt is not None else "-",
@@ -2632,9 +2736,8 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         frame_count,
         identity.get("single_face_frames", "N/A"),
         identity.get("sampled", "N/A"),
+        identity.get("face_jumps", "N/A"),
         identity.get("status", "N/A"),
-        _log_number(identity.get("max_enrolled_distance")),
-        _log_number(identity.get("max_step_distance")),
         liveness_thresholds.LIVENESS_TEST_MODE,
         sessions.gaze_session_dead_reason(session) or "-",
     )

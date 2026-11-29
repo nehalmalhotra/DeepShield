@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import api.main as main
+from test_support import stub_face_pipeline
 import rooms
 import sessions
 from auth_jwt import issue_token
@@ -174,7 +175,7 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, m
         main, "_decode_frame",
         lambda _data: np.zeros((8, 8, 3), dtype=np.uint8),
     )
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.1] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.1] * 128)
 
     response = client.post(
         "/call/join-verify",

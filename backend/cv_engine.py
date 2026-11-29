@@ -4,6 +4,7 @@
 # thresholds.py, promptMapping.py). The rest of the backend still imports
 # ONLY the functions in this module — it never touches MediaPipe, the
 # validators/ internals, or any model directly.
+import math
 import threading
 from collections import namedtuple
 
@@ -475,3 +476,58 @@ def check_gaze_at_target(landmarks_sequence, target_x, target_y, tolerance=0.35)
     way from its own neutral baseline. See gaze_check_detail() for the full
     reasoning and diagnostic detail this delegates to."""
     return gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance)["passed"]
+
+
+# ── Face box from Face Mesh landmarks (for dlib known_face_locations) ───────
+
+# Consecutive single-face frames whose face box jumps by more than either
+# limit may be a different face swapped in; dlib checks both sides.
+FACE_JUMP_MAX_CENTRE_SHIFT = 0.25   # x the previous box's width
+FACE_JUMP_MAX_AREA_CHANGE = 0.40    # x the previous box's area
+
+
+def face_box(landmarks, width, height):
+    """Pixel (top, right, bottom, left) box around normalized landmarks,
+    clamped to the image; dlib's known_face_locations order. None when the
+    landmarks are missing or the box is empty."""
+    if not landmarks or width <= 0 or height <= 0:
+        return None
+    xs = [point.x for point in landmarks]
+    ys = [point.y for point in landmarks]
+    left = max(0, int(math.floor(min(xs) * width)))
+    right = min(width, int(math.ceil(max(xs) * width)))
+    top = max(0, int(math.floor(min(ys) * height)))
+    bottom = min(height, int(math.ceil(max(ys) * height)))
+    if right - left < 2 or bottom - top < 2:
+        return None
+    return top, right, bottom, left
+
+
+def face_box_jumps(boxes):
+    """Positions (i, j) of consecutive boxed frames (frames with no box are
+    skipped) whose box centre moved more than FACE_JUMP_MAX_CENTRE_SHIFT of
+    the earlier width, or whose area changed by more than
+    FACE_JUMP_MAX_AREA_CHANGE of the earlier area."""
+    jumps = []
+    previous = None
+    for position, box in enumerate(boxes):
+        if box is None:
+            continue
+        if previous is not None:
+            before_position, before = previous
+            top0, right0, bottom0, left0 = before
+            top1, right1, bottom1, left1 = box
+            width0 = right0 - left0
+            area0 = width0 * (bottom0 - top0)
+            area1 = (right1 - left1) * (bottom1 - top1)
+            shift = math.hypot(
+                (left1 + right1 - left0 - right0) / 2,
+                (top1 + bottom1 - top0 - bottom0) / 2,
+            )
+            if (
+                shift > FACE_JUMP_MAX_CENTRE_SHIFT * width0
+                or abs(area1 - area0) > FACE_JUMP_MAX_AREA_CHANGE * area0
+            ):
+                jumps.append((before_position, position))
+        previous = (position, box)
+    return jumps

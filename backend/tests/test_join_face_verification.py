@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api.main as main
+from test_support import stub_face_pipeline
 import sessions
 from api.face_utils import FaceEncodingError
 from auth_jwt import issue_token
@@ -92,8 +93,7 @@ def test_join_matches_mean_of_multiple_server_generated_encodings(join_setup, mo
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     outputs = iter(([0.0] * 128, [0.01] * 128))
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding", lambda _frame: next(outputs)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: next(outputs)
     )
 
     response = _request_join(client, phone, gaze_id, ["frame-1", "frame-2"])
@@ -110,7 +110,7 @@ def test_join_rejects_mismatching_embedding_without_issuing_token(join_setup, mo
     phone = "7000000002"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [1.0] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [1.0] * 128)
 
     response = _request_join(client, phone, gaze_id, ["frame"])
 
@@ -150,9 +150,7 @@ def test_join_rejects_incomplete_identity_verification(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding",
-        lambda _frame: pytest.fail("face matching must not run for incomplete identity"),
+    stub_face_pipeline(monkeypatch, main, lambda _frame: pytest.fail("face matching must not run for incomplete identity"),
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -180,8 +178,7 @@ def test_provisional_behavioral_baseline_does_not_block_eligible_join(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -209,8 +206,7 @@ def test_development_partial_identity_can_join_after_gaze_and_face_match(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -239,8 +235,7 @@ def test_development_partial_join_does_not_require_new_marker(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -267,9 +262,7 @@ def test_production_does_not_allow_development_partial_identity_to_join(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding",
-        lambda _frame: pytest.fail("face matching must not run in production"),
+    stub_face_pipeline(monkeypatch, main, lambda _frame: pytest.fail("face matching must not run in production"),
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -299,9 +292,7 @@ def test_development_partial_identity_with_zero_checks_cannot_join(
         },
     ))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding",
-        lambda _frame: pytest.fail("face matching must not run with zero checks"),
+    stub_face_pipeline(monkeypatch, main, lambda _frame: pytest.fail("face matching must not run with zero checks"),
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -320,8 +311,7 @@ def test_production_still_allows_fully_verified_identity(join_setup, monkeypatch
     monkeypatch.setenv("APP_ENV", "production")
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(
-        main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128
     )
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -495,7 +485,7 @@ def test_join_rejects_unusable_face_encodings(join_setup, monkeypatch, encoding,
             raise encoding
         return encoding
 
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", compute)
+    stub_face_pipeline(monkeypatch, main, compute)
     response = _request_join(client, phone, gaze_id, ["frame"])
 
     assert response.json() == {"ok": False, "detail": detail}
@@ -507,7 +497,7 @@ def test_join_rejects_client_supplied_match_score(join_setup, monkeypatch):
     phone = "7000000006"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)
 
     response = _request_join(
         client, phone, gaze_id, ["frame"], face_match_score=1.0
@@ -522,7 +512,7 @@ def test_gaze_session_cannot_mint_multiple_call_tokens(join_setup, monkeypatch):
     phone = "7000000007"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)
 
     first = _request_join(client, phone, gaze_id, ["frame"])
     second = _request_join(client, phone, gaze_id, ["frame"])
@@ -537,7 +527,7 @@ def test_failed_face_check_consumes_gaze_session(join_setup, monkeypatch):
     phone = "7000000008"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [1.0] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [1.0] * 128)
 
     failed = _request_join(client, phone, gaze_id, ["frame"])
     retry = _request_join(client, phone, gaze_id, ["frame"])
@@ -553,7 +543,7 @@ def test_concurrent_join_requests_can_claim_gaze_session_only_once(join_setup, m
     phone = "7000000009"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
-    monkeypatch.setattr(main.ml_signals, "compute_encoding", lambda _frame: [0.0] * 128)
+    stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)
     barrier = Barrier(3)
 
     def join():

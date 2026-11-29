@@ -40,8 +40,11 @@ const SCREEN = { VERIFY: "verify", ROOM: "room", CREATED: "created" };
 const JOIN_FAILURE_MESSAGES = {
   gaze_check_failed: "The gaze check didn't pass. Please try again.",
   face_mismatch: "Your face did not match the enrolled user.",
-  gaze_identity_unverified: "The gaze check has no face evidence. Please try again.",
+  gaze_identity_unverified: "The face check could not be completed. Please try again.",
+  no_face_detected: "No face was visible at the end of the check. Please try again.",
+  multiple_faces_detected: "More than one face was in view. Please try again.",
   gaze_steps_different_faces: "Different faces appeared during the gaze check.",
+  face_inconsistent_across_steps: "Different faces appeared during the gaze check.",
   join_face_differs_from_gaze_steps: "The face at the end differs from the gaze check.",
 };
 
