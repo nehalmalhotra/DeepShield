@@ -5,9 +5,9 @@ import { fileURLToPath } from "node:url";
 const certDir = fileURLToPath(new URL("../certs/", import.meta.url));
 import react from "@vitejs/plugin-react";
 
-// FastAPI (Uvicorn) runs plain HTTP on port 8000.
-const BACKEND_HTTP = "http://localhost:8000";
-const BACKEND_WS = "ws://localhost:8000";
+// FastAPI (Uvicorn) serves HTTPS locally with the development certificate.
+const BACKEND_HTTPS = "https://127.0.0.1:8000";
+const BACKEND_WSS = "wss://127.0.0.1:8000";
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -19,26 +19,28 @@ export default defineConfig({
   cert: fs.readFileSync(certDir + "deepshield.pem"),
 },
     port: 5173,
-    // The browser reaches Vite over HTTPS (getUserMedia needs a secure
-    // origin; see server.https above). Vite reaches FastAPI over PLAIN
-    // HTTP: Uvicorn serves no TLS, so an https:// or wss:// target fails
-    // with EPROTO "wrong version number".
+    // The backend uses a local development certificate, so disable upstream
+    // certificate verification for these local HTTPS/WSS proxy connections.
     proxy: {
       "/auth": {
-        target: BACKEND_HTTP,
+        target: BACKEND_HTTPS,
         changeOrigin: true,
+        secure: false,
       },
       "/config": {
-        target: BACKEND_HTTP,
+        target: BACKEND_HTTPS,
         changeOrigin: true,
+        secure: false,
       },
       "/profile": {
-        target: BACKEND_HTTP,
+        target: BACKEND_HTTPS,
         changeOrigin: true,
+        secure: false,
       },
       "/enroll": {
-        target: BACKEND_HTTP,
+        target: BACKEND_HTTPS,
         changeOrigin: true,
+        secure: false,
         configure(proxy, options) {
           proxy.on("error", (error, request) => {
             const requestId = request?.headers?.["x-request-id"] || "unavailable";
@@ -53,19 +55,22 @@ export default defineConfig({
       // The two WebSocket routes come first: Vite uses the first matching
       // entry, and "/call" below would otherwise also match them.
       "/call/monitor": {
-        target: BACKEND_WS,
+        target: BACKEND_WSS,
         changeOrigin: true,
         ws: true,
+        secure: false,
       },
       "/call/signal": {
-        target: BACKEND_WS,
+        target: BACKEND_WSS,
         changeOrigin: true,
         ws: true,
+        secure: false,
       },
       // REST routes under /call (rooms, join-verify, me, ...).
       "/call": {
-        target: BACKEND_HTTP,
+        target: BACKEND_HTTPS,
         changeOrigin: true,
+        secure: false,
       },
     },
   },

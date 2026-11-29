@@ -11,6 +11,7 @@ def generate_otp(phone, name=None):
     otp = str(secrets.randbelow(900000) + 100000)
     otp_store[phone] = {
         "otp": otp,
+        "provider": "local",
         "name": name,
         "created_at": now,
         "expires_at": now + OTP_TTL_SECONDS,
@@ -18,11 +19,39 @@ def generate_otp(phone, name=None):
     }
     return otp
 
-def verify_otp(phone, otp):
+
+def store_twilio_verification(phone, name=None):
+    now = time.time()
+    otp_store[phone] = {
+        "otp": None,
+        "provider": "twilio",
+        "name": name,
+        "created_at": now,
+        "expires_at": now + OTP_TTL_SECONDS,
+        "attempts": 0,
+    }
+
+
+def get_otp_record(phone):
+    return otp_store.get(phone)
+
+
+def get_otp_provider(phone):
+    record = otp_store.get(phone)
+    return record.get("provider", "local") if record else None
+
+
+def verify_otp(phone, otp, external_verifier=None):
     record = otp_store.get(phone)
     if not record or time.time() >= record["expires_at"] or record["attempts"] >= OTP_MAX_ATTEMPTS:
         return False
-    if record["otp"] == otp:
+    if record.get("provider", "local") == "twilio":
+        if external_verifier is None:
+            return False
+        is_valid = bool(external_verifier(phone, otp))
+    else:
+        is_valid = record["otp"] == otp
+    if is_valid:
         del otp_store[phone]
         return True
     record["attempts"] += 1
