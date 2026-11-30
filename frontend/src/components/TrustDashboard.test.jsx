@@ -76,7 +76,8 @@ describe("TrustDashboard", () => {
     expect(face.getByText("Face match")).toBeTruthy();
     expect(face.getByText("weight 30%")).toBeTruthy();
     expect(face.getByText("80%")).toBeTruthy();
-    expect(me.getByText("Behaviour baseline")).toBeTruthy();
+    expect(me.getByText("Behavioural match")).toBeTruthy();
+    expect(me.getByText("Deepfake-free score")).toBeTruthy();
     expect(me.getByText("Liveness")).toBeTruthy();
     expect(me.getByRole("meter", { name: "Alice overall trust" }).getAttribute("aria-valuenow"))
       .toBe("87");

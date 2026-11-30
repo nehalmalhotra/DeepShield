@@ -123,7 +123,7 @@ C:\DeepShieldModels\
    `Loaded pinned GenConViT ED model on cuda with fp32 precision`; failures as
    `GenConViT worker initialization failed (...)`.
 
-The Trust Dashboard's "Deepfake check" score is the mean softmax REAL share of
+The Trust Dashboard's "Deepfake-free score" is the mean softmax REAL share of
 the last raw logits (`DeepfakeInferenceWorker.advisory_consistency`). It is
 uncalibrated raw model output, not an authenticity verdict.
 
