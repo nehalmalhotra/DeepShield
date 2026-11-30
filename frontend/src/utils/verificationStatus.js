@@ -26,8 +26,8 @@ export const SCORE_YELLOW_MIN = 0.5;
 // Dashboard signal order and names, as on the wire.
 export const TRUST_SIGNALS = [
   { key: "face_match", label: "Face match" },
-  { key: "behavioral", label: "Behaviour baseline" },
-  { key: "deepfake", label: "Deepfake check" },
+  { key: "behavioral", label: "Behavioural match" },
+  { key: "deepfake", label: "Deepfake-free score" },
   { key: "liveness", label: "Liveness" },
 ];
 
