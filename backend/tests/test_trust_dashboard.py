@@ -19,7 +19,8 @@ import verification_fusion as fusion
 from tests.test_livekit_monitoring import _room_monitor_in_loop, _room_with_members
 
 
-WEIGHTS = {"face_match": 0.30, "behavioral": 0.35, "genconvit": 0.15, "liveness": 0.20}
+WEIGHTS = {"face_match": 0.30, "behavioral": 0.35, "genconvit": 0.15, "liveness": 0.20,
+           "appearance": 0.0}  # appearance: off until a check is enabled
 ALL = {"face_match": 0.9, "behavioral": 0.9, "genconvit": 0.9, "liveness": 1.0}
 
 

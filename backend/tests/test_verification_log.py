@@ -51,7 +51,9 @@ def test_rows_carry_score_and_per_signal_contributions(tmp_path):
     assert float(row["verified_min_score"]) == pytest.approx(fusion.FUSION_VERIFIED_MIN_SCORE)
     contributions = sum(
         float(row[f"{signal}_contribution"]) for signal in verification_log.SIGNALS
+        if row[f"{signal}_contribution"] != ""
     )
+    assert row["appearance_contribution"] == ""   # weight 0: never contributes
     assert contributions == pytest.approx(fused["score"])
     assert row["badge"] == fusion.badge_for(fused)
     assert float(row["face_match_value"]) == pytest.approx(0.7)

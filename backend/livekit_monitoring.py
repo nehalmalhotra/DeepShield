@@ -13,6 +13,7 @@ import numpy as np
 from livekit import api as livekit_api
 from livekit import rtc
 
+import appearance
 import cv_engine
 import ml_signals
 import rooms
@@ -80,6 +81,11 @@ def _recheck_seconds():
 # the latest distance replaces the join distance. 0 disables it (the join
 # distance is then kept for the whole call). Default, not a calibrated value.
 FACE_RECHECK_SECONDS = _recheck_seconds()
+# Appearance checks (appearance/): only while one is enabled (a registered
+# check with a weight above 0), one decoded single-face frame every this many
+# seconds is added to a short buffer and the checks are scored on it.
+APPEARANCE_SAMPLE_SECONDS = 2.0
+APPEARANCE_LIVE_FRAMES = 5
 # Known-box dlib encoder (patchable in tests). One re-check at a time across
 # the whole server: the encoder process is shared with join verification
 # and enrollment, so a busy encoder skips the re-check instead of queueing.
@@ -796,6 +802,7 @@ class ParticipantPipeline:
         baseline_log_detail=None,
         enrollment_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT,
         enrolled_encoding=None,
+        appearance_features=None,
     ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
@@ -810,6 +817,13 @@ class ParticipantPipeline:
         # Enrolled face template, for the in-call face re-check only.
         self.enrolled_encoding = enrolled_encoding
         self.last_face_check_monotonic = None
+        # Appearance checks: the user's stored entries ({} for a legacy
+        # user) and the latest combined score (None = no judgement).
+        self.appearance_features = appearance_features or {}
+        self.appearance_enabled = appearance.any_enabled()
+        self.appearance_frames = []
+        self.appearance_score = None
+        self.last_appearance_monotonic = None
         self.last_dashboard = None
         self.last_dashboard_monotonic = None
         self.last_valid_monotonic = None
@@ -917,6 +931,24 @@ class ParticipantPipeline:
         dashboard["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.last_dashboard = dashboard
         return dashboard
+
+    def appearance_due(self, now):
+        return self.appearance_enabled and (
+            self.last_appearance_monotonic is None
+            or now - self.last_appearance_monotonic >= APPEARANCE_SAMPLE_SECONDS
+        )
+
+    async def update_appearance(self, frame_bgr, landmarks, now):
+        """Add one frame to the appearance buffer and rescore it."""
+        self.appearance_frames = [
+            *self.appearance_frames,
+            {"image_bgr": frame_bgr, "landmarks": landmarks, "timestamp": now},
+        ][-APPEARANCE_LIVE_FRAMES:]
+        self.appearance_score = await asyncio.to_thread(
+            appearance.appearance_score,
+            list(self.appearance_frames),
+            self.appearance_features,
+        )
 
     def face_recheck_due(self, now):
         evidence = (self.member or {}).get("trust_evidence")
@@ -1034,6 +1066,7 @@ class ParticipantPipeline:
                     self.room_id, self.identity
                 ),
                 "liveness": evidence_signals["liveness"],
+                "appearance": self.appearance_score,
             },
             window_elapsed,
             baseline_unavailable_reason=(
@@ -1282,6 +1315,7 @@ class ParticipantPipeline:
                         }
                     else:
                         face_due = self.face_recheck_due(now)
+                        appearance_due = self.appearance_due(now)
                         frame_work_args = (
                             frame_event.frame,
                             self.behavioral_state,
@@ -1296,8 +1330,21 @@ class ParticipantPipeline:
                             deepfake_due,
                             face_tracker,
                             self.enrollment_aspect,
-                            face_due,
+                            face_due or appearance_due,
                         )
+                        if (
+                            appearance_due
+                            and result.get("valid")
+                            and result.get("face_frame_bgr") is not None
+                        ):
+                            self.last_appearance_monotonic = now
+                            self.room_monitor.spawn(
+                                self.update_appearance(
+                                    result["face_frame_bgr"],
+                                    result["face_landmarks"],
+                                    now,
+                                )
+                            )
                         if (
                             face_due
                             and result.get("valid")
@@ -1585,6 +1632,7 @@ class RoomMonitor:
             baseline_log_detail = []
             enrollment_aspect = FALLBACK_ENROLLMENT_FRAME_ASPECT
             enrolled_encoding = None
+            appearance_features = {}
         else:
             user_found = isinstance(user, dict)
             profile = user.get("behavioral_profile") if user_found else None
@@ -1610,6 +1658,9 @@ class RoomMonitor:
                 )
             except FaceEncodingError:
                 enrolled_encoding = None
+            # Legacy users have no appearance_features: {} and every
+            # baseline appearance check is skipped for them.
+            appearance_features = appearance.load_appearance_features(user)
 
         pipeline = ParticipantPipeline(
             self,
@@ -1621,6 +1672,7 @@ class RoomMonitor:
             baseline_log_detail=baseline_log_detail,
             enrollment_aspect=enrollment_aspect,
             enrolled_encoding=enrolled_encoding,
+            appearance_features=appearance_features,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())

@@ -25,6 +25,9 @@ a genuine, enrolled participant":
 - genconvit: the GenConViT advisory consistency (shown as "deepfake").
 - liveness: mean of the last LIVENESS_HISTORY_N challenge outcomes
   (join gaze pass and in-call passes = 1, failures/timeouts = 0).
+- appearance: the appearance checks' combined score (appearance/,
+  docs/CONTRACTS.md). Weight 0 by default, so it has no effect until both
+  it and a check's own weight are set; not on the Trust Dashboard yet.
 
 The badge (badge_for) and the rounded per-signal scores (public_dashboard)
 are shared with every member of the room for the Trust Dashboard. Raw face
@@ -57,6 +60,7 @@ FUSION_WEIGHTS = {
     "behavioral": _read_float("DEEPSHIELD_FUSION_WEIGHT_BEHAVIORAL", 0.35, 0.0, 1.0),
     "genconvit": _read_float("DEEPSHIELD_FUSION_WEIGHT_GENCONVIT", 0.15, 0.0, 1.0),
     "liveness": _read_float("DEEPSHIELD_FUSION_WEIGHT_LIVENESS", 0.20, 0.0, 1.0),
+    "appearance": _read_float("DEEPSHIELD_FUSION_WEIGHT_APPEARANCE", 0.0, 0.0, 1.0),
 }
 # Below this much available weight there is not enough evidence. At 0.55 no
 # single signal decides, and neither do face match + liveness alone (0.50),

@@ -42,6 +42,7 @@ from pydantic import (
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from config import APP_ENV, settings
+import appearance
 import cv_engine
 import log_hygiene
 import ml_signals
@@ -2107,6 +2108,10 @@ def _process_verify_prompt(
             session, prompt_index, phone,
         )
 
+    _keep_appearance_samples(
+        session, prompt_index, decoded_frames, landmark_frames, frame_times, positions,
+    )
+
     with _enrollment_stage("verify_prompt.user_lookup"):
         user = users_collection.find_one({"phone": phone}) if phone else None
 
@@ -2600,6 +2605,39 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
     return True
 
 
+# Appearance baseline checks (appearance/, docs/CONTRACTS.md): at most this
+# many of a step's identity frames are kept in the session for extraction at
+# the final commit. Nothing is kept while no baseline check is registered.
+APPEARANCE_ENROLLMENT_FRAMES_PER_STEP = 3
+
+
+def _keep_appearance_samples(session, prompt_index, decoded_frames, landmark_frames,
+                             frame_times, positions):
+    """Keep a step's identity frames (frontal, single face) for the
+    appearance baseline checks; a retried step replaces its own."""
+    if not appearance.baseline_checks():
+        return
+    kept = [
+        {
+            "image_bgr": decoded_frames[p],
+            "landmarks": landmark_frames[p] if p < len(landmark_frames) else None,
+            "timestamp": float(frame_times[p]) / 1000.0 if p < len(frame_times) else 0.0,
+        }
+        for p in list(positions)[:APPEARANCE_ENROLLMENT_FRAMES_PER_STEP]
+        if p < len(decoded_frames)
+    ]
+    with session["behavioral_lock"]:
+        session.setdefault("appearance_samples", {})[prompt_index] = kept
+
+
+def _enrollment_appearance_features(session, now):
+    """{name: entry} for users.appearance_features, {} when there is nothing
+    to store (then the field is left as it is)."""
+    samples = session.get("appearance_samples") or {}
+    frames = [frame for index in sorted(samples) for frame in samples[index]]
+    return appearance.build_appearance_features(frames, captured_at=now)
+
+
 def _commit_enrollment_face_encoding(session, phone, prompt_index):
     """Persist eligible face identity; build behavior profile only after full checks."""
     if sessions.step_continuity_failure(session, prompt_index) is not None:
@@ -2719,6 +2757,10 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
             "verified_at": now if identity_status == "verified" else None,
         }
 
+        appearance_features = _enrollment_appearance_features(session, now)
+        appearance_fields = (
+            {"appearance_features": appearance_features} if appearance_features else {}
+        )
         if user is None:
             try:
                 with _enrollment_stage("enrollment_commit.user_insert"):
@@ -2734,6 +2776,7 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                             "version": consent["version"],
                             "consented_at": consent["consented_at"],
                         },
+                        **appearance_fields,
                     })
             except PyMongoError as exc:
                 logger.exception(
@@ -2760,6 +2803,7 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                                 "version": consent["version"],
                                 "consented_at": consent["consented_at"],
                             },
+                            **appearance_fields,
                         }},
                     )
             except PyMongoError as exc:
