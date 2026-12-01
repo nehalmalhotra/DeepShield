@@ -3000,7 +3000,10 @@ def _trust_evidence(call_session):
 
 
 def _record_liveness_outcome(call_session, passed):
-    outcomes = _trust_evidence(call_session).setdefault("liveness_outcomes", [])
+    evidence = _trust_evidence(call_session)
+    # A judged outcome replaces an earlier inconclusive one.
+    evidence["liveness_inconclusive"] = False
+    outcomes = evidence.setdefault("liveness_outcomes", [])
     outcomes.append(1.0 if passed else 0.0)
     del outcomes[:-32]
 
@@ -4362,6 +4365,9 @@ def _resolve_check_attempt(call_session, outcome):
         _record_liveness_outcome(call_session, False)
         call_session["last_liveness_challenge_status"] = "failed"
     else:
+        # Not a failure, but nothing verified it either: unverified (YELLOW)
+        # until a later check passes. The hold ends as for any final outcome.
+        _trust_evidence(call_session)["liveness_inconclusive"] = True
         call_session["last_liveness_challenge_status"] = "insufficient"
     call_session["last_check_outcome"] = (
         check["check_id"] if isinstance(check, dict) else None, outcome,

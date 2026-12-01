@@ -465,3 +465,68 @@ def test_prompts_that_do_not_fit_the_capture_window_are_never_issued_in_calls(mo
     monkeypatch.setattr(main.random, "choice", lambda pool: pool[-1])
     issued = {main._select_live_challenge_prompt({"challenge_opportunities": 0})}
     assert not issued & main.IN_CALL_EXCLUDED_PROMPTS
+
+
+# ── an unjudgeable last attempt (step 4 follow-up) ─────────────────────────
+
+def test_an_insufficient_last_attempt_ends_the_hold_and_shows_unverified_yellow(monkeypatch):
+    class Insufficient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def finish(self, timed_out=False):
+            return {"status": "insufficient_camera_quality", "reason_code": "x"}
+
+    monkeypatch.setattr(main, "OcclusionChallengeEvaluator", Insufficient)
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "cover_mouth")
+    room_id = _room_with_members(("member-a", "Alice"))
+    a = _session("member-a", room_id=room_id)
+    main._join_room(a, room_id)
+    service = monitoring.LiveKitMonitoringService()
+
+    async def run():
+        pipeline, member = _pipeline(_room_monitor_in_loop(service, room_id))
+        member["trust_evidence"] = a["trust_evidence"]
+        before = pipeline.verification()
+        assert fusion.badge_for(before) == fusion.GREEN
+
+        main._issue_live_challenge(a)
+        await main._sync_check_state(a)
+        assert pipeline.verification()["check_in_progress"] is True
+        assert main._finish_occlusion_challenge(a)["final"] is False   # attempt 1
+        main._issue_live_challenge(a)
+        result = main._finish_occlusion_challenge(a)                   # attempt 2
+        assert result["final"] is True
+        await main._sync_check_state(a)
+
+        # The hold has ended, nothing was recorded as a failure...
+        assert member["check_in_progress"] is False
+        assert a["trust_evidence"]["liveness_outcomes"] == [1.0]
+        fused = pipeline.verification()
+        assert "check_in_progress" not in fused
+        # ...and the badge is unverified YELLOW, not the held GREEN.
+        assert fused["status"] == fusion.UNVERIFIED
+        assert fused["reason"] == fusion.REASON_LIVENESS_INCONCLUSIVE
+        assert fusion.badge_for(fused) == fusion.YELLOW
+
+        # A later passing check clears it.
+        main._record_liveness_outcome(a, True)
+        assert fusion.badge_for(pipeline.verification()) == fusion.GREEN
+        await service.close()
+
+    asyncio.run(run())
+
+
+def test_inconclusive_never_masks_a_failure_and_a_failure_clears_it():
+    signals = {"face_match": 0.9, "behavioral": 0.9, "liveness": 1.0}
+    fused = fusion.fuse_verification(
+        "verified", signals, 20.0, liveness_failed=True, liveness_inconclusive=True,
+    )
+    assert (fused["reason"], fusion.badge_for(fused)) == (fusion.REASON_LIVENESS_FAILED, fusion.RED)
+    session = _session("member-x")
+    session["trust_evidence"]["liveness_inconclusive"] = True
+    main._record_liveness_outcome(session, False)
+    _signals, overrides = fusion.evidence_inputs(session["trust_evidence"])
+    assert overrides == {
+        "join_face_mismatch": False, "liveness_failed": True, "liveness_inconclusive": False,
+    }

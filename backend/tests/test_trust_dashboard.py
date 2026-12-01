@@ -193,7 +193,9 @@ def test_liveness_score_sequence(outcomes, expected, failed):
 def test_evidence_inputs_without_evidence_are_unavailable():
     signals, overrides = fusion.evidence_inputs(None)
     assert signals == {"face_match": None, "liveness": None}
-    assert overrides == {"join_face_mismatch": False, "liveness_failed": False}
+    assert overrides == {
+        "join_face_mismatch": False, "liveness_failed": False, "liveness_inconclusive": False,
+    }
 
 
 def test_join_evidence_from_the_session():

@@ -105,6 +105,10 @@ REASON_SCORE_PASSED = "fused_score_passed"
 REASON_SCORE_BELOW_THRESHOLD = "fused_score_below_threshold"
 REASON_FACE_MISMATCH = "face_mismatch"
 REASON_LIVENESS_FAILED = "liveness_challenge_failed"
+# The last liveness check ended without enough camera evidence to judge it
+# (final attempt "insufficient"): not a failure, but not verified either.
+# Unverified with a YELLOW badge until a later check passes.
+REASON_LIVENESS_INCONCLUSIVE = "liveness_check_inconclusive"
 # Same codes as the deviation reasons in livekit_monitoring.py.
 REASON_ID_MISMATCH = "ID_MISMATCH"
 REASON_NO_BASELINE = "NO_BASELINE"
@@ -123,6 +127,7 @@ REASONS = frozenset({
     REASON_SCORE_BELOW_THRESHOLD,
     REASON_FACE_MISMATCH,
     REASON_LIVENESS_FAILED,
+    REASON_LIVENESS_INCONCLUSIVE,
 })
 
 GREEN = "green"
@@ -163,6 +168,7 @@ def fuse_verification(
     baseline_unavailable_reason=None,
     join_face_mismatch=False,
     liveness_failed=False,
+    liveness_inconclusive=False,
     weights=None,
     min_available_weight=None,
     verified_min_score=None,
@@ -229,6 +235,8 @@ def fuse_verification(
         return result(UNVERIFIED, REASON_FACE_MISMATCH)
     if liveness_failed:
         return result(UNVERIFIED, REASON_LIVENESS_FAILED)
+    if liveness_inconclusive:
+        return result(UNVERIFIED, REASON_LIVENESS_INCONCLUSIVE)
 
     elapsed = _unit_free_seconds(window_elapsed_seconds)
     if elapsed is None or elapsed < window_seconds:
@@ -299,6 +307,9 @@ def evidence_inputs(evidence):
         {
             "join_face_mismatch": evidence.get("join_face_mismatch") is True,
             "liveness_failed": latest == 0.0,
+            "liveness_inconclusive": (
+                latest != 0.0 and evidence.get("liveness_inconclusive") is True
+            ),
         },
     )
 
@@ -306,13 +317,16 @@ def evidence_inputs(evidence):
 def badge_for(fused, green_min=None):
     """GREEN / YELLOW / RED / GREY for a fused result. Pure.
 
-    CHECKING -> GREY; UNVERIFIED (identity gate, hard overrides, no usable
-    baseline, score below BADGE_YELLOW_MIN) -> RED; VERIFIED -> GREEN at or
-    above BADGE_GREEN_MIN, else YELLOW.
+    CHECKING -> GREY; UNVERIFIED because the last liveness check was
+    inconclusive -> YELLOW; any other UNVERIFIED (identity gate, hard
+    overrides, no usable baseline, score below BADGE_YELLOW_MIN) -> RED;
+    VERIFIED -> GREEN at or above BADGE_GREEN_MIN, else YELLOW.
     """
     fused = fused or {}
     green_min = BADGE_GREEN_MIN if green_min is None else green_min
     if fused.get("status") == UNVERIFIED:
+        if fused.get("reason") == REASON_LIVENESS_INCONCLUSIVE:
+            return YELLOW
         return RED
     score = _unit(fused.get("score"))
     if fused.get("status") != VERIFIED or score is None:

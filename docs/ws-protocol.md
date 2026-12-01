@@ -414,12 +414,15 @@ users:
 | Field | Type | Values |
 |---|---|---|
 | `status` | string | `"checking"`, `"verified"`, `"unverified"` |
-| `reason` | string | `"identity_not_verified"`, `"face_mismatch"`, `"liveness_challenge_failed"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
+| `reason` | string | `"identity_not_verified"`, `"face_mismatch"`, `"liveness_challenge_failed"`, `"liveness_check_inconclusive"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
 
 Identity verification is a gate (not verified → `unverified`, no score is
 computed). So are two hard overrides: a join face mismatch (`face_mismatch`)
 and a latest liveness challenge that failed or timed out
-(`liveness_challenge_failed`). Otherwise the server takes a weighted mean over
+(`liveness_challenge_failed`). A last check that ended without enough camera
+evidence to judge (final attempt `insufficient`) records no failure but
+makes the result `unverified` with `liveness_check_inconclusive` and a
+`yellow` badge until a later check passes. Otherwise the server takes a weighted mean over
 the four signals that are available (face match 0.30, behavioral 0.35,
 GenConViT 0.15, liveness 0.20), renormalizing the weights over what is present
 and never substituting a value for a missing signal. At least 0.55 of weight
@@ -462,7 +465,7 @@ an update identical to the last one is not re-broadcast.
 | Field | Type | Notes |
 |---|---|---|
 | `overall` | number \| null | Weighted mean of the available signals, 2 decimals. `null` while `grey` or under a hard override. |
-| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
+| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), also when `unverified` because the last liveness check was inconclusive, `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
 | `label` | string | `"Verified"`, `"Uncertain"`, `"High risk"`, `"Checking"`. |
 | `reason` | string | The same code as `verification_result.reason`. |
 | `signals.<name>.score` | number \| null | Consistency in [0, 1], 2 decimals; `null` when unavailable. |
