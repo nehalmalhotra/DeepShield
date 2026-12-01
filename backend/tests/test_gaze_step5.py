@@ -396,6 +396,35 @@ def test_a_movement_sooner_than_the_minimum_reaction_fails():
     assert _reaction_capture(1)["passed"] is True     # 150 ms
 
 
+def test_a_movement_later_than_the_maximum_reaction_fails():
+    assert cv_engine.GAZE_MAX_REACTION_MS == 1000.0
+    late = _reaction_capture(10)                      # moved 1050 ms after the target
+    assert late["reaction_ms"] == pytest.approx(1050.0)
+    assert (late["passed"], late["counted"], late["reason"]) == (
+        False, True, "reaction_too_slow",
+    )
+    assert late["dx"] == pytest.approx(0.1)           # the movement itself was fine
+    assert late["max_reaction_ms"] == 1000.0
+    on_time = _reaction_capture(9)                    # 950 ms
+    assert (on_time["reaction_ms"], on_time["passed"]) == (pytest.approx(950.0), True)
+
+
+def test_the_reaction_window_must_be_a_window():
+    import os
+    import subprocess
+    import sys
+
+    backend = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    result = subprocess.run(
+        [sys.executable, "-c", "import cv_engine"],
+        cwd=backend,
+        env={**os.environ, "GAZE_MIN_REACTION_MS": "300", "GAZE_MAX_REACTION_MS": "200"},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode != 0
+    assert "GAZE_MAX_REACTION_MS must be greater" in result.stderr
+
+
 def test_onset_is_half_the_peak_not_an_early_noisy_frame():
     rest = face()
     half = face(iris_dx=gx_offset(0.025))              # a quarter of the 0.1 peak

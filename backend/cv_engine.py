@@ -418,6 +418,15 @@ GAZE_MIN_BASELINE_FRAMES = _positive_int_env("GAZE_MIN_BASELINE_FRAMES", 2)
 # start, 6 ms after the target) does not count as the start of the move.
 GAZE_MIN_REACTION_MS = _positive_float_env("GAZE_MIN_REACTION_MS", 120.0)
 GAZE_REACTION_ONSET_FRACTION = _positive_float_env("GAZE_REACTION_ONSET_FRACTION", 0.5)
+# The other end of the reaction window: eyes that only start toward the dot
+# more than this long after it appeared were not reacting to it (a replayed
+# or delayed video that drifts into the right side late, or a user who looked
+# around until they found it). Such an attempt fails as reaction_too_slow.
+# The client shows the target for 2 s; a live reaction is ~150-400 ms plus
+# camera latency.
+GAZE_MAX_REACTION_MS = _positive_float_env("GAZE_MAX_REACTION_MS", 1000.0)
+if GAZE_MAX_REACTION_MS <= GAZE_MIN_REACTION_MS:
+    raise RuntimeError("GAZE_MAX_REACTION_MS must be greater than GAZE_MIN_REACTION_MS")
 
 # A face turned further than this (median |yaw| proxy over the capture,
 # landmarkUtils.getYaw units) cannot be judged: iris-in-eye position is
@@ -643,8 +652,9 @@ def gaze_check_detail(
     Reaction timing (timed capture only): reaction_ms is when the eyes
     started toward the target, in ms after it appeared, measured on x when
     the target has a horizontal part, else on y. An attempt that would pass
-    fails as reaction_too_fast when reaction_ms < GAZE_MIN_REACTION_MS
-    (never a shadow_vertical_only pass, which is not judged).
+    fails as reaction_too_fast when reaction_ms < GAZE_MIN_REACTION_MS and
+    as reaction_too_slow when reaction_ms > GAZE_MAX_REACTION_MS (never a
+    shadow_vertical_only pass, which is not judged).
 
     Baseline:
     - Timed capture (timestamps aligned with landmarks_sequence, and the
@@ -743,6 +753,7 @@ def _gaze_result(passed, reason, baseline, dx, dy, x_required, y_required,
         "baseline_source": baseline_source,
         "vertical_mode": GAZE_VERTICAL_MODE,
         "min_reaction_ms": GAZE_MIN_REACTION_MS,
+        "max_reaction_ms": GAZE_MAX_REACTION_MS,
         "dy_signed": None,
         "dy_peak_up": None,
         "dy_peak_down": None,
@@ -885,12 +896,14 @@ def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance, phases=None,
 
     reaction_ms = measured["reaction_ms"]
     too_fast = reaction_ms is not None and reaction_ms < GAZE_MIN_REACTION_MS
-    passed = x_ok and y_ok and not too_fast
+    too_slow = reaction_ms is not None and reaction_ms > GAZE_MAX_REACTION_MS
+    passed = x_ok and y_ok and not too_fast and not too_slow
     reason = (
         "pass" if passed
         else "no_x_movement" if not x_ok
         else "no_y_movement" if not y_ok
-        else "reaction_too_fast"
+        else "reaction_too_fast" if too_fast
+        else "reaction_too_slow"
     )
     return _gaze_result(passed, reason, baseline, dx, dy, x_required, y_required,
                         tolerance, outlier_frames, source, **measured)
