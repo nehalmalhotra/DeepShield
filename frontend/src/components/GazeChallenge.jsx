@@ -119,7 +119,13 @@ const gazeStyles = `
 `;
 
 const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
-const GAZE_DOT_VISIBLE_MS = 1500;
+// Per attempt: a centre fixation dot, then the target dot. Frames from the
+// fixation phase are the server's gaze baseline (captured before the eyes
+// can move toward the target); target_shown_at tells it where the target
+// phase starts. ~90 ms between frames gives ~27 frames per attempt.
+const GAZE_FIXATION_MS = 500;
+const GAZE_DOT_VISIBLE_MS = 2000;
+const GAZE_CAPTURE_INTERVAL_MS = 90;
 
 // A dead join-gaze session is replaced locally with a new challenge; a face
 // mismatch still kills that session immediately.
@@ -130,6 +136,8 @@ const FAILURE_MESSAGES = {
   face_inconsistent_across_steps: "A different face appeared between dots",
   no_face_detected: "Your face left the frame — keep it in view",
   no_frontal_face: "Face the camera straight on — move only your eyes",
+  // Not counted as an attempt: the head was turned too far to judge the eyes.
+  face_the_camera: "Face the camera straight on — move only your eyes. That try did not count.",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
   attempts_exhausted: "This gaze check ran out of attempts",
@@ -163,6 +171,7 @@ export default function GazeChallenge({
   const canvasRef = useRef(null);
   const framesRef = useRef([]);
   const timestampsRef = useRef([]);
+  const targetShownAtRef = useRef(null);
   const lastCaptureRef = useRef(0);
   const joinFramesRef = useRef([]);
   const lastJoinCaptureRef = useRef(0);
@@ -264,7 +273,7 @@ export default function GazeChallenge({
             }
           }
           if (capturingRef.current) {
-            if (now - lastCaptureRef.current > 140) {
+            if (now - lastCaptureRef.current >= GAZE_CAPTURE_INTERVAL_MS) {
               try {
                 framesRef.current.push(canvas.toDataURL("image/jpeg", 0.7));
                 timestampsRef.current.push(Date.now());
@@ -309,8 +318,18 @@ export default function GazeChallenge({
     const round = roundRef.current;
     const frames = [...framesRef.current];
     const timestamps = [...timestampsRef.current];
+    const targetShownAt = targetShownAtRef.current;
     framesRef.current = [];
     timestampsRef.current = [];
+    targetShownAtRef.current = null;
+    // Sent only when it splits the capture (fixation frames before, target
+    // frames after); otherwise the server falls back to its first frames.
+    const timing = (
+      Number.isFinite(targetShownAt)
+      && timestamps.length > 0
+      && timestamps[0] <= targetShownAt
+      && targetShownAt <= timestamps[timestamps.length - 1]
+    ) ? { target_shown_at: targetShownAt } : {};
 
     // Frames are captured unmirrored (the canvas pixels drawn from <video>
     // are raw; only the CSS preview is mirrored), so a real frame's base64
@@ -326,7 +345,7 @@ export default function GazeChallenge({
     fetch("/enroll/gaze-verify", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ session_id: sessionId, index, frames, timestamps }),
+      body: JSON.stringify({ session_id: sessionId, index, frames, timestamps, ...timing }),
     })
       .then(r => r.json())
       .then(data => {
@@ -406,10 +425,12 @@ export default function GazeChallenge({
           `${d.repeated ? " (repeat of the outstanding reveal)" : ""}`
         );
         setRevealing(false);
-        setDot({ x: d.x, y: d.y });
+        // Fixation first: the dot starts at the centre, where the eyes are.
+        setDot({ x: 0, y: 0, fixation: true });
 
         framesRef.current = [];
         timestampsRef.current = [];
+        targetShownAtRef.current = null;
         lastCaptureRef.current = 0;
         capturingRef.current = true;
         setPhase(PHASE.SHOW);
@@ -417,11 +438,16 @@ export default function GazeChallenge({
         // attemptBusyRef stays set: the verify response clears it.
         clearTimeout(showTimerRef.current);
         showTimerRef.current = setTimeout(() => {
-          showTimerRef.current = null;
-          capturingRef.current = false;
           if (round !== roundRef.current) return;
-          submitFramesRef.current();
-        }, GAZE_DOT_VISIBLE_MS);
+          setDot({ x: d.x, y: d.y });
+          targetShownAtRef.current = Date.now();
+          showTimerRef.current = setTimeout(() => {
+            showTimerRef.current = null;
+            capturingRef.current = false;
+            if (round !== roundRef.current) return;
+            submitFramesRef.current();
+          }, GAZE_DOT_VISIBLE_MS);
+        }, GAZE_FIXATION_MS);
       })
       .catch(() => {
         if (round !== roundRef.current) return;

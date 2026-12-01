@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import GazeChallenge from "./GazeChallenge";
 
+// An attempt is a 0.5 s fixation dot plus a 2 s target dot.
+vi.setConfig({ testTimeout: 15000 });
+
 function jsonResponse(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, json: async () => data };
 }
@@ -59,7 +62,7 @@ describe("GazeChallenge Ready button", () => {
 
     await act(async () => reveal.resolve(jsonResponse({ x: 1, y: 0, attempt: 1, max_attempts: 5 })));
     await screen.findByText("Look at the dot…");
-    await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+    await screen.findByRole("button", { name: "Retry" }, { timeout: 5000 });
 
     expect(calls(fetchMock, "/enroll/gaze-reveal?")).toHaveLength(1);
     expect(calls(fetchMock, "/enroll/gaze-verify")).toHaveLength(1);
@@ -84,7 +87,7 @@ describe("GazeChallenge Ready button", () => {
     render(<GazeChallenge onPass={onPass} dotCount={1} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
-    const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 3000 });
+    const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 5000 });
     fireEvent.click(retry);
     const ready = await screen.findByRole("button", { name: "Ready" });
     fireEvent.click(ready);
@@ -118,13 +121,50 @@ describe("GazeChallenge Ready button", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
     fireEvent.click(await screen.findByRole("button", { name: "Start a new check" }));
     fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
-    await screen.findByText("Checking…", undefined, { timeout: 3000 });
+    await screen.findByText("Checking…", undefined, { timeout: 5000 });
     expect(calls(fetchMock, "/enroll/gaze-reveal?session_id=g2")).toHaveLength(1);
 
     await act(async () => lateVerify.resolve(
       jsonResponse({ ok: true, detail: "Gaze tracked to target", attempt: 1, max_attempts: 5 }),
     ));
-    await waitFor(() => expect(onPass).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(onPass).toHaveBeenCalledTimes(1), { timeout: 5000 });
     expect(onPass).toHaveBeenCalledWith("g2", expect.any(Array));
   }, 10000);
+});
+
+describe("GazeChallenge capture timing", () => {
+  it("sends a fixation baseline, the moment the target appeared, and 15+ frames", async () => {
+    let captured = 0;
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: () => {} });
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(
+      () => `data:image/jpeg;base64,frame${(captured += 1)}`,
+    );
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }) },
+    });
+    let body = null;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (url.startsWith("/enroll/gaze-challenge?")) return jsonResponse({ session_id: "g1", dot_count: 2 });
+      if (url.startsWith("/enroll/gaze-reveal?")) return jsonResponse({ x: -1, y: 1, attempt: 1, max_attempts: 5 });
+      if (url === "/enroll/gaze-verify") {
+        body = JSON.parse(options.body);
+        return jsonResponse({ ok: false, detail: "face_the_camera", attempt: 0, max_attempts: 5, attempts_remaining: 5 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<GazeChallenge onPass={vi.fn()} dotCount={2} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
+    await screen.findByText(/That try did not count/, {}, { timeout: 6000 });
+
+    expect(body.frames.length).toBeGreaterThanOrEqual(15);
+    expect(body.timestamps).toHaveLength(body.frames.length);
+    const before = body.timestamps.filter(ts => ts < body.target_shown_at).length;
+    const after = body.timestamps.length - before;
+    expect(before).toBeGreaterThanOrEqual(3);   // ~0.5 s of fixation
+    expect(after).toBeGreaterThanOrEqual(15);   // ~2 s on the target
+  });
 });
