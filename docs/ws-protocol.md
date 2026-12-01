@@ -174,6 +174,7 @@ Sent on connect and after liveness challenge responses. Liveness failure sends t
 ```json
 {
   "type": "challenge",
+  "check_id": "server-issued-id",
   "prompt": "blink_smile",
   "timeout_seconds": 20.0,
   "duration_seconds": 5.0,
@@ -184,6 +185,7 @@ Sent on connect and after liveness challenge responses. Liveness failure sends t
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"challenge"` |
+| `check_id` | string | no | Server-issued ID of this check, the same in `check_started` / `check_ended` sent to the rest of the room. Unchanged on a reconnect re-issue. |
 | `prompt` | string | no | Prompt key, one of §7. |
 | `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
 | `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
@@ -198,6 +200,7 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 ```json
 {
   "type": "occlusion_challenge",
+  "check_id": "server-issued-id",
   "challenge_id": "server-issued-id",
   "prompt": "cover_left_eye",
   "instruction": "Cover your LEFT eye with your hand.",
@@ -211,6 +214,7 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"occlusion_challenge"` |
+| `check_id` | string | no | Equal to `challenge_id`; the ID used in `check_started` / `check_ended`. |
 | `challenge_id` | string | no | Unique server-issued ID, reused only when re-issuing this pending challenge after reconnect. |
 | `prompt` | string | no | One of the six occlusion action keys. |
 | `instruction` | string | no | Human-readable instruction for the selected action. |
@@ -251,6 +255,78 @@ The final status is `occlusion_verified`, `failed`, or `insufficient_camera_qual
 Neither message contains face or hand landmarks, raw frames, biometric baselines, or internal thresholds.
 
 Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious and one failed occlusion challenge does not disconnect the participant.
+
+### `check_started`
+
+Sent to the **other** members of the room when a participant's liveness check
+(a `challenge` or an `occlusion_challenge`) starts. The participant being
+checked does not receive it: they have the challenge itself, with the same
+`check_id`. The prompt is never shared.
+
+```json
+{
+  "type": "check_started",
+  "member_id": "0123456789ab",
+  "check_id": "server-issued-id",
+  "kind": "occlusion",
+  "started_at": 1764590000.0,
+  "deadline_at": 1764590020.0
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"check_started"` |
+| `member_id` | string | no | The participant being checked. |
+| `check_id` | string | no | Server-issued ID of the check. |
+| `kind` | string | no | `"liveness"` (a `challenge`) or `"occlusion"` (an `occlusion_challenge`). |
+| `started_at` | number | no | Unix seconds (server clock) when the check was issued. |
+| `deadline_at` | number | no | `started_at` + `CHALLENGE_TIMEOUT_SECONDS`. The check never counts as running past this. |
+
+### `check_ended`
+
+Sent to the other members of the room when that check ends, for any reason.
+
+```json
+{
+  "type": "check_ended",
+  "member_id": "0123456789ab",
+  "check_id": "server-issued-id",
+  "kind": "occlusion",
+  "outcome": "passed"
+}
+```
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `type` | string | no | `"check_ended"` |
+| `member_id` | string | no | The participant who was checked. |
+| `check_id` | string | no | The ID from `check_started`. |
+| `kind` | string | no | As in `check_started`. |
+| `outcome` | string | no | `"passed"`, `"failed"`, `"insufficient"` (camera quality too poor to judge), `"timed_out"`, or `"cancelled"` (the participant left the room, or the check was otherwise abandoned). |
+
+### Checks in progress
+
+While a participant's check runs (from issue until it ends or its deadline
+passes, whichever is first):
+
+- Their room member entry has `check_in_progress: true` (`room_snapshot`).
+- The server-side LiveKit monitor **skips their frames**: no behavioural
+  analysis, no GenConViT sample, no face re-check. Their outgoing video may be
+  a held frame during the check, so nothing new can be judged from it. The
+  prompted action is verified only from the frames the participant sends on
+  this socket (`challenge_response`, `occlusion_frame`).
+- Their `verification_result` and `trust_dashboard` are **held** at the last
+  result from before the check, with `check_in_progress: true`. The badge
+  neither decays nor escalates because of the check. The 15 s verification
+  window is not reset, and the check's duration is not counted against the
+  freshness of their last behavioural assessment.
+- The hold is capped at `deadline_at`. If the deadline passes and the check has
+  not ended (for example, this socket dropped), the hold stops and the check
+  counts as a failed liveness attempt (`liveness_challenge_failed`, badge
+  `red`) until the server resolves it.
+- When it ends, `check_ended` goes to the room and the participant's result is
+  recomputed and published at once.
 
 ### `error`
 
@@ -301,6 +377,10 @@ not measured (`blink_frequency_per_minute` is `null`): the 5 fps analysis rate
 cannot sample blinks. `head_pose.yaw`/`pitch` are unitless face-geometry
 proxies; `head_pose.roll` is in degrees.
 
+`check_in_progress` (boolean) is `true` while the participant's liveness
+check runs; `verification_result` and `trust_dashboard` are then held (see
+"Checks in progress").
+
 `verification_result` is the single fused per-participant result shown to
 users:
 
@@ -346,6 +426,7 @@ an update identical to the last one is not re-broadcast.
       "deepfake": {"score": null, "available": false, "weight": 0.15},
       "liveness": {"score": 1.0, "available": true, "weight": 0.2}
     },
+    "check_in_progress": false,
     "updated_at": "2026-11-29T12:00:00+00:00"
   }
 }
@@ -360,6 +441,7 @@ an update identical to the last one is not re-broadcast.
 | `signals.<name>.score` | number \| null | Consistency in [0, 1], 2 decimals; `null` when unavailable. |
 | `signals.<name>.available` | boolean | `false` exactly when `score` is `null`. |
 | `signals.<name>.weight` | number | Configured weight (before renormalization). |
+| `check_in_progress` | boolean | `true` while the participant answers a liveness check: the entry is their last one from before it, held until the check ends or its deadline passes. |
 | `updated_at` | string \| null | When the content last changed (server clock). |
 
 Signals: `face_match` = 1 − face distance / `JOIN_FACE_MATCH_THRESHOLD`
@@ -457,6 +539,9 @@ baseline establishment reasons (at most 8).
 | `members[].gaze_verification_status` | string | no | Join-time gaze/liveness status. |
 | `members[].state` | string | no | `"unknown"` \| `"offline"` \| `"stale"`; never a visual authenticity result. |
 | `members[].last_seen` | number | no | Unix seconds, float. |
+| `members[].check_in_progress` | boolean | no | A liveness check is running for this member (see "Checks in progress"). `false` once its deadline has passed. |
+| `members[].check_id` | string | yes | The running check's ID; `null` when none is running. |
+| `members[].check_deadline_at` | number | yes | Unix seconds when the running check's deadline passes; `null` when none is running. |
 
 Sent once on connect, only if the call token is in a room. `stale` is computed at read time: `now - last_seen > MEMBER_STALE_SECONDS` (default 30) overrides the stored state.
 

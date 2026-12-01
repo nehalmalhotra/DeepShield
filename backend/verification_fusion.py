@@ -350,6 +350,9 @@ def public_dashboard(fused, badge, updated_at=None):
         "label": BADGE_LABELS[badge],
         "reason": fused.get("reason"),
         "signals": signals,
+        # The participant is answering a liveness check: this is their last
+        # result from before it, held until the check ends.
+        "check_in_progress": bool(fused.get("check_in_progress")),
         "updated_at": updated_at,
     }
 

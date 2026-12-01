@@ -215,6 +215,7 @@ def _empty_summary(
         "visual_deepfake_detection": deepfake_summary,
         "last_processed_frame_at": None,
         "last_valid_observation_at": None,
+        "check_in_progress": False,
         "verification_result": verification_fusion.public_result(fused),
         "trust_dashboard": verification_fusion.public_dashboard(
             fused, verification_fusion.badge_for(fused)
@@ -411,6 +412,7 @@ def _sanitize_summary(event, room_id, identity):
         "last_valid_observation_at": safe_timestamp(
             event.get("last_valid_observation_at")
         ),
+        "check_in_progress": event.get("check_in_progress") is True,
         "verification_result": {
             "status": safe_status(
                 verification.get("status"),
@@ -468,6 +470,7 @@ def _sanitize_trust_dashboard(dashboard, safe_unit, safe_timestamp):
             else verification_fusion.REASON_INSUFFICIENT_SIGNALS
         ),
         "signals": clean,
+        "check_in_progress": dashboard.get("check_in_progress") is True,
         "updated_at": safe_timestamp(dashboard.get("updated_at")),
     }
 
@@ -813,6 +816,12 @@ class ParticipantPipeline:
         self.last_dashboard = None
         self.last_dashboard_monotonic = None
         self.last_valid_monotonic = None
+        # Check in progress (rooms.start_check): the last fused result before
+        # it, the result held while it runs, and when the check paused the
+        # behavioural staleness clocks (monotonic).
+        self.last_fused = None
+        self.held_fused = None
+        self.check_paused_monotonic = None
         self._logged_deviation_reason = ()
         # Verification window and the last real behavioral assessment.
         self.track_started_monotonic = None
@@ -880,6 +889,7 @@ class ParticipantPipeline:
         result["last_processed_frame_at"] = self.latest_frame_at
         result["last_valid_observation_at"] = self.last_valid_observation_at
         fused = self.verification()
+        result["check_in_progress"] = bool(fused.get("check_in_progress"))
         result["verification_result"] = verification_fusion.public_result(fused)
         result["trust_dashboard"] = self.trust_dashboard(fused)
         if verification_fusion.debug_enabled():
@@ -898,6 +908,7 @@ class ParticipantPipeline:
         if (
             previous is not None
             and previous["badge"] == badge
+            and previous.get("check_in_progress") == bool(fused.get("check_in_progress"))
             and now - self.last_dashboard_monotonic
             < TRUST_DASHBOARD_MIN_INTERVAL_SECONDS
         ):
@@ -954,9 +965,51 @@ class ParticipantPipeline:
         evidence["face_source"] = "recheck"
         evidence["face_checked_at"] = time.time()
 
+    def check_phase(self):
+        """"active" while this participant's check runs, "expired" when its
+        deadline passed without it ending, else None."""
+        member = self.member or {}
+        if not member.get("check_in_progress"):
+            return None
+        return "active" if rooms.check_active(member) else "expired"
+
+    def track_check_pause(self, now):
+        """True while a check runs. Its duration is taken out of the
+        behavioural staleness clocks when it ends, so a check neither ages
+        out the last assessment nor reads as a camera gap. The 15 s
+        verification window (track_started_monotonic) is never touched."""
+        active = self.check_phase() == "active"
+        if active and self.check_paused_monotonic is None:
+            self.check_paused_monotonic = now
+        elif not active and self.check_paused_monotonic is not None:
+            paused = max(0.0, now - self.check_paused_monotonic)
+            self.check_paused_monotonic = None
+            if self.last_assessed_monotonic is not None:
+                self.last_assessed_monotonic += paused
+            if self.last_valid_monotonic is not None:
+                self.last_valid_monotonic += paused
+        return active
+
     def verification(self):
-        """Fused result over the signals available right now."""
+        """Fused result over the signals available right now.
+
+        While a check runs, the last result from before it is returned
+        unchanged, marked check_in_progress (the outgoing video is a held
+        frame, nothing new can be judged). Past the check's deadline
+        without a result, the check counts as a failed liveness attempt
+        until the server resolves it."""
         now = time.monotonic()
+        self.track_check_pause(now)
+        phase = self.check_phase()
+        if phase == "active":
+            if self.held_fused is None:
+                self.held_fused = self.last_fused or self._fuse(now)
+            return {**self.held_fused, "check_in_progress": True}
+        self.held_fused = None
+        self.last_fused = self._fuse(now, check_expired=phase == "expired")
+        return self.last_fused
+
+    def _fuse(self, now, check_expired=False):
         behavioral = None
         if (
             self.last_assessed_risk is not None
@@ -993,7 +1046,7 @@ class ParticipantPipeline:
                 if deviation_reason in verification_fusion.BASELINE_UNAVAILABLE_REASONS
                 else None
             ),
-            **overrides,
+            **{**overrides, **({"liveness_failed": True} if check_expired else {})},
         )
         if fused["status"] != self._logged_verification:
             self._logged_verification = fused["status"]
@@ -1019,10 +1072,17 @@ class ParticipantPipeline:
         return fused
 
     def deviation_reason(self):
+        # During a check the age stops at the check's start (no frames are
+        # analysed then, by design).
+        reference = (
+            self.check_paused_monotonic
+            if self.check_paused_monotonic is not None
+            else time.monotonic()
+        )
         age = (
             None
             if self.last_valid_monotonic is None
-            else time.monotonic() - self.last_valid_monotonic
+            else reference - self.last_valid_monotonic
         )
         return deviation_unavailable_reason(
             user_found=self.user_found,
@@ -1164,6 +1224,17 @@ class ParticipantPipeline:
                 if now - self.last_analysis_monotonic < ANALYSIS_INTERVAL_SECONDS:
                     continue
                 self.last_analysis_monotonic = now
+                if self.track_check_pause(now):
+                    # Check in progress: the participant's outgoing video is
+                    # a held frame. Nothing is analysed: no behaviour, no
+                    # GenConViT sample, no face re-check. The held result is
+                    # still published so the room sees the check.
+                    self.video_track_status = "subscribed"
+                    self.latest_frame_at = datetime.now(timezone.utc).isoformat()
+                    if now - self.last_publish_monotonic >= 1.0:
+                        self.last_publish_monotonic = now
+                        await self.room_monitor.service.publish(self.summary())
+                    continue
                 frame_hash = hashlib.sha256(frame_event.frame.data).hexdigest()
                 frame_id = f"{track.sid}:{frame_event.timestamp_us}"
                 timestamp_ms = now * 1000.0

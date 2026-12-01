@@ -19,6 +19,48 @@ class RoomNotFoundError(Exception):
     pass
 
 
+# Per-participant liveness check state (see start_check). A check is a
+# challenge or occlusion prompt in progress: while it runs, the LiveKit
+# monitor skips this participant's frames and holds their last result.
+_NO_CHECK = {
+    "check_in_progress": False,
+    "check_id": None,
+    "check_kind": None,
+    "check_started_at": None,
+    "check_deadline_at": None,
+}
+
+
+def start_check(member, check_id, kind, started_at, deadline_at):
+    """Mark a member's check as in progress (unix seconds)."""
+    member.update({
+        "check_in_progress": True,
+        "check_id": check_id,
+        "check_kind": kind,
+        "check_started_at": float(started_at),
+        "check_deadline_at": float(deadline_at),
+    })
+
+
+def end_check(member):
+    """Clear a member's check; returns the check it ended, or None."""
+    if not member.get("check_in_progress"):
+        return None
+    ended = {key: member.get(key) for key in _NO_CHECK}
+    member.update(_NO_CHECK)
+    return ended
+
+
+def check_active(member, now=None):
+    """In progress AND before its deadline. Past the deadline a check that
+    never ended no longer counts as running (it is treated as failed)."""
+    if not member or not member.get("check_in_progress"):
+        return False
+    deadline = member.get("check_deadline_at")
+    now = time.time() if now is None else now
+    return deadline is not None and now < deadline
+
+
 def mask_phone(phone):
     """Display form of a phone: ****** + last 4 digits."""
     return f"******{(phone or '')[-4:]}"
@@ -92,6 +134,7 @@ def join_room(
             "state": "offline",
             "last_seen": now,
             "ws": None,
+            **_NO_CHECK,
         }
     else:
         # Same person re-joining the room they are already in (a fresh call
@@ -137,6 +180,11 @@ def snapshot(room_id):
             "gaze_verification_status": member["gaze_verification_status"],
             "state": state,
             "last_seen": member["last_seen"],
+            "check_in_progress": check_active(member, now),
+            "check_id": member.get("check_id") if check_active(member, now) else None,
+            "check_deadline_at": (
+                member.get("check_deadline_at") if check_active(member, now) else None
+            ),
         })
     room["last_activity"] = now
     return result

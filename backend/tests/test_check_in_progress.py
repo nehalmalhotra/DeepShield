@@ -1,0 +1,399 @@
+"""Check in progress (step 3): per-participant check state, the room's
+check_started / check_ended messages, and the LiveKit monitor holding the
+last result and skipping frames while a check runs."""
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api.main as main
+import livekit_monitoring as monitoring
+import rooms
+import verification_fusion as fusion
+from tests.test_livekit_monitoring import (
+    _fake_track,
+    _room_monitor_in_loop,
+    _room_with_members,
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_state():
+    main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
+    yield
+    main.CALL_TOKENS.clear()
+    rooms.ROOMS.clear()
+    rooms._MEMBER_ROOMS.clear()
+
+
+class _Socket:
+    def __init__(self):
+        self.sent = []
+
+    async def send_json(self, message):
+        self.sent.append(message)
+
+
+def _session(member_id, **extra):
+    return {
+        "phone": "9876543210", "member_id": member_id, "name": member_id,
+        "identity_verification_status": "verified", "gaze_verification_status": "passed",
+        "room_id": None, "tracker": main.EscalationTracker(),
+        "challenge_prompt": None, "challenge_started_at": None, "occlusion_challenge": None,
+        "revoked": False, "created": main.time.time(),
+        "trust_evidence": main._new_trust_evidence(0.2, gaze_passed=True),
+        **extra,
+    }
+
+
+def _room_of_two():
+    """Sessions A and B in one room; B's member entry has a recording socket."""
+    room_id = rooms.create_room()
+    a, b = _session("member-a"), _session("member-b")
+    for session in (a, b):
+        main._join_room(session, room_id)
+        session["room_id"] = room_id
+    socket_b = _Socket()
+    rooms.get_room(room_id)["members"]["member-b"]["ws"] = socket_b
+    return room_id, a, b, socket_b
+
+
+def _sync(session):
+    asyncio.run(main._sync_check_state(session))
+
+
+def _types(socket):
+    return [message["type"] for message in socket.sent]
+
+
+# ── room state and messages ────────────────────────────────────────────────
+
+def test_a_check_start_is_mirrored_on_the_member_and_sent_to_the_others_only(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    room_id, a, _b, socket_b = _room_of_two()
+    socket_a = _Socket()
+    rooms.get_room(room_id)["members"]["member-a"]["ws"] = socket_a
+
+    challenge = main._issue_live_challenge(a)
+    _sync(a)
+
+    member_a = rooms.get_room(room_id)["members"]["member-a"]
+    assert member_a["check_in_progress"] is True
+    assert member_a["check_id"] == challenge["check_id"] == a["challenge_check_id"]
+    assert member_a["check_kind"] == "liveness"
+    assert member_a["check_deadline_at"] == pytest.approx(
+        a["challenge_started_at"] + main.CHALLENGE_TIMEOUT_SECONDS
+    )
+    (started,) = socket_b.sent
+    assert started == {
+        "type": "check_started", "member_id": "member-a",
+        "check_id": challenge["check_id"], "kind": "liveness",
+        "started_at": a["challenge_started_at"],
+        "deadline_at": member_a["check_deadline_at"],
+    }
+    assert "prompt" not in started  # the prompt is never shared
+    assert socket_a.sent == []       # the checked participant has the challenge
+
+
+def test_sync_is_idempotent(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    _room_id, a, _b, socket_b = _room_of_two()
+    main._issue_live_challenge(a)
+    _sync(a)
+    _sync(a)
+    _sync(a)
+    assert _types(socket_b) == ["check_started"]
+
+
+@pytest.mark.parametrize("status, timed_out, outcome", [
+    ("passed", False, "passed"),
+    ("failed", False, "failed"),
+    ("insufficient_camera_quality", False, "insufficient"),
+    ("failed", True, "timed_out"),
+    ("passed", True, "passed"),  # passed before the deadline, finished late
+])
+def test_occlusion_outcomes_reach_the_room(monkeypatch, status, timed_out, outcome):
+    class Evaluator:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def finish(self, timed_out=False):
+            return {"status": status, "reason_code": "x"}
+
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "cover_mouth")
+    monkeypatch.setattr(main, "OcclusionChallengeEvaluator", Evaluator)
+    room_id, a, _b, socket_b = _room_of_two()
+    challenge = main._issue_live_challenge(a)
+    _sync(a)
+    main._finish_occlusion_challenge(a, timed_out=timed_out)
+    _sync(a)
+
+    started, ended = socket_b.sent
+    assert started["kind"] == "occlusion"
+    assert started["check_id"] == challenge["check_id"] == challenge["challenge_id"]
+    assert ended == {
+        "type": "check_ended", "member_id": "member-a",
+        "check_id": challenge["check_id"], "kind": "occlusion", "outcome": outcome,
+    }
+    assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is False
+
+
+def test_an_expired_facial_check_ends_as_timed_out(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    _room_id, a, _b, socket_b = _room_of_two()
+    main._issue_live_challenge(a)
+    _sync(a)
+    a["challenge_started_at"] -= main.CHALLENGE_TIMEOUT_SECONDS + 1
+    assert main._expire_stale_challenge(a) is True
+    _sync(a)
+    assert socket_b.sent[-1]["outcome"] == "timed_out"
+
+
+def test_leaving_mid_check_cancels_it_and_tells_the_room(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    room_id, a, _b, socket_b = _room_of_two()
+    main.CALL_TOKENS["token-a"] = a
+    main._issue_live_challenge(a)
+    _sync(a)
+
+    response = TestClient(main.app).post(
+        f"/call/rooms/{room_id}/leave", headers={"Authorization": "Bearer token-a"},
+    )
+
+    assert response.status_code == 200
+    assert _types(socket_b) == ["check_started", "check_ended"]
+    assert socket_b.sent[-1]["outcome"] == "cancelled"
+    assert a["challenge_prompt"] is None
+
+
+def test_room_snapshot_shows_the_running_check(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    room_id, a, _b, _socket_b = _room_of_two()
+    challenge = main._issue_live_challenge(a)
+    _sync(a)
+    entry = next(m for m in rooms.snapshot(room_id) if m["member_id"] == "member-a")
+    assert entry["check_in_progress"] is True
+    assert entry["check_id"] == challenge["check_id"]
+
+
+def test_the_monitor_socket_tells_the_room_when_a_check_starts_and_ends(monkeypatch):
+    monkeypatch.setenv("DEBUG_METRICS", "1")
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
+    room_id, a, b, socket_b = _room_of_two()
+    a["next_challenge_at"] = main.time.time()
+    b["next_challenge_at"] = main.time.time() + 10_000
+    main.CALL_TOKENS["token-a"] = a
+
+    with TestClient(main.app).websocket_connect("/call/monitor?token=token-a") as ws:
+        challenge = None
+        for _ in range(6):
+            message = ws.receive_json()
+            assert message["type"] not in {"check_started", "check_ended"}
+            if message["type"] == "challenge":
+                challenge = message
+                break
+        assert challenge is not None and challenge["check_id"]
+        ws.send_json({"type": "challenge_response", "passed": True})
+        assert ws.receive_json()["liveness_status"] == "passed"
+
+    checks = [m for m in socket_b.sent if m["type"].startswith("check_")]
+    assert [(m["type"], m["check_id"]) for m in checks] == [
+        ("check_started", challenge["check_id"]),
+        ("check_ended", challenge["check_id"]),
+    ]
+    assert checks[-1]["outcome"] == "passed"
+    assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is False
+
+
+def test_documented_check_messages_match_the_builders():
+    started = main.check_started_message(
+        "m", {"check_id": "c", "kind": "liveness", "started_at": 1.0, "deadline_at": 21.0},
+    )
+    ended = main.check_ended_message("m", "c", "liveness", "nonsense")
+    assert set(started) == {"type", "member_id", "check_id", "kind", "started_at", "deadline_at"}
+    assert set(ended) == {"type", "member_id", "check_id", "kind", "outcome"}
+    assert ended["outcome"] == "cancelled"  # unknown outcomes never leak
+
+
+# ── LiveKit monitor: hold, deadline cap, frame skip ────────────────────────
+
+def _pipeline(room_monitor, identity="member-a"):
+    member = rooms.get_room(room_monitor.room_id)["members"][identity]
+    member["trust_evidence"] = {
+        "face_distance": 0.12, "face_threshold": 0.6,
+        "join_face_mismatch": False, "liveness_outcomes": [1.0],
+    }
+    pipeline = monitoring.ParticipantPipeline(
+        room_monitor, identity, member, "established",
+        {"status": "available", "snapshot": None, "reason_codes": []},
+    )
+    room_monitor.pipelines[identity] = pipeline
+    now = monitoring.time.monotonic()
+    pipeline.track_started_monotonic = now - 20.0
+    pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.1}
+    pipeline.last_assessed_monotonic = now
+    pipeline.last_valid_monotonic = now
+    return pipeline, member
+
+
+def test_the_last_result_is_held_while_a_check_runs_then_released():
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+
+    async def run():
+        pipeline, member = _pipeline(_room_monitor_in_loop(service, room_id))
+        before = pipeline.verification()
+        assert before["status"] == "verified" and "check_in_progress" not in before
+
+        now = monitoring.time.time()
+        rooms.start_check(member, "chk", "occlusion", now, now + 20.0)
+        # Evidence changes mid-check (the face drifted): the result holds.
+        member["trust_evidence"]["face_distance"] = 0.59
+        held = pipeline.verification()
+        assert held["check_in_progress"] is True
+        assert held["score"] == before["score"] and held["status"] == before["status"]
+        summary = pipeline.summary()
+        assert summary["check_in_progress"] is True
+        assert summary["trust_dashboard"]["check_in_progress"] is True
+        assert summary["trust_dashboard"]["badge"] == fusion.badge_for(before)
+
+        rooms.end_check(member)
+        after = pipeline.verification()
+        assert "check_in_progress" not in after
+        assert after["score"] < before["score"]
+        assert pipeline.summary()["trust_dashboard"]["check_in_progress"] is False
+        await service.close()
+
+    asyncio.run(run())
+
+
+def test_a_check_past_its_deadline_counts_as_a_failed_attempt():
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+
+    async def run():
+        pipeline, member = _pipeline(_room_monitor_in_loop(service, room_id))
+        now = monitoring.time.time()
+        rooms.start_check(member, "chk", "liveness", now - 30.0, now - 10.0)
+        fused = pipeline.verification()
+        assert "check_in_progress" not in fused
+        assert fused["status"] == fusion.UNVERIFIED
+        assert fused["reason"] == fusion.REASON_LIVENESS_FAILED
+        assert fusion.badge_for(fused) == fusion.RED
+        await service.close()
+
+    asyncio.run(run())
+
+
+def test_a_check_pauses_the_staleness_clocks_but_never_the_window(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(monitoring.time, "monotonic", lambda: clock["now"])
+
+    async def run():
+        pipeline, member = _pipeline(_room_monitor_in_loop(service, room_id))
+        window_start = pipeline.track_started_monotonic
+        assessed = pipeline.last_assessed_monotonic
+        wall = monitoring.time.time()
+        rooms.start_check(member, "chk", "occlusion", wall, wall + 20.0)
+        pipeline.verification()                   # check starts at 1000
+        clock["now"] = 1012.0
+        # 12 s without analysed frames is not "stale" while a check runs...
+        assert pipeline.deviation_reason()[0] != monitoring.DEVIATION_STALE_FRAMES
+        paused = pipeline.check_paused_monotonic
+        pipeline.check_paused_monotonic = None
+        # ...though it would be without the check.
+        assert pipeline.deviation_reason()[0] == monitoring.DEVIATION_STALE_FRAMES
+        pipeline.check_paused_monotonic = paused
+        rooms.end_check(member)
+        pipeline.verification()                   # check ends at 1012
+        assert pipeline.last_assessed_monotonic == assessed + 12.0
+        assert pipeline.track_started_monotonic == window_start
+        assert pipeline.verification()["signals"]["behavioral"]["value"] is not None
+        await service.close()
+
+    asyncio.run(run())
+
+
+def test_frames_are_not_analysed_while_a_check_runs(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+    track = _fake_track("track-a")
+    analysed, published = [], []
+
+    class FakeVideoStream:
+        def __init__(self, _track, **_kwargs):
+            self.events = [
+                SimpleNamespace(timestamp_us=100 * (i + 1), frame=SimpleNamespace(data=bytes([i])))
+                for i in range(3)
+            ]
+
+        async def __anext__(self):
+            if self.events:
+                return self.events.pop(0)
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            return None
+
+    def analyze(*_args, **_kwargs):
+        analysed.append(True)
+        raise AssertionError("a frame was analysed during a check")
+
+    sampled = []
+
+    async def immediate_work(function, *args):
+        return function(*args)
+
+    monkeypatch.setattr(monitoring.rtc, "VideoStream", FakeVideoStream)
+    monkeypatch.setattr(monitoring, "ANALYSIS_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(monitoring, "run_bounded_frame_work", immediate_work)
+    monkeypatch.setattr(monitoring, "process_livekit_video_frame", analyze)
+    monkeypatch.setattr(monitoring, "_record_rejected_frame", analyze)
+
+    async def run():
+        room_monitor = _room_monitor_in_loop(service, room_id)
+        pipeline, member = _pipeline(room_monitor)
+        monkeypatch.setattr(
+            service.deepfake_worker, "should_sample",
+            lambda *args: sampled.append(args) or True,
+        )
+        monkeypatch.setattr(pipeline, "face_recheck_due", lambda _now: sampled.append("face") or True)
+
+        async def publish(event):
+            published.append(event)
+
+        monkeypatch.setattr(service, "publish", publish)
+        now = monitoring.time.time()
+        rooms.start_check(member, "chk", "occlusion", now, now + 20.0)
+        pipeline.track, pipeline.track_sid = track, track.sid
+        pipeline.stream_task = room_monitor.spawn(pipeline._consume_track(track))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert analysed == [] and sampled == []
+        assert published and published[-1]["check_in_progress"] is True
+        assert pipeline.video_track_status == "subscribed"
+        await pipeline.stop_track()
+        await service.close()
+
+    asyncio.run(run())
+
+
+def test_sanitized_events_carry_only_a_boolean_check_flag():
+    room_id = _room_with_members(("member-a", "Alice"))
+    event = monitoring._empty_summary(room_id, "member-a")
+    assert event["check_in_progress"] is False
+    event["check_in_progress"] = "yes"
+    event["trust_dashboard"]["check_in_progress"] = 1
+    clean = monitoring._sanitize_summary(event, room_id, "member-a")
+    assert clean["check_in_progress"] is False
+    assert clean["trust_dashboard"]["check_in_progress"] is False
+    event["check_in_progress"] = True
+    event["trust_dashboard"]["check_in_progress"] = True
+    clean = monitoring._sanitize_summary(event, room_id, "member-a")
+    assert clean["check_in_progress"] is True
+    assert clean["trust_dashboard"]["check_in_progress"] is True
