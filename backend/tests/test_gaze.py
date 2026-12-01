@@ -152,7 +152,7 @@ def test_a_counted_blink_would_have_read_as_opposite_movement():
     looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
     polluted_baseline_y = (-1.0 + -0.15 + -0.15) / 3
     peak_down = -0.15 - polluted_baseline_y
-    assert peak_down > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y
+    assert peak_down > 0.03          # the old up-target opposite-movement cap
     assert cv_engine.gaze_check_detail(
         [open_rest] * 3 + [looking] * 6, target_x=-1.0, target_y=-1.0,
     )["passed"] is True
@@ -401,7 +401,7 @@ def test_two_outlier_frames_no_longer_skew_the_baseline():
         + [(0.15, -0.05)] * 5
     )
     mean_y = sum(y for _x, y in gazes[:3]) / 3
-    assert 0.02 - mean_y > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y    # old: fail
+    assert 0.02 - mean_y > 0.03    # old opposite-movement cap: fail
 
     detail = cv_engine._gaze_check_from_gazes(
         gazes, 1.0, -1.0, cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,

@@ -3171,6 +3171,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
                   f"target=({target_x:.4f},{target_y:.4f}) result=FAIL(no_frames)")
         return _finish_gaze_attempt(
             session_id, session, index, attempt, False, "No frames received", 0,
+            target=(target_x, target_y),
         )
 
     landmarks_sequence = []
@@ -3183,7 +3184,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
         if frame is None:
             return _finish_gaze_attempt(
                 session_id, session, index, attempt, False, "invalid_frame",
-                len(frames),
+                len(frames), target=(target_x, target_y),
             )
         decoded_frames.append(frame)
 
@@ -3262,6 +3263,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
         session_id, session, index, attempt, passed, detail, len(frames),
         gaze_detail=gaze_detail,
         identity=check,
+        target=(target_x, target_y),
     )
     if check["samples"]:
         # Every attempt's samples are identity-checked, passed or not, so a
@@ -3656,11 +3658,11 @@ def _gaze_verify_response(session, index, passed, detail):
 
 def _finish_gaze_attempt(session_id, session, index, attempt, passed, detail,
                          frame_count, gaze_detail=None, identity=None,
-                         step_encoding=None):
+                         step_encoding=None, target=None):
     sessions.record_gaze_result(session, index, passed, step_encoding=step_encoding)
     _log_gaze_attempt(
         session_id, session, index, attempt, passed, detail, frame_count,
-        gaze_detail=gaze_detail, identity=identity,
+        gaze_detail=gaze_detail, identity=identity, target=target,
     )
     return _gaze_verify_response(session, index, passed, detail)
 
@@ -3669,16 +3671,27 @@ def _log_number(value):
     return f"{value:.4f}" if isinstance(value, (int, float)) and math.isfinite(value) else "N/A"
 
 
+def _log_target(target):
+    if not target or len(target) != 2:
+        return "N/A"
+    return "({:.1f},{:.1f})".format(*target)
+
+
 def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
-                      frame_count, gaze_detail=None, identity=None):
+                      frame_count, gaze_detail=None, identity=None, target=None):
     """One line per gaze-verify call, always on (not DEBUG_METRICS-gated).
 
     dx/dy are cv_engine.gaze_check_detail()'s peak baseline-relative
     displacement, the same numbers the GAZE[i] debug line prints, so
-    scripts/gaze_dx_distribution.py can read either format.
+    scripts/gaze_dx_distribution.py can read either format. dy_signed,
+    dy_peak_up/down, the target, the frame counts and the reaction latency
+    feed scripts/analyze_gaze_vertical.py. frames is what the client sent;
+    baseline_frame_count / target_frame_count are the open-eye, non-outlier
+    frames actually judged in each phase.
     """
     gaze_detail = gaze_detail or {}
     identity = identity or {}
+    target = target or gaze_detail.get("target")
     attempt_limit = sessions.gaze_attempt_limit(session)
     attempt_label = (
         f"{attempt}/{attempt_limit}" if attempt_limit is not None
@@ -3686,24 +3699,40 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
     )
     sessions.GAZE_LOGGER.info(
         "GAZE_ATTEMPT session=%s index=%d attempt=%s result=%s detail=%s "
-        "gaze_passed=%s gaze_reason=%s dx=%s dy=%s x_required=%s y_required=%s "
-        "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
-        "test_mode=%s x_min=%s y_min=%s y_opposite_max=%s off_axis_max=%s "
+        "target=%s gaze_passed=%s gaze_reason=%s dx=%s dy=%s dy_signed=%s "
+        "dy_peak_up=%s dy_peak_down=%s x_required=%s y_required=%s "
+        "reaction_ms=%s reaction_axis=%s min_reaction_ms=%s "
+        "frames=%d baseline_frame_count=%s target_frame_count=%s "
+        "single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
+        "test_mode=%s x_min=%s y_min=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
-        "outlier_frames=%s baseline=%s baseline_source=%s vertical=%s "
+        "outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
         "median_abs_yaw=%s counted=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
         "PASS" if passed else "FAIL",
         str(detail).replace(" ", "_"),
+        _log_target(target),
         gaze_detail.get("passed", "N/A"),
         gaze_detail.get("reason", "N/A"),
         _log_number(gaze_detail.get("dx")),
         _log_number(gaze_detail.get("dy")),
+        _log_number(gaze_detail.get("dy_signed")),
+        _log_number(gaze_detail.get("dy_peak_up")),
+        _log_number(gaze_detail.get("dy_peak_down")),
         gaze_detail.get("x_required", "N/A"),
         gaze_detail.get("y_required", "N/A"),
+        (
+            f"{gaze_detail['reaction_ms']:.0f}"
+            if isinstance(gaze_detail.get("reaction_ms"), (int, float))
+            and math.isfinite(gaze_detail["reaction_ms"]) else "N/A"
+        ),
+        gaze_detail.get("reaction_axis") or "N/A",
+        f"{gaze_detail.get('min_reaction_ms', cv_engine.GAZE_MIN_REACTION_MS):.0f}",
         frame_count,
+        gaze_detail.get("baseline_frame_count") if gaze_detail.get("baseline_frame_count") is not None else "N/A",
+        gaze_detail.get("target_frame_count") if gaze_detail.get("target_frame_count") is not None else "N/A",
         identity.get("single_face_frames", "N/A"),
         identity.get("sampled", "N/A"),
         identity.get("face_jumps", "N/A"),
@@ -3714,9 +3743,6 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         )),
         _log_number(gaze_detail.get(
             "y_threshold", cv_engine.GAZE_MOVEMENT_MIN_Y,
-        )),
-        _log_number(gaze_detail.get(
-            "opposite_y_threshold", cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y,
         )),
         _log_number(gaze_detail.get(
             "off_axis_tolerance", cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
@@ -3733,7 +3759,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
             if gaze_detail.get("baseline") else "N/A"
         ),
         gaze_detail.get("baseline_source", "N/A"),
-        gaze_detail.get("vertical_enabled", "N/A"),
+        gaze_detail.get("vertical_mode", cv_engine.GAZE_VERTICAL_MODE),
         _log_number(gaze_detail.get("median_abs_yaw")),
         gaze_detail.get("counted", "N/A"),
         sessions.gaze_session_dead_reason(session) or "-",

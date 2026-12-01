@@ -3,10 +3,13 @@
 a. the baseline comes from frames before the target appeared (timed capture)
 b. eye openness is scale-free; a turned face is not a counted attempt
 c. the centre is never a target
-d. vertical gaze is measured against the eye corners, and judged only when
-   GAZE_VERTICAL_ENABLED is on (off by default)
+d. vertical gaze is measured against the eye corners; GAZE_VERTICAL_MODE
+   off (default) judges x only, shadow also shows straight up/down targets
+   and passes them unjudged, on judges both axes
 e. (client side, GazeChallenge.test.jsx) enough frames per attempt
 f. outliers are judged per phase
+g. eye movement starting sooner than GAZE_MIN_REACTION_MS after the target
+   appeared fails the attempt
 """
 import math
 import random
@@ -73,9 +76,15 @@ def gx_offset(gx):
     return gx * 0.05
 
 
-def timed(sequence_before, sequence_after, step_ms=100.0):
-    """(landmarks, timestamps, target_shown_at) for a fixation + target capture."""
-    landmarks = list(sequence_before) + list(sequence_after)
+def timed(sequence_before, sequence_after, step_ms=100.0, still_frames=2):
+    """(landmarks, timestamps, target_shown_at) for a fixation + target capture.
+
+    The target appears half a step before the first target-phase frame. The
+    eyes stay where the fixation ended for `still_frames` more frames (a
+    human reaction: with the defaults, sequence_after starts 250 ms after
+    the target appeared)."""
+    reacting = [sequence_before[-1]] * still_frames if sequence_before else []
+    landmarks = list(sequence_before) + reacting + list(sequence_after)
     timestamps = [1000.0 + step_ms * i for i in range(len(landmarks))]
     shown = timestamps[len(sequence_before)] - step_ms / 2
     return landmarks, timestamps, shown
@@ -169,7 +178,7 @@ def test_the_centre_is_never_a_target_and_cannot_be_passed_by_a_still_image():
 
 
 def test_the_pool_is_horizontal_only_while_vertical_is_off():
-    assert gaze_config.GAZE_VERTICAL_ENABLED is False
+    assert gaze_config.GAZE_VERTICAL_MODE == "off"
     assert sessions.GAZE_TARGET_POOL == sessions.GAZE_HORIZONTAL_TARGETS
     assert all(abs(x) == 1.0 for x, _y in sessions.GAZE_TARGET_POOL)
     assert len(sessions.GAZE_TARGET_POOL) >= sessions.GAZE_ENROLL_DOT_COUNT
@@ -220,19 +229,97 @@ def test_with_vertical_off_targets_are_judged_on_x_only():
     landmarks, timestamps, shown = timed([face()] * 5, [face(iris_dx=gx_offset(0.1))] * 15)
     kwargs = dict(timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT)
     corner = cv_engine.gaze_check_detail(landmarks, 1.0, 1.0, **kwargs)
-    assert (corner["passed"], corner["y_required"], corner["vertical_enabled"]) == (True, False, False)
+    assert (corner["passed"], corner["y_required"], corner["vertical_mode"]) == (True, False, "off")
     vertical_only = cv_engine.gaze_check_detail(landmarks, 0.0, 1.0, **kwargs)
     assert (vertical_only["passed"], vertical_only["reason"]) == (False, "unsupported_target")
 
 
+def _vertical_capture(iris_dy, iris_dx=0.0):
+    rest, moved = face(), face(iris_dx=iris_dx, iris_dy=iris_dy, lid_shift=iris_dy)
+    landmarks, timestamps, shown = timed([rest] * 5, [moved] * 15)
+    return landmarks, dict(timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT)
+
+
+def test_the_signed_vertical_measure_is_logged_in_every_mode():
+    up, kwargs = _vertical_capture(-0.008, iris_dx=gx_offset(0.1))
+    detail = cv_engine.gaze_check_detail(up, 1.0, -1.0, **kwargs)
+    assert detail["passed"] is True                       # off: x only
+    assert detail["dy_signed"] < -0.03                    # eyes went up
+    assert detail["dy_peak_up"] == pytest.approx(-detail["dy_signed"])
+    assert detail["dy_peak_down"] == pytest.approx(0.0, abs=1e-9)
+    assert (detail["baseline_frame_count"], detail["target_frame_count"]) == (5, 17)
+    assert detail["target"] == (1.0, -1.0)
+
+
+def test_shadow_shows_all_eight_directions_without_the_centre(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("GAZE_VERTICAL_MODE", "shadow")
+    assert gaze_config._vertical_mode() == "shadow"
+    pool = sessions.GAZE_HORIZONTAL_TARGETS + sessions.GAZE_VERTICAL_ONLY_TARGETS
+    assert sorted(pool) == sorted(
+        (x, y) for x in (-1.0, 0.0, 1.0) for y in (-1.0, 0.0, 1.0) if (x, y) != (0.0, 0.0)
+    )
+
+
+@pytest.mark.parametrize("app_env", ["production", "test"])
+def test_shadow_is_refused_outside_development(monkeypatch, app_env):
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.setenv("GAZE_VERTICAL_MODE", "shadow")
+    with pytest.raises(RuntimeError, match="development"):
+        gaze_config._vertical_mode()
+
+
+def test_the_old_flag_and_unknown_modes_are_refused(monkeypatch):
+    monkeypatch.setenv("GAZE_VERTICAL_ENABLED", "false")
+    with pytest.raises(RuntimeError, match="GAZE_VERTICAL_MODE"):
+        gaze_config._vertical_mode()
+    monkeypatch.delenv("GAZE_VERTICAL_ENABLED")
+    monkeypatch.setenv("GAZE_VERTICAL_MODE", "maybe")
+    with pytest.raises(RuntimeError):
+        gaze_config._vertical_mode()
+    monkeypatch.setenv("GAZE_VERTICAL_MODE", "ON")
+    assert gaze_config._vertical_mode() == "on"
+
+
+def test_shadow_passes_straight_up_and_down_whatever_the_eyes_do(monkeypatch):
+    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_MODE", "shadow")
+    still, kwargs = _vertical_capture(0.0)
+    for target_y in (-1.0, 1.0):
+        detail = cv_engine.gaze_check_detail(still, 0.0, target_y, **kwargs)
+        assert (detail["passed"], detail["reason"]) == (True, "shadow_vertical_only")
+        assert detail["dy_signed"] == pytest.approx(0.0, abs=1e-9)
+        assert detail["reaction_axis"] == "y"
+    centre = cv_engine.gaze_check_detail(still, 0.0, 0.0, **kwargs)
+    assert centre["reason"] == "unsupported_target"
+
+
+def test_shadow_judges_corners_on_x_only(monkeypatch):
+    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_MODE", "shadow")
+    wrong_way, kwargs = _vertical_capture(0.008, iris_dx=gx_offset(0.1))   # down, not up
+    detail = cv_engine.gaze_check_detail(wrong_way, 1.0, -1.0, **kwargs)
+    assert (detail["passed"], detail["y_required"]) == (True, False)
+    assert detail["dy_signed"] > 0.03
+    no_x, kwargs = _vertical_capture(-0.008)
+    assert cv_engine.gaze_check_detail(no_x, 1.0, -1.0, **kwargs)["reason"] == "no_x_movement"
+
+
 def test_with_vertical_on_a_downward_target_needs_downward_movement(monkeypatch):
-    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_ENABLED", True)
-    rest, down = face(), face(iris_dy=0.008, lid_shift=0.008)
-    landmarks, timestamps, shown = timed([rest] * 5, [down] * 15)
-    kwargs = dict(timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT)
-    assert cv_engine.gaze_check_detail(landmarks, 0.0, 1.0, **kwargs)["passed"] is True
-    still, _, _ = timed([rest] * 5, [rest] * 15)
+    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_MODE", "on")
+    down, kwargs = _vertical_capture(0.008)
+    assert cv_engine.gaze_check_detail(down, 0.0, 1.0, **kwargs)["passed"] is True
+    still, kwargs = _vertical_capture(0.0)
     assert cv_engine.gaze_check_detail(still, 0.0, 1.0, **kwargs)["reason"] == "no_y_movement"
+
+
+def test_with_vertical_on_up_is_judged_like_down(monkeypatch):
+    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_MODE", "on")
+    up, kwargs = _vertical_capture(-0.008, iris_dx=gx_offset(0.1))
+    assert cv_engine.gaze_check_detail(up, 1.0, -1.0, **kwargs)["passed"] is True
+    assert cv_engine.gaze_check_detail(up, -1.0, -1.0, **kwargs)["reason"] == "no_x_movement"
+    straight_up, kwargs = _vertical_capture(-0.008)
+    assert cv_engine.gaze_check_detail(straight_up, 0.0, -1.0, **kwargs)["passed"] is True
+    down_instead = cv_engine.gaze_check_detail(up, 1.0, 1.0, **kwargs)
+    assert (down_instead["passed"], down_instead["reason"]) == (False, "no_y_movement")
 
 
 # ── f. outliers per phase ──────────────────────────────────────────────────
@@ -248,7 +335,9 @@ def test_a_large_genuine_move_keeps_its_baseline_in_a_timed_capture():
     detail = cv_engine.gaze_check_detail(
         landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
     )
-    assert detail["passed"] is True and detail["outlier_frames"] == 0
+    assert detail["passed"] is True and detail["baseline_frame_count"] == 5
+    # Only the 2 frames before the eyes moved, judged within the target phase.
+    assert detail["outlier_frames"] == 2
     assert detail["dx"] == pytest.approx(0.35)
 
 
@@ -262,6 +351,63 @@ def test_a_tracking_spike_inside_a_phase_is_still_dropped():
     assert detail["outlier_frames"] == 1
     assert detail["baseline"][0] == pytest.approx(0.0)
     assert detail["passed"] is True
+
+
+# ── g. reaction timing ─────────────────────────────────────────────────────
+
+def _reaction_capture(still_frames, step_ms=100.0):
+    rest, moved = face(), face(iris_dx=gx_offset(0.1))
+    landmarks, timestamps, shown = timed(
+        [rest] * 5, [moved] * 15, step_ms=step_ms, still_frames=still_frames,
+    )
+    return cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+        frame_aspect=ASPECT,
+    )
+
+
+@pytest.mark.parametrize("still_frames, reaction_ms", [(0, 50.0), (1, 150.0), (2, 250.0)])
+def test_reaction_latency_is_measured_from_the_target(still_frames, reaction_ms):
+    detail = _reaction_capture(still_frames)
+    assert detail["reaction_axis"] == "x"
+    assert detail["reaction_ms"] == pytest.approx(reaction_ms)
+    assert detail["min_reaction_ms"] == cv_engine.GAZE_MIN_REACTION_MS == 120.0
+
+
+def test_a_movement_sooner_than_the_minimum_reaction_fails():
+    detail = _reaction_capture(0)                     # moved 50 ms after the target
+    assert (detail["passed"], detail["counted"], detail["reason"]) == (
+        False, True, "reaction_too_fast",
+    )
+    assert detail["dx"] == pytest.approx(0.1)         # the movement itself was fine
+    assert _reaction_capture(1)["passed"] is True     # 150 ms
+
+
+def test_onset_is_the_start_of_the_run_into_the_target_not_an_early_noisy_frame():
+    rest = face()
+    half = face(iris_dx=gx_offset(0.025))              # >= half the 0.04 minimum
+    moved = face(iris_dx=gx_offset(0.1))
+    # 50 ms: a noise frame; 150 ms: back at rest; 250 ms: starting; 350 ms: there.
+    landmarks, timestamps, shown = timed(
+        [rest] * 5, [half, rest, half] + [moved] * 12, still_frames=0,
+    )
+    detail = cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+    )
+    assert detail["reaction_ms"] == pytest.approx(250.0)
+    assert detail["passed"] is True
+
+
+def test_an_untimed_capture_has_no_reaction_and_is_not_rejected_for_it():
+    rest, moved = face(), face(iris_dx=gx_offset(0.1))
+    detail = cv_engine.gaze_check_detail([rest] * 3 + [moved] * 7, 1.0, 0.0)
+    assert detail["reaction_ms"] is None and detail["passed"] is True
+
+
+def test_the_onset_helper_without_a_movement_is_none():
+    assert cv_engine.gaze_reaction_onset([0.0, 0.01], [10.0, 20.0], 0.0, 1.0, 0.04) is None
+    assert cv_engine.gaze_reaction_onset([0.05], None, 0.0, 1.0, 0.04) is None
+    assert cv_engine.gaze_reaction_onset([0.0, 0.05], [10.0, 20.0], 0.0, -1.0, 0.04) is None
 
 
 # ── server wiring (api/main.py) ────────────────────────────────────────────

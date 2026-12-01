@@ -26,7 +26,7 @@ from uuid import uuid4
 from validators.behavioralFeatures import BehavioralFeatureExtractor
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 from validators.thresholds import THRESHOLDS
-from gaze_config import GAZE_VERTICAL_ENABLED
+from gaze_config import GAZE_VERTICAL_MODE
 
 SESSION_TIMEOUT_SECONDS = 600
 
@@ -1075,17 +1075,17 @@ def session_flags(session):
 # 3x3 grid: corners + center + edge-midpoints, normalized to [-1, 1].
 # Every target asks for a movement away from the centre the eyes start on
 # (the client shows a centre fixation dot first). The centre itself is not a
-# target: a still image "passes" it with zero movement. Targets that need
-# vertical movement only are used only while vertical gaze is judged
-# (gaze_config.GAZE_VERTICAL_ENABLED); corners are then judged on both
-# axes, otherwise on horizontal movement alone.
+# target: a still image "passes" it with zero movement. Straight up/down
+# targets are shown only in GAZE_VERTICAL_MODE shadow (where they always
+# pass, to collect vertical measurements) and on (where corners are also
+# judged on both axes); in off every target is judged on x alone.
 GAZE_HORIZONTAL_TARGETS = [
     (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0),  # corners
     (-1.0, 0.0), (1.0, 0.0),                             # side midpoints
 ]
-GAZE_VERTICAL_ONLY_TARGETS = [(0.0, 1.0)]                 # bottom midpoint
+GAZE_VERTICAL_ONLY_TARGETS = [(0.0, -1.0), (0.0, 1.0)]   # top, bottom midpoints
 GAZE_TARGET_POOL = GAZE_HORIZONTAL_TARGETS + (
-    GAZE_VERTICAL_ONLY_TARGETS if GAZE_VERTICAL_ENABLED else []
+    GAZE_VERTICAL_ONLY_TARGETS if GAZE_VERTICAL_MODE != "off" else []
 )
 
 GAZE_ENROLL_DOT_COUNT = 3

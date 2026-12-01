@@ -135,7 +135,6 @@ def gaze_env(monkeypatch):
             "reason": "pass" if state["passed"] else "no_x_movement",
             "x_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_X,
             "y_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_Y,
-            "opposite_y_threshold": main.cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y,
             "off_axis_tolerance": main.cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
             "axis_epsilon": main.cv_engine.GAZE_TARGET_AXIS_EPS,
         },
@@ -557,7 +556,10 @@ def test_every_attempt_and_identity_check_is_logged(gaze_env, caplog):
     assert "index=0 attempt=2/5 attempt_passed=True status=matched" in identities[1]
     assert "index=1 attempt=1/5 attempt_passed=True status=face_mismatch" in identities[2]
     assert "x_min=0.0400 y_min=0.0300" in attempts[0]
-    assert "y_opposite_max=0.0300 off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
+    assert "off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
+    assert "vertical_mode=off" in attempts[0] and "min_reaction_ms=120" in attempts[0]
+    revealed = reveals[0].split("target=")[1].split()[0]
+    assert f"target={revealed} " in attempts[0]
     assert "baseline_frames=3 min_frames=3" in attempts[0]
     assert "dead_reason=face_mismatch" in identities[2]
     assert phone not in " ".join(messages)
