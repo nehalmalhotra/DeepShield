@@ -80,9 +80,6 @@ def test_snapshot_masks_phone():
         "gaze_verification_status": "unavailable",
         "state": "offline",
         "last_seen": members[0]["last_seen"],
-        "check_in_progress": False,
-        "check_id": None,
-        "check_deadline_at": None,
     }]
     assert "+919876543210" not in str(members)
     assert "ws" not in members[0]
@@ -135,19 +132,11 @@ def test_end_check_returns_the_check_and_is_idempotent():
     assert rooms.check_active(None) is False
 
 
-def test_snapshot_shows_only_a_running_check(monkeypatch):
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(rooms.time, "time", lambda: clock["now"])
+def test_snapshot_never_shows_a_check(monkeypatch):
+    """Other members must not learn that a check is running."""
+    monkeypatch.setattr(rooms.time, "time", lambda: 1000.0)
     room_id = rooms.create_room()
     rooms.join_room(room_id, "m-a", "9000000001", "A")
     rooms.start_check(rooms.get_room(room_id)["members"]["m-a"], "chk-1", "occlusion", 1000.0, 1020.0)
-
-    (running,) = rooms.snapshot(room_id)
-    assert (running["check_in_progress"], running["check_id"], running["check_deadline_at"]) == (
-        True, "chk-1", 1020.0,
-    )
-    clock["now"] = 1021.0
-    (expired,) = rooms.snapshot(room_id)
-    assert (expired["check_in_progress"], expired["check_id"], expired["check_deadline_at"]) == (
-        False, None, None,
-    )
+    (entry,) = rooms.snapshot(room_id)
+    assert not [key for key in entry if key.startswith("check_")]

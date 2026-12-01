@@ -181,15 +181,4 @@ describe("CallRoomPage liveness checks", () => {
     act(() => freeze.options.onChange(null));
     expect(screen.queryByTestId("check-preview")).toBeNull();
   });
-
-  it("ignores other participants' check messages quietly", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await renderCallRoom();
-    sendMessage({ type: "check_started", member_id: "m-b", check_id: "x", kind: "liveness", attempt: 1, started_at: 1, deadline_at: 21 });
-    sendMessage({ type: "check_ended", member_id: "m-b", check_id: "x", kind: "liveness", outcome: "passed" });
-    expect(warn).not.toHaveBeenCalledWith(
-      "[call] unknown message type from server:", expect.anything(), expect.anything(),
-    );
-    warn.mockRestore();
-  });
 });

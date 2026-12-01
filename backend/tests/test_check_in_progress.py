@@ -1,6 +1,7 @@
-"""Check in progress (step 3): per-participant check state, the room's
-check_started / check_ended messages, and the LiveKit monitor holding the
-last result and skipping frames while a check runs."""
+"""Check in progress (step 3): per-participant check state kept on the
+server only (nothing about a check reaches the other members), and the
+LiveKit monitor holding the last result and skipping frames while a check
+runs."""
 import asyncio
 from types import SimpleNamespace
 
@@ -69,16 +70,37 @@ def _types(socket):
     return [message["type"] for message in socket.sent]
 
 
-# ── room state and messages ────────────────────────────────────────────────
+# ── room state, server-side only ───────────────────────────────────────────
 
-def test_a_check_start_is_mirrored_on_the_member_and_sent_to_the_others_only(monkeypatch):
+CHECK_KEYS = {"check_in_progress", "check_id", "check_kind", "check_attempt",
+              "check_started_at", "check_deadline_at"}
+
+
+def _assert_nothing_reveals_a_check(message):
+    """No check message type and no check field anywhere in a message."""
+    assert not str(message.get("type", "")).startswith("check_"), message
+
+    def walk(value):
+        if isinstance(value, dict):
+            assert not CHECK_KEYS & set(value), value
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(message)
+
+
+def test_a_check_start_is_mirrored_on_the_member_and_sent_to_nobody(monkeypatch, caplog):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     room_id, a, _b, socket_b = _room_of_two()
     socket_a = _Socket()
     rooms.get_room(room_id)["members"]["member-a"]["ws"] = socket_a
 
     challenge = main._issue_live_challenge(a)
-    _sync(a)
+    with caplog.at_level("INFO", logger="deepshield"):
+        _sync(a)
 
     member_a = rooms.get_room(room_id)["members"]["member-a"]
     assert member_a["check_in_progress"] is True
@@ -87,25 +109,25 @@ def test_a_check_start_is_mirrored_on_the_member_and_sent_to_the_others_only(mon
     assert member_a["check_deadline_at"] == pytest.approx(
         a["challenge_started_at"] + main.CHALLENGE_TIMEOUT_SECONDS
     )
-    (started,) = socket_b.sent
-    assert started == {
-        "type": "check_started", "member_id": "member-a",
-        "check_id": challenge["check_id"], "kind": "liveness", "attempt": 1,
-        "started_at": a["challenge_started_at"],
-        "deadline_at": member_a["check_deadline_at"],
-    }
-    assert "prompt" not in started  # the prompt is never shared
-    assert socket_a.sent == []       # the checked participant has the challenge
+    assert socket_b.sent == [] and socket_a.sent == []
+    assert any(
+        "CHECK_STARTED" in r.getMessage() and challenge["check_id"] in r.getMessage()
+        for r in caplog.records
+    )
+    assert not hasattr(main, "check_started_message")
+    assert not hasattr(main, "check_ended_message")
 
 
-def test_sync_is_idempotent(monkeypatch):
+def test_sync_is_idempotent(monkeypatch, caplog):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     _room_id, a, _b, socket_b = _room_of_two()
     main._issue_live_challenge(a)
-    _sync(a)
-    _sync(a)
-    _sync(a)
-    assert _types(socket_b) == ["check_started"]
+    with caplog.at_level("INFO", logger="deepshield"):
+        _sync(a)
+        _sync(a)
+        _sync(a)
+    assert socket_b.sent == []
+    assert sum("CHECK_STARTED" in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize("status, timed_out, outcome", [
@@ -115,7 +137,9 @@ def test_sync_is_idempotent(monkeypatch):
     ("failed", True, "timed_out"),
     ("passed", True, "passed"),  # passed before the deadline, finished late
 ])
-def test_occlusion_outcomes_reach_the_room(monkeypatch, status, timed_out, outcome):
+def test_occlusion_outcomes_end_the_check_without_telling_the_room(
+    monkeypatch, caplog, status, timed_out, outcome,
+):
     class Evaluator:
         def __init__(self, *_args, **_kwargs):
             pass
@@ -128,31 +152,33 @@ def test_occlusion_outcomes_reach_the_room(monkeypatch, status, timed_out, outco
     room_id, a, _b, socket_b = _room_of_two()
     challenge = main._issue_live_challenge(a)
     a["check"]["attempt"] = main.CHECK_MAX_ATTEMPTS  # the outcome is final
-    _sync(a)
-    result = main._finish_occlusion_challenge(a, timed_out=timed_out)
-    assert result["final"] is True
-    _sync(a)
+    with caplog.at_level("INFO", logger="deepshield"):
+        _sync(a)
+        assert rooms.get_room(room_id)["members"]["member-a"]["check_kind"] == "occlusion"
+        result = main._finish_occlusion_challenge(a, timed_out=timed_out)
+        assert result["final"] is True
+        _sync(a)
 
-    started, ended = socket_b.sent
-    assert started["kind"] == "occlusion"
-    assert started["check_id"] == challenge["check_id"] != challenge["challenge_id"]
-    assert ended == {
-        "type": "check_ended", "member_id": "member-a",
-        "check_id": challenge["check_id"], "kind": "occlusion", "outcome": outcome,
-    }
+    assert socket_b.sent == []
     assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is False
+    ended = [r.getMessage() for r in caplog.records if "CHECK_ENDED" in r.getMessage()]
+    assert len(ended) == 1
+    assert f"check={challenge['check_id']} kind=occlusion outcome={outcome}" in ended[0]
 
 
-def test_an_expired_facial_check_ends_as_timed_out(monkeypatch):
+def test_an_expired_facial_check_ends_as_timed_out(monkeypatch, caplog):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
-    _room_id, a, _b, socket_b = _room_of_two()
+    room_id, a, _b, socket_b = _room_of_two()
     main._issue_live_challenge(a)
     a["check"]["attempt"] = main.CHECK_MAX_ATTEMPTS
     _sync(a)
     a["challenge_started_at"] -= main.CHALLENGE_TIMEOUT_SECONDS + 1
     assert main._expire_stale_challenge(a) == "timed_out"
-    _sync(a)
-    assert socket_b.sent[-1]["outcome"] == "timed_out"
+    with caplog.at_level("INFO", logger="deepshield"):
+        _sync(a)
+    assert socket_b.sent == []
+    assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is False
+    assert any("outcome=timed_out" in r.getMessage() for r in caplog.records)
 
 
 def test_a_failed_first_attempt_keeps_the_check_and_restarts_it_as_attempt_two(monkeypatch):
@@ -163,7 +189,8 @@ def test_a_failed_first_attempt_keeps_the_check_and_restarts_it_as_attempt_two(m
     result = main._finish_occlusion_challenge(a)  # no frames: insufficient
     assert (result["final"], result["attempt"]) == (False, 1)
     _sync(a)
-    assert _types(socket_b) == ["check_started"]  # still in progress
+    member = rooms.get_room(room_id)["members"]["member-a"]
+    assert member["check_in_progress"] is True     # still in progress
     assert main._challenge_due(a) is True          # attempt 2 at once
 
     second = main._issue_live_challenge(a)
@@ -173,20 +200,16 @@ def test_a_failed_first_attempt_keeps_the_check_and_restarts_it_as_attempt_two(m
     # Another action and other words: never the other eye.
     assert main.OCCLUSION_ACTION_GROUPS[second["prompt"]] != "eye"
     assert second["instruction"] != first["instruction"]
-    restarted = socket_b.sent[-1]
-    assert (restarted["type"], restarted["check_id"], restarted["attempt"]) == (
-        "check_started", first["check_id"], 2,
-    )
-    member = rooms.get_room(room_id)["members"]["member-a"]
-    assert member["check_attempt"] == 2
+    assert (member["check_id"], member["check_attempt"]) == (first["check_id"], 2)
     assert member["check_deadline_at"] == pytest.approx(
         a["occlusion_challenge"]["started_at"] + main.CHALLENGE_TIMEOUT_SECONDS
     )
+    assert socket_b.sent == []
     # Nothing was recorded for the first attempt.
     assert a["trust_evidence"]["liveness_outcomes"] == [1.0]
 
 
-def test_leaving_mid_check_cancels_it_and_tells_the_room(monkeypatch):
+def test_leaving_mid_check_cancels_it_silently(monkeypatch):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     room_id, a, _b, socket_b = _room_of_two()
     main.CALL_TOKENS["token-a"] = a
@@ -198,22 +221,22 @@ def test_leaving_mid_check_cancels_it_and_tells_the_room(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert _types(socket_b) == ["check_started", "check_ended"]
-    assert socket_b.sent[-1]["outcome"] == "cancelled"
+    for message in socket_b.sent:
+        _assert_nothing_reveals_a_check(message)
     assert a["challenge_prompt"] is None
 
 
-def test_room_snapshot_shows_the_running_check(monkeypatch):
+def test_room_snapshot_does_not_reveal_a_running_check(monkeypatch):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     room_id, a, _b, _socket_b = _room_of_two()
-    challenge = main._issue_live_challenge(a)
+    main._issue_live_challenge(a)
     _sync(a)
-    entry = next(m for m in rooms.snapshot(room_id) if m["member_id"] == "member-a")
-    assert entry["check_in_progress"] is True
-    assert entry["check_id"] == challenge["check_id"]
+    assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is True
+    for entry in rooms.snapshot(room_id):
+        assert not CHECK_KEYS & set(entry)
 
 
-def test_the_monitor_socket_tells_the_room_when_a_check_starts_and_ends(monkeypatch):
+def test_the_monitor_socket_never_tells_the_room_about_a_check(monkeypatch):
     monkeypatch.setenv("DEBUG_METRICS", "1")
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     room_id, a, b, socket_b = _room_of_two()
@@ -230,28 +253,13 @@ def test_the_monitor_socket_tells_the_room_when_a_check_starts_and_ends(monkeypa
                 challenge = message
                 break
         assert challenge is not None and challenge["check_id"]
+        assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is True
         ws.send_json({"type": "challenge_response", "passed": True})
         assert ws.receive_json()["liveness_status"] == "passed"
 
-    checks = [m for m in socket_b.sent if m["type"].startswith("check_")]
-    assert [(m["type"], m["check_id"]) for m in checks] == [
-        ("check_started", challenge["check_id"]),
-        ("check_ended", challenge["check_id"]),
-    ]
-    assert checks[-1]["outcome"] == "passed"
+    for message in socket_b.sent:
+        _assert_nothing_reveals_a_check(message)
     assert rooms.get_room(room_id)["members"]["member-a"]["check_in_progress"] is False
-
-
-def test_documented_check_messages_match_the_builders():
-    started = main.check_started_message(
-        "m", {"check_id": "c", "kind": "liveness", "started_at": 1.0, "deadline_at": 21.0},
-    )
-    ended = main.check_ended_message("m", "c", "liveness", "nonsense")
-    assert set(started) == {
-        "type", "member_id", "check_id", "kind", "attempt", "started_at", "deadline_at",
-    }
-    assert set(ended) == {"type", "member_id", "check_id", "kind", "outcome"}
-    assert ended["outcome"] == "cancelled"  # unknown outcomes never leak
 
 
 # ── LiveKit monitor: hold, deadline cap, frame skip ────────────────────────
@@ -289,18 +297,18 @@ def test_the_last_result_is_held_while_a_check_runs_then_released():
         # Evidence changes mid-check (the face drifted): the result holds.
         member["trust_evidence"]["face_distance"] = 0.59
         held = pipeline.verification()
-        assert held["check_in_progress"] is True
+        assert held["check_in_progress"] is True        # server-side only
         assert held["score"] == before["score"] and held["status"] == before["status"]
         summary = pipeline.summary()
-        assert summary["check_in_progress"] is True
-        assert summary["trust_dashboard"]["check_in_progress"] is True
+        # What the room receives shows the held result and nothing else.
+        _assert_nothing_reveals_a_check(summary)
         assert summary["trust_dashboard"]["badge"] == fusion.badge_for(before)
 
         rooms.end_check(member)
         after = pipeline.verification()
         assert "check_in_progress" not in after
         assert after["score"] < before["score"]
-        assert pipeline.summary()["trust_dashboard"]["check_in_progress"] is False
+        _assert_nothing_reveals_a_check(pipeline.summary())
         await service.close()
 
     asyncio.run(run())
@@ -411,7 +419,9 @@ def test_frames_are_not_analysed_while_a_check_runs(monkeypatch):
         for _ in range(20):
             await asyncio.sleep(0)
         assert analysed == [] and sampled == []
-        assert published and published[-1]["check_in_progress"] is True
+        assert published
+        for event in published:
+            _assert_nothing_reveals_a_check(event)
         assert pipeline.video_track_status == "subscribed"
         await pipeline.stop_track()
         await service.close()
@@ -419,20 +429,13 @@ def test_frames_are_not_analysed_while_a_check_runs(monkeypatch):
     asyncio.run(run())
 
 
-def test_sanitized_events_carry_only_a_boolean_check_flag():
+def test_sanitized_events_drop_any_check_flag():
     room_id = _room_with_members(("member-a", "Alice"))
     event = monitoring._empty_summary(room_id, "member-a")
-    assert event["check_in_progress"] is False
-    event["check_in_progress"] = "yes"
-    event["trust_dashboard"]["check_in_progress"] = 1
-    clean = monitoring._sanitize_summary(event, room_id, "member-a")
-    assert clean["check_in_progress"] is False
-    assert clean["trust_dashboard"]["check_in_progress"] is False
+    _assert_nothing_reveals_a_check(event)
     event["check_in_progress"] = True
     event["trust_dashboard"]["check_in_progress"] = True
-    clean = monitoring._sanitize_summary(event, room_id, "member-a")
-    assert clean["check_in_progress"] is True
-    assert clean["trust_dashboard"]["check_in_progress"] is True
+    _assert_nothing_reveals_a_check(monitoring._sanitize_summary(event, room_id, "member-a"))
 
 
 # ── retry prompt rules (step 4) ─────────────────────────────────────────────

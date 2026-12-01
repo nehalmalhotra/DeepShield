@@ -580,12 +580,6 @@ export default function CallRoomPage() {
           if (msg.final !== false) freezeRef.current?.end("result");
           break;
 
-        case "check_started":
-        case "check_ended":
-          // Another participant's check (their video is held meanwhile).
-          // Not shown yet; the Trust Dashboard entry carries check_in_progress.
-          break;
-
         case "error":
           console.warn("[call] server error message:", msg.detail);
           setNotice(`Server: ${msg.detail || "unknown error"}`);

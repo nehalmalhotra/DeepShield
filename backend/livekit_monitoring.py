@@ -215,7 +215,6 @@ def _empty_summary(
         "visual_deepfake_detection": deepfake_summary,
         "last_processed_frame_at": None,
         "last_valid_observation_at": None,
-        "check_in_progress": False,
         "verification_result": verification_fusion.public_result(fused),
         "trust_dashboard": verification_fusion.public_dashboard(
             fused, verification_fusion.badge_for(fused)
@@ -412,7 +411,6 @@ def _sanitize_summary(event, room_id, identity):
         "last_valid_observation_at": safe_timestamp(
             event.get("last_valid_observation_at")
         ),
-        "check_in_progress": event.get("check_in_progress") is True,
         "verification_result": {
             "status": safe_status(
                 verification.get("status"),
@@ -470,7 +468,6 @@ def _sanitize_trust_dashboard(dashboard, safe_unit, safe_timestamp):
             else verification_fusion.REASON_INSUFFICIENT_SIGNALS
         ),
         "signals": clean,
-        "check_in_progress": dashboard.get("check_in_progress") is True,
         "updated_at": safe_timestamp(dashboard.get("updated_at")),
     }
 
@@ -889,7 +886,6 @@ class ParticipantPipeline:
         result["last_processed_frame_at"] = self.latest_frame_at
         result["last_valid_observation_at"] = self.last_valid_observation_at
         fused = self.verification()
-        result["check_in_progress"] = bool(fused.get("check_in_progress"))
         result["verification_result"] = verification_fusion.public_result(fused)
         result["trust_dashboard"] = self.trust_dashboard(fused)
         if verification_fusion.debug_enabled():
@@ -908,7 +904,6 @@ class ParticipantPipeline:
         if (
             previous is not None
             and previous["badge"] == badge
-            and previous.get("check_in_progress") == bool(fused.get("check_in_progress"))
             and now - self.last_dashboard_monotonic
             < TRUST_DASHBOARD_MIN_INTERVAL_SECONDS
         ):

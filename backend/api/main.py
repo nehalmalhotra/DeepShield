@@ -4353,10 +4353,12 @@ def _cancel_check(call_session):
 # facial `challenge` or an `occlusion_challenge` (one kind per check). It
 # lives in call_session["check"] from the first attempt's issue until the
 # final outcome; _sync_check_state() mirrors it onto the room member
-# (rooms.start_check / end_check), where the LiveKit monitor reads it, and
-# tells the OTHER members with check_started / check_ended. The participant
-# being checked has the challenge messages (which carry check_id and
-# attempt) and the results. The prompt is never shared.
+# (rooms.start_check / end_check), where the LiveKit monitor reads it.
+# Nothing about a check is sent to the other members: they see only the held
+# video frame, like a brief network stall (no check_started / check_ended
+# messages, no check fields in room_snapshot or monitoring entries). The
+# participant being checked has the challenge messages (which carry check_id
+# and attempt) and the results. The prompt is never shared.
 CHECK_KIND_LIVENESS = "liveness"
 CHECK_KIND_OCCLUSION = "occlusion"
 CHECK_OUTCOMES = ("passed", "failed", "insufficient", "timed_out", "cancelled")
@@ -4375,28 +4377,6 @@ def _active_check(call_session):
         "attempt": check["attempt"],
         "started_at": check["started_at"],
         "deadline_at": check["deadline_at"],
-    }
-
-
-def check_started_message(member_id, check):
-    return {
-        "type": "check_started",
-        "member_id": member_id,
-        "check_id": check["check_id"],
-        "kind": check["kind"],
-        "attempt": check.get("attempt", 1),
-        "started_at": check["started_at"],
-        "deadline_at": check["deadline_at"],
-    }
-
-
-def check_ended_message(member_id, check_id, kind, outcome):
-    return {
-        "type": "check_ended",
-        "member_id": member_id,
-        "check_id": check_id,
-        "kind": kind,
-        "outcome": outcome if outcome in CHECK_OUTCOMES else "cancelled",
     }
 
 
@@ -4439,8 +4419,9 @@ def _resolve_check_attempt(call_session, outcome):
 
 
 async def _sync_check_state(call_session):
-    """Mirror the call session's check onto its room member and tell the
-    rest of the room about a start, a second attempt or an end. Idempotent."""
+    """Mirror the call session's check onto its room member (server-side
+    only: nothing is sent to the rest of the room) and log a start, a
+    second attempt or an end. Idempotent."""
     room_id, room, member = _own_member(call_session)
     if member is None:
         return
@@ -4452,22 +4433,24 @@ async def _sync_check_state(call_session):
         and member.get("check_attempt") == active["attempt"]
     ):
         return
-    messages = []
     if current is not None and (active is None or current != active["check_id"]):
         ended = rooms.end_check(member)
         outcome_id, outcome = call_session.get("last_check_outcome") or (None, None)
-        messages.append(check_ended_message(
-            member["member_id"], current, ended["check_kind"],
-            outcome if outcome_id == current else "cancelled",
-        ))
+        outcome = outcome if outcome_id == current and outcome in CHECK_OUTCOMES else "cancelled"
+        logger.info(
+            "CHECK_ENDED room=%s member=%s check=%s kind=%s outcome=%s",
+            room_id, member["member_id"], current, ended["check_kind"], outcome,
+        )
     if active is not None:
         rooms.start_check(
             member, active["check_id"], active["kind"],
             active["started_at"], active["deadline_at"], attempt=active["attempt"],
         )
-        messages.append(check_started_message(member["member_id"], active))
-    for message in messages:
-        await rooms.broadcast(room_id, message, exclude_member_id=member["member_id"])
+        logger.info(
+            "CHECK_STARTED room=%s member=%s check=%s kind=%s attempt=%d",
+            room_id, member["member_id"], active["check_id"], active["kind"],
+            active["attempt"],
+        )
     # The monitor holds or releases this participant's result at once.
     await _refresh_trust_dashboard(call_session)
 

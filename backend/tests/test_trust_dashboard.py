@@ -223,9 +223,8 @@ def test_public_dashboard_shape_and_rounding():
     dashboard = fusion.public_dashboard(fused, fusion.badge_for(fused), "2026-11-29T12:00:00+00:00")
 
     assert set(dashboard) == {
-        "overall", "badge", "label", "reason", "signals", "check_in_progress", "updated_at",
+        "overall", "badge", "label", "reason", "signals", "updated_at",
     }
-    assert dashboard["check_in_progress"] is False
     assert dashboard["badge"] == "green" and dashboard["label"] == "Verified"
     assert dashboard["overall"] == round(fused["score"], 2)
     assert set(dashboard["signals"]) == {"face_match", "behavioral", "deepfake", "liveness"}

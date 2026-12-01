@@ -102,7 +102,7 @@ def test_documented_message_types_are_the_ones_implemented():
     for message_type in (
         "status", "challenge", "occlusion_challenge", "occlusion_progress",
         "occlusion_result", "error", "room_snapshot", "member_update",
-        "monitoring_snapshot", "monitoring_update", "check_started", "check_ended",
+        "monitoring_snapshot", "monitoring_update",
     ):
         assert re.search(rf"^### `{message_type}`$", text, re.MULTILINE), message_type
 
@@ -182,24 +182,18 @@ def test_trust_dashboard_contract_is_documented():
 
 
 def test_check_in_progress_contract_is_documented():
-    """check_started / check_ended fields, outcomes and the hold rules."""
+    """Checks are invisible to the other members; the hold rules stand."""
     text = _doc_text()
-
-    started = main.check_started_message(
-        "m", {"check_id": "c", "kind": "liveness", "started_at": 1.0, "deadline_at": 2.0},
-    )
-    ended = main.check_ended_message("m", "c", "liveness", "passed")
-    for field in set(started) | set(ended):
-        assert f"| `{field}` |" in text, field
+    for message_type in ("check_started", "check_ended"):
+        assert f"### `{message_type}`" not in text, message_type
     for outcome in main.CHECK_OUTCOMES:
         assert f'`"{outcome}"`' in text, outcome
     for kind in (main.CHECK_KIND_LIVENESS, main.CHECK_KIND_OCCLUSION):
         assert f'`"{kind}"`' in text, kind
     assert "### Checks in progress" in text
     assert "skips their frames" in text
-    for field in ("check_in_progress", "check_id", "check_deadline_at"):
-        assert f"| `members[].{field}` |" in text, field
-    assert "| `check_in_progress` | boolean |" in text
+    assert "Nothing reveals the check to the other members" in text
+    assert "check_in_progress" not in text
     # The checked participant gets the id in its own challenge messages.
     assert "check_id" in main.challenge_message("blink_smile", check_id="c")
     assert "check_id" in main.occlusion_challenge_message({

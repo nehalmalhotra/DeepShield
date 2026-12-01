@@ -183,11 +183,6 @@ def snapshot(room_id):
             "gaze_verification_status": member["gaze_verification_status"],
             "state": state,
             "last_seen": member["last_seen"],
-            "check_in_progress": check_active(member, now),
-            "check_id": member.get("check_id") if check_active(member, now) else None,
-            "check_deadline_at": (
-                member.get("check_deadline_at") if check_active(member, now) else None
-            ),
         })
     room["last_activity"] = now
     return result
