@@ -757,21 +757,48 @@ def process_livekit_video_frame(
     }
 
 
-def _face_distance_to_template(frame, landmarks, enrolled_encoding):
-    """Distance from the enrolled template to the one frontal face in a
-    quality-approved frame, or None when the frame is not usable. Runs off
-    the event loop; the encoder itself runs in the dlib worker process."""
-    if frame is None or not landmarks or not cv_engine.is_identity_frontal(landmarks):
-        return None
+def _face_recheck_sample(frame, landmarks, enrolled_encoding):
+    """(distance or None, status, detail) for one in-call face re-check
+    frame. status: "measured", "no_frame", "not_frontal", "no_box",
+    "encoding_failed" or "invalid_distance"; detail has the frame and
+    face-box size (pixels) and the yaw/pitch proxies, for FACE_RECHECK.
+    Runs off the event loop; the encoder runs in the dlib worker process."""
+    detail = {"frame": None, "box": None, "yaw": None, "pitch": None}
+    if frame is None or not landmarks:
+        return None, "no_frame", detail
+    detail["frame"] = (int(frame.shape[1]), int(frame.shape[0]))
+    pose = cv_engine.head_pose_proxies(landmarks)
+    if pose is not None:
+        detail["yaw"], detail["pitch"] = pose
+    if not cv_engine.is_identity_frontal(landmarks):
+        return None, "not_frontal", detail
     box = cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
     if box is None:
-        return None
+        return None, "no_box", detail
+    top, right, bottom, left = box
+    detail["box"] = (right - left, bottom - top)
     try:
         encoding = validate_face_encoding(FACE_ENCODER(frame, box))
     except FaceEncodingError:
-        return None
+        return None, "encoding_failed", detail
     distance = _finite(sessions.l2_distance(enrolled_encoding, encoding))
-    return distance if distance is not None and distance >= 0 else None
+    if distance is None or distance < 0:
+        return None, "invalid_distance", detail
+    return distance, "measured", detail
+
+
+def _face_distance_to_template(frame, landmarks, enrolled_encoding):
+    """Distance from the enrolled template to the one frontal face in a
+    quality-approved frame, or None when the frame is not usable."""
+    return _face_recheck_sample(frame, landmarks, enrolled_encoding)[0]
+
+
+def _log_size(size):
+    return "N/A" if not size else f"{size[0]}x{size[1]}"
+
+
+def _log_value(value, digits=4):
+    return "N/A" if value is None else f"{value:.{digits}f}"
 
 
 def _record_rejected_frame(
@@ -974,8 +1001,8 @@ class ParticipantPipeline:
             return
         _face_recheck_in_flight = True
         try:
-            distance = await asyncio.to_thread(
-                _face_distance_to_template, frame, landmarks, self.enrolled_encoding
+            distance, status, detail = await asyncio.to_thread(
+                _face_recheck_sample, frame, landmarks, self.enrolled_encoding
             )
         except Exception:
             logger.exception(
@@ -986,6 +1013,18 @@ class ParticipantPipeline:
             return
         finally:
             _face_recheck_in_flight = False
+        # One line per sample, measured or not: distance, threshold, the
+        # dashboard's face-match score, frame / face size and pose.
+        threshold = evidence.get("face_threshold")
+        score = verification_fusion.face_match_score(distance, threshold)
+        logger.info(
+            "FACE_RECHECK room=%s participant=%s status=%s distance=%s "
+            "threshold=%s face_match_score=%s frame=%s face_box=%s yaw=%s pitch=%s",
+            self.room_id, self.identity, status, _log_value(distance),
+            _log_value(threshold, 2), _log_value(score, 2),
+            _log_size(detail["frame"]), _log_size(detail["box"]),
+            _log_value(detail["yaw"], 3), _log_value(detail["pitch"], 3),
+        )
         if distance is None:
             return
         evidence["face_distance"] = distance
@@ -1224,6 +1263,7 @@ class ParticipantPipeline:
             format=rtc.VideoBufferType.RGB24,
         )
         self.room_monitor.streams.add(stream)
+        received_size = None
         try:
             while self.track_sid == track.sid:
                 try:
@@ -1242,6 +1282,20 @@ class ParticipantPipeline:
                     }
                     await self.room_monitor.service.publish(self.summary())
                     continue
+                size = (
+                    getattr(frame_event.frame, "width", None),
+                    getattr(frame_event.frame, "height", None),
+                )
+                if all(isinstance(v, int) for v in size) and size != received_size:
+                    # The resolution LiveKit delivers (before any downscale
+                    # for analysis): on the first frame and on every change.
+                    logger.info(
+                        "TRACK_RESOLUTION room=%s participant=%s track=%s "
+                        "width=%d height=%d previous=%s",
+                        self.room_id, self.identity, track.sid, size[0], size[1],
+                        _log_size(received_size),
+                    )
+                    received_size = size
                 stale_timestamp = (
                     self.last_media_timestamp_us is not None
                     and frame_event.timestamp_us <= self.last_media_timestamp_us
