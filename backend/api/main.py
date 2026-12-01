@@ -718,8 +718,10 @@ class GazeVerifyRequest(BaseModel):
     timestamps: List[float] = Field(
         default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
     )
-    # When the target dot appeared, on the same clock as `timestamps`. Frames
-    # before it (the client's centre fixation dot) are the gaze baseline.
+    # When the target dot appeared, on the same clock as `timestamps` (the
+    # client's Date.now() ms). Required: frames before it (the client's centre
+    # fixation dot) are the gaze baseline. Ordering and plausibility are
+    # checked, and every rejection logged, by gaze_timing_rejection().
     target_shown_at: Optional[float] = None
 
     @model_validator(mode="after")
@@ -728,16 +730,7 @@ class GazeVerifyRequest(BaseModel):
             raise ValueError("frame_timestamp_length_mismatch")
         if any(not math.isfinite(timestamp) for timestamp in self.timestamps):
             raise ValueError("invalid_frame_timestamp")
-        if any(
-            later <= earlier
-            for earlier, later in zip(self.timestamps, self.timestamps[1:])
-        ):
-            raise ValueError("non_monotonic_frame_timestamps")
-        if self.target_shown_at is not None and (
-            not math.isfinite(self.target_shown_at)
-            or not self.timestamps
-            or not self.timestamps[0] <= self.target_shown_at <= self.timestamps[-1]
-        ):
+        if self.target_shown_at is not None and not math.isfinite(self.target_shown_at):
             raise ValueError("invalid_target_shown_at")
         return self
 
@@ -3145,6 +3138,75 @@ def _do_gaze_reveal(session_id, index, phone):
     return sessions.reveal_gaze(session_id, index)
 
 
+# Gaze capture timing (client Date.now() ms against server time.time() ms).
+# Client and server clocks differ by GAZE_CLOCK_SKEW_MS at most; the last
+# frame reaches the server within GAZE_MAX_UPLOAD_DELAY_MS of its capture;
+# one capture spans at most GAZE_MAX_CAPTURE_MS (the client's is ~2.5 s).
+GAZE_CLOCK_SKEW_MS = float(os.getenv("GAZE_CLOCK_SKEW_MS", "3000"))
+GAZE_MAX_UPLOAD_DELAY_MS = float(os.getenv("GAZE_MAX_UPLOAD_DELAY_MS", "15000"))
+GAZE_MAX_CAPTURE_MS = float(os.getenv("GAZE_MAX_CAPTURE_MS", "10000"))
+GAZE_TIMING_REJECTED = "invalid_timing"
+
+
+def gaze_timing_rejection(timestamps, target_shown_at, revealed_at_ms, now_ms,
+                          frame_count, skew_ms=None):
+    """None when a gaze capture's timing is plausible, else the reason.
+
+    The target must have appeared after the server revealed it and not in
+    the future; frame timestamps must be one per frame, strictly
+    increasing, straddle target_shown_at, start after the reveal, and end
+    recently (consistent with the upload time). Each comparison between the
+    client and server clocks allows skew_ms (GAZE_CLOCK_SKEW_MS)."""
+    skew = GAZE_CLOCK_SKEW_MS if skew_ms is None else skew_ms
+    timestamps = list(timestamps or ())
+    if target_shown_at is None:
+        return "missing_target_shown_at"
+    if not timestamps or len(timestamps) != frame_count:
+        return "missing_frame_timestamps"
+    if any(later <= earlier for earlier, later in zip(timestamps, timestamps[1:])):
+        return "non_monotonic_frame_timestamps"
+    if not timestamps[0] <= target_shown_at <= timestamps[-1]:
+        return "target_shown_outside_capture"
+    if revealed_at_ms is None:
+        return "target_never_revealed"
+    if target_shown_at < revealed_at_ms - skew:
+        return "target_shown_before_reveal"
+    if timestamps[0] < revealed_at_ms - skew:
+        return "capture_started_before_reveal"
+    if target_shown_at > now_ms + skew or timestamps[-1] > now_ms + skew:
+        return "timestamp_in_future"
+    if now_ms - timestamps[-1] > GAZE_MAX_UPLOAD_DELAY_MS + skew:
+        return "stale_upload"
+    if timestamps[-1] - timestamps[0] > GAZE_MAX_CAPTURE_MS:
+        return "capture_too_long"
+    return None
+
+
+def _log_gaze_timing(session_id, index, attempt, reason, timestamps, target_shown_at,
+                     revealed_at_ms, now_ms):
+    """One GAZE_TIMING line per evaluated verify: the clock offsets behind
+    the decision, so GAZE_CLOCK_SKEW_MS can be tuned from real logs."""
+    timestamps = list(timestamps or ())
+
+    def offset(later, earlier):
+        if later is None or earlier is None:
+            return "N/A"
+        return f"{later - earlier:.0f}"
+
+    sessions.GAZE_LOGGER.info(
+        "GAZE_TIMING session=%s index=%d attempt=%s result=%s reason=%s frames=%d "
+        "shown_after_reveal_ms=%s capture_start_after_reveal_ms=%s "
+        "upload_lag_ms=%s capture_ms=%s skew_ms=%.0f",
+        sessions.gaze_session_tag(session_id), index, attempt,
+        "REJECTED" if reason else "OK", reason or "-", len(timestamps),
+        offset(target_shown_at, revealed_at_ms),
+        offset(timestamps[0] if timestamps else None, revealed_at_ms),
+        offset(now_ms, timestamps[-1] if timestamps else None),
+        offset(timestamps[-1] if timestamps else None, timestamps[0] if timestamps else None),
+        GAZE_CLOCK_SKEW_MS,
+    )
+
+
 def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_at=None):
     """Runs `def` (threadpool) — decodes frames and runs the real gaze CV
     (cv_engine.estimate_gaze / check_gaze_at_target), never `async def`."""
@@ -3218,6 +3280,23 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
             target=(target_x, target_y),
         )
 
+    # Timing before any CV: a capture without a plausible target time, or
+    # one that doesn't fit the server's reveal and the upload, is a failed
+    # attempt (the reason is logged; the client sees invalid_timing).
+    now_ms = time.time() * 1000
+    revealed_at_ms = (session.get("gaze_revealed_at") or [None] * (index + 1))[index]
+    timing_reason = gaze_timing_rejection(
+        timestamps, target_shown_at, revealed_at_ms, now_ms, len(frames),
+    )
+    _log_gaze_timing(session_id, index, attempt, timing_reason, timestamps,
+                     target_shown_at, revealed_at_ms, now_ms)
+    if timing_reason is not None:
+        return _finish_gaze_attempt(
+            session_id, session, index, attempt, False, GAZE_TIMING_REJECTED,
+            len(frames), target=(target_x, target_y),
+            gaze_detail={"reason": timing_reason},
+        )
+
     landmarks_sequence = []
     decoded_frames = []
     face_counts = []
@@ -3266,14 +3345,12 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
     decoded_count = len(decoded_frames)
     height, width = decoded_frames[0].shape[:2]
 
-    # A timed capture (the client's fixation dot, then the target) is judged
-    # against the frames before the target appeared; an older client's
-    # capture against its first frames.
-    timed = target_shown_at is not None and len(timestamps) == len(frames)
+    # The capture is timed (checked above): judged against the frames from
+    # before the target appeared (the client's fixation dot).
     gaze_detail = cv_engine.gaze_check_detail(
         landmarks_sequence, target_x, target_y,
-        timestamps=list(timestamps) if timed else None,
-        target_shown_at=target_shown_at if timed else None,
+        timestamps=list(timestamps),
+        target_shown_at=target_shown_at,
         frame_aspect=width / height,
     )
     gaze_passed = gaze_detail["passed"]

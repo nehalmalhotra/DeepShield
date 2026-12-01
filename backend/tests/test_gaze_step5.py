@@ -20,7 +20,7 @@ import cv_engine
 import gaze_config
 import sessions
 import api.main as main
-from tests.test_gaze_join_identity import gaze_env  # noqa: F401 (fixture)
+from tests.test_gaze_join_identity import gaze_env, timed_capture  # noqa: F401 (fixture)
 
 ASPECT = 4.0 / 3.0
 
@@ -438,29 +438,132 @@ def test_the_verify_route_passes_timing_and_frame_aspect(gaze_env, monkeypatch):
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone, dot_count=2)
     driver.reveal(phone, session_id, 0)
+    timestamps, shown = timed_capture(session_id, 0, 6)
     response = driver.client.post(
         "/enroll/gaze-verify", headers=driver.headers(phone),
         json={"session_id": session_id, "index": 0, "frames": ["A"] * 6,
-              "timestamps": [100.0 * i for i in range(6)], "target_shown_at": 250.0},
+              "timestamps": timestamps, "target_shown_at": shown},
     )
     assert response.status_code == 200, response.json()
+    assert response.json()["ok"] is True
     assert seen["frames"] == 6
-    assert seen["timestamps"] == [100.0 * i for i in range(6)]
-    assert seen["target_shown_at"] == 250.0
+    assert seen["timestamps"] == timestamps
+    assert seen["target_shown_at"] == shown
     assert seen["frame_aspect"] == pytest.approx(1.0)  # the fixture's frames are square
 
 
-def test_target_shown_at_must_lie_inside_the_capture(gaze_env):  # noqa: F811
+def _timed_verify(driver, phone, session_id, timestamps, shown, frames=None):
+    frames = len(timestamps) if frames is None else frames
+    body = {"session_id": session_id, "index": 0, "frames": ["A"] * frames,
+            "timestamps": timestamps}
+    if shown is not None:
+        body["target_shown_at"] = shown
+    return driver.client.post(
+        "/enroll/gaze-verify", headers=driver.headers(phone), json=body,
+    )
+
+
+def _shift(timestamps, shown, by):
+    return [t + by for t in timestamps], shown + by
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("missing", "missing_target_shown_at"),
+    ("no_timestamps", "missing_frame_timestamps"),
+    ("non_monotonic", "non_monotonic_frame_timestamps"),
+    ("outside", "target_shown_outside_capture"),
+    ("before_reveal", "target_shown_before_reveal"),
+    ("future", "timestamp_in_future"),
+    ("capture_before_reveal", "capture_started_before_reveal"),
+])
+def test_implausible_timing_fails_the_attempt_and_logs_why(
+    gaze_env, caplog, case, reason,  # noqa: F811
+):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone, dot_count=2)
     driver.reveal(phone, session_id, 0)
-    response = driver.client.post(
-        "/enroll/gaze-verify", headers=driver.headers(phone),
-        json={"session_id": session_id, "index": 0, "frames": ["A"] * 3,
-              "timestamps": [0.0, 100.0, 200.0], "target_shown_at": 900.0},
-    )
-    assert response.status_code == 422
+    timestamps, shown = timed_capture(session_id, 0, 6)
+    skew = main.GAZE_CLOCK_SKEW_MS
+    frames = None
+    if case == "missing":
+        shown = None
+    elif case == "no_timestamps":
+        timestamps, frames = [], 6
+    elif case == "non_monotonic":
+        timestamps[3] = timestamps[2]
+    elif case == "outside":
+        shown = timestamps[-1] + 1
+    elif case == "before_reveal":
+        shown = timestamps[0] - skew - 1000      # still inside the capture
+        timestamps[0] = shown - 1
+    elif case == "future":
+        timestamps, shown = _shift(timestamps, shown, skew + 60_000)
+    elif case == "capture_before_reveal":
+        timestamps[0] = timestamps[1] - skew - 60_000    # a frame from long before
+
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        response = _timed_verify(driver, phone, session_id, timestamps, shown, frames)
+
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    assert (body["ok"], body["detail"]) == (False, "invalid_timing")
+    assert body["attempt"] == 1                       # a failed, counted attempt
+    session = sessions.SESSIONS[session_id]
+    assert session["gaze_results"][0] is False
+    messages = [r.getMessage() for r in caplog.records]
+    timing = [m for m in messages if m.startswith("GAZE_TIMING")]
+    assert len(timing) == 1 and f"result=REJECTED reason={reason} " in timing[0]
+    attempt = [m for m in messages if m.startswith("GAZE_ATTEMPT")]
+    assert f"detail=invalid_timing target=" in attempt[0]
+    assert f"gaze_reason={reason} " in attempt[0]
+
+
+def test_an_upload_long_after_its_capture_is_stale(gaze_env, caplog):  # noqa: F811
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.reveal(phone, session_id, 0)
+    # Reveal and capture both happened long ago; only the upload is now.
+    earlier = main.GAZE_MAX_UPLOAD_DELAY_MS + main.GAZE_CLOCK_SKEW_MS + 1000
+    sessions.SESSIONS[session_id]["gaze_revealed_at"][0] -= earlier
+    timestamps, shown = timed_capture(session_id, 0, 6)
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        body = _timed_verify(driver, phone, session_id, timestamps, shown).json()
+    assert body["detail"] == "invalid_timing"
+    assert any("reason=stale_upload" in r.getMessage() for r in caplog.records)
+
+
+def test_a_plausible_capture_is_logged_with_its_clock_offsets(gaze_env, caplog):  # noqa: F811
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.reveal(phone, session_id, 0)
+    timestamps, shown = timed_capture(session_id, 0, 6)
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        assert _timed_verify(driver, phone, session_id, timestamps, shown).json()["ok"] is True
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("GAZE_TIMING")]
+    assert "result=OK reason=- frames=6 " in line
+    assert "shown_after_reveal_ms=" in line and "upload_lag_ms=" in line
+
+
+def test_the_timing_rules_directly():
+    reveal, now = 1_000_000.0, 1_003_000.0
+    ts = [reveal + 100 * i for i in range(6)]
+    ok = dict(timestamps=ts, target_shown_at=ts[2] - 50, revealed_at_ms=reveal,
+              now_ms=now, frame_count=6, skew_ms=3000)
+    assert main.gaze_timing_rejection(**ok) is None
+    # A client clock up to the skew behind or ahead of the server still passes.
+    for by in (-2900, 2900):
+        moved = [t + by for t in ts]
+        assert main.gaze_timing_rejection(
+            **{**ok, "timestamps": moved, "target_shown_at": moved[2] - 50},
+        ) is None
+    assert main.gaze_timing_rejection(**{**ok, "revealed_at_ms": None}) == "target_never_revealed"
+    long = [reveal + 2500 * i for i in range(6)]
+    assert main.gaze_timing_rejection(
+        **{**ok, "timestamps": long, "target_shown_at": long[2], "now_ms": long[-1]},
+    ) == "capture_too_long"
 
 
 def test_a_turned_face_gives_the_attempt_back_and_asks_to_face_the_camera(

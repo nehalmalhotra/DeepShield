@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import count
 import logging
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -147,6 +148,18 @@ def gaze_env(monkeypatch):
     main.CALL_TOKENS.clear()
 
 
+def timed_capture(session_id, index, frame_count, step_ms=20.0, baseline_frames=2):
+    """(timestamps, target_shown_at) of a plausible client capture: it starts
+    just after the server revealed this dot, the target appears after
+    `baseline_frames` fixation frames, and it ends before "now"."""
+    revealed = sessions.SESSIONS[session_id]["gaze_revealed_at"][index]
+    start = (revealed if revealed is not None else time.time() * 1000) + 5.0
+    timestamps = [start + step_ms * i for i in range(frame_count)]
+    position = min(baseline_frames, max(frame_count - 1, 0))
+    shown = timestamps[position] - step_ms / 2 if frame_count > 1 else timestamps[0]
+    return timestamps, shown
+
+
 class _GazeDriver:
     def __init__(self, client, users):
         self.client = client
@@ -197,14 +210,17 @@ class _GazeDriver:
         return session.get("dead_reason")
 
     def verify(self, phone, session_id, index, person, frames=4, settle=True):
+        frames = [person] * frames if isinstance(person, str) else person
+        timestamps, shown = timed_capture(session_id, index, len(frames))
         result = self.client.post(
             "/enroll/gaze-verify",
             headers=self.headers(phone),
             json={
                 "session_id": session_id,
                 "index": index,
-                "frames": [person] * frames if isinstance(person, str) else person,
-                "timestamps": [],
+                "frames": frames,
+                "timestamps": timestamps,
+                "target_shown_at": shown,
             },
         ).json()
         if settle:

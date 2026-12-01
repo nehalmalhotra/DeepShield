@@ -137,12 +137,16 @@ def main():
                                 headers=headers).json()["session_id"]
         dots = []
         for index in range(3):
-            client.get("/enroll/gaze-reveal",
-                       params={"session_id": session_id, "index": index}, headers=headers)
+            revealed_at = client.get(
+                "/enroll/gaze-reveal",
+                params={"session_id": session_id, "index": index}, headers=headers,
+            ).json()["revealed_at"]
+            stamps = [revealed_at + 5 + 20 * k for k in range(args.step_frames)]
             started = time.perf_counter()
             body = client.post("/enroll/gaze-verify", headers=headers, json={
                 "session_id": session_id, "index": index,
-                "frames": ["f"] * args.step_frames, "timestamps": [],
+                "frames": ["f"] * args.step_frames, "timestamps": stamps,
+                "target_shown_at": stamps[min(2, len(stamps) - 1)],
             }).json()
             dots.append(time.perf_counter() - started)
             assert body["ok"], body

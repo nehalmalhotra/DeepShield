@@ -304,11 +304,15 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monke
 
     frame_b64 = _tiny_png_b64()
     with patch.object(cv_engine._face_mesh, "process", side_effect=fake_process):
+        # Client clock = server clock: frames from just after the reveal; the
+        # target appears after 2 fixation frames, the eyes move 180 ms later.
+        timestamps = [target["revealed_at"] + 10 + 150 * i for i in range(8)]
         r = client.post("/enroll/gaze-verify", headers=headers, json={
             "session_id": session_id,
             "index": 0,
             "frames": [frame_b64] * 8,
-            "timestamps": [i * 150 for i in range(8)],
+            "timestamps": timestamps,
+            "target_shown_at": timestamps[2] - 30,
         })
 
     body = r.json()

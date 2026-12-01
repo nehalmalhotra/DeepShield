@@ -131,11 +131,16 @@ def main():
             print(gaze_reveal_body)
 
             step(f"POST /enroll/gaze-verify (index={i}, target=({gaze_reveal_body['x']}, {gaze_reveal_body['y']}))")
+            # The server requires a capture timed after its reveal, with the
+            # target appearing after the fixation frames (client clock = ms).
+            gaze_timestamps = [gaze_reveal_body["revealed_at"] + 10 + 150 * k
+                               for k in range(len(frames))]
             r = client.post("/enroll/gaze-verify", headers=headers, json={
                 "session_id": gaze_session_id,
                 "index": i,
                 "frames": frames,
-                "timestamps": timestamps,
+                "timestamps": gaze_timestamps,
+                "target_shown_at": gaze_timestamps[2] - 30,
             })
             r.raise_for_status()
             gaze_verify_body = r.json()

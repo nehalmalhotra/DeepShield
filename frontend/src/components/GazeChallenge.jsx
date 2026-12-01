@@ -142,6 +142,7 @@ const FAILURE_MESSAGES = {
   not_enrolled: "No enrolled face on this account",
   attempts_exhausted: "This gaze check ran out of attempts",
   gaze_identity_unverified: "The face check could not be completed",
+  invalid_timing: "That try could not be timed — check your device clock and try again",
 };
 
 function failureMessage(detail) {
