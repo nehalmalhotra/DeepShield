@@ -53,7 +53,9 @@ function setup({ replaceFails = 0, restartFails = false, visibility = "visible" 
     return video;
   };
   const preview = { readyState: 4, videoWidth: 640, videoHeight: 480 };
+  const changes = [];
   const freeze = createCheckFreeze({
+    onChange: (stream) => changes.push(stream),
     getLocalVideoTrack: () => localTrack,
     getPreviewVideo: () => preview,
     doc,
@@ -62,7 +64,7 @@ function setup({ replaceFails = 0, restartFails = false, visibility = "visible" 
     createMediaStream: (tracks) => ({ tracks }),
     log: { info() {}, warn() {}, error() {} },
   });
-  return { freeze, localTrack, camera, frozen, doc, listeners, draws, videos };
+  return { freeze, localTrack, camera, frozen, doc, listeners, draws, videos, changes };
 }
 
 beforeEach(() => vi.useFakeTimers());
@@ -82,6 +84,15 @@ describe("createCheckFreeze", () => {
     expect(camera.clone).toHaveBeenCalledTimes(1);
     expect(freeze.frameSource()).toBe(videos[0]);
     expect(videos[0].srcObject.tracks[0].name).toBe("camera-clone");
+  });
+
+  it("offers the raw camera stream for a live self-preview while held", async () => {
+    const { freeze, changes } = setup();
+    await freeze.begin("chk-1", 20000);
+    expect(changes).toHaveLength(1);
+    expect(changes[0].tracks[0].name).toBe("camera-clone");
+    await freeze.end("result");
+    expect(changes).toEqual([changes[0], null]);
   });
 
   it("keeps sending the held frame while frozen", async () => {

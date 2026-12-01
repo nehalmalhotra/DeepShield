@@ -16,7 +16,12 @@ const freeze = vi.hoisted(() => ({
   isFrozen: vi.fn(() => false),
 }));
 
-vi.mock("../utils/checkFreeze", () => ({ createCheckFreeze: () => freeze }));
+vi.mock("../utils/checkFreeze", () => ({
+  createCheckFreeze: (options) => {
+    freeze.options = options;
+    return freeze;
+  },
+}));
 vi.mock("../components/NavBar", () => ({ default: () => null }));
 vi.mock("../components/LiveKitCallMedia", () => ({
   default: () => <div data-testid="livekit-media" />,
@@ -82,7 +87,7 @@ const challenge = (extra = {}) => ({
 
 beforeEach(() => {
   globalThis.WebSocket = MockWebSocket;
-  Object.values(freeze).forEach(fn => fn.mockClear());
+  Object.values(freeze).forEach(fn => fn?.mockClear?.());
 });
 
 afterEach(() => {
@@ -161,6 +166,20 @@ describe("CallRoomPage liveness checks", () => {
     getContext.mockRestore();
     toDataURL.mockRestore();
     freeze.frameSource.mockReturnValue(null);
+  });
+
+  it("shows a live preview of the raw camera in the check overlay while held", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve());
+    await renderCallRoom();
+    sendMessage(challenge());
+    expect(screen.queryByTestId("check-preview")).toBeNull();
+
+    const rawStream = { id: "raw-camera-clone" };
+    act(() => freeze.options.onChange(rawStream));
+    expect(screen.getByTestId("check-preview").srcObject).toBe(rawStream);
+
+    act(() => freeze.options.onChange(null));
+    expect(screen.queryByTestId("check-preview")).toBeNull();
   });
 
   it("ignores other participants' check messages quietly", async () => {

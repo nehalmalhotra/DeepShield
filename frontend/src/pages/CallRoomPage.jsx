@@ -168,6 +168,8 @@ const roomStyles = `
               border: 1px solid var(--ds-border); border-radius: var(--r-lg);
               background: var(--ds-surface); box-shadow: var(--shadow); }
   .cr-modal h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-20); font-weight: 600; color: var(--ds-text); }
+  .cr-check-preview { display: block; width: 100%; max-width: 240px; aspect-ratio: 4 / 3; margin: var(--sp-3) auto;
+                      object-fit: cover; transform: scaleX(-1); border-radius: var(--r-md); background: #000; }
   .cr-modal p { margin: 0; font-size: 15px; color: var(--ds-muted); line-height: 1.6; }
   .cr-modal .cr-modal-kicker { margin-bottom: var(--sp-3); font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); }
   .cr-prompt { font-size: var(--fs-24); font-weight: 600; line-height: 1.3; color: var(--ds-text); }
@@ -219,6 +221,32 @@ function CallTimer() {
 }
 
 /** Countdown number inside a ring that empties as the value falls. */
+/* Live self-view during a check: the call tiles show the held frame, this
+   shows the raw camera the check is answered from. */
+function CheckPreview({ stream }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return undefined;
+    video.srcObject = stream;
+    try {
+      Promise.resolve(video.play?.()).catch(() => {});
+    } catch { /* autoplay will start it */ }
+    return () => { video.srcObject = null; };
+  }, [stream]);
+  return (
+    <video
+      ref={ref}
+      className="cr-check-preview"
+      data-testid="check-preview"
+      aria-label="Your camera"
+      autoPlay
+      muted
+      playsInline
+    />
+  );
+}
+
 function CountdownRing({ value }) {
   const [total, setTotal] = useState(value);
   if (value > total) setTotal(value);
@@ -286,8 +314,10 @@ export default function CallRoomPage() {
 
   /* ── Held camera during a liveness check (utils/checkFreeze.js) ── */
   const freezeRef = useRef(null);
+  const [checkPreviewStream, setCheckPreviewStream] = useState(null);
   useEffect(() => {
     const freeze = createCheckFreeze({
+      onChange: setCheckPreviewStream,
       getLocalVideoTrack: () => liveKitRoomRef.current?.localParticipant
         ?.getTrackPublication(Track.Source.Camera)?.track ?? null,
       getPreviewVideo: () => videoRef.current,
@@ -895,6 +925,7 @@ export default function CallRoomPage() {
                 </h2>
                 <div className="cr-prompt">{challenge.label}</div>
                 {challenge.attempt > 1 && <p>Second try, with a different action.</p>}
+                {checkPreviewStream && <CheckPreview stream={checkPreviewStream} />}
                 <CountdownRing
                   key={`${challenge.kind}-${challenge.challengeId || challenge.prompt}`}
                   value={challenge.remaining}

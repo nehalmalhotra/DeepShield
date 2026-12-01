@@ -35,6 +35,9 @@ export function createCheckFreeze({
   createMediaStream = (tracks) => new MediaStream(tracks),
   timers = globalThis,
   log = console,
+  // Called with the raw camera clone's MediaStream while the video is held
+  // (for a live self-preview during the check), and with null afterwards.
+  onChange = () => {},
 } = {}) {
   let active = null;
   let disposed = false;
@@ -110,6 +113,7 @@ export function createCheckFreeze({
     try {
       await track.replaceTrack(frozen, true);
       state.swapped = true;
+      onChange(tapVideo.srcObject);
       return true;
     } catch (error) {
       log.warn?.("[freeze] could not hold the camera video:", error);
@@ -154,6 +158,7 @@ export function createCheckFreeze({
     try { state.frozen?.stop?.(); } catch { /* already stopped */ }
     try { state.tap?.stop?.(); } catch { /* already stopped */ }
     state.tapVideo.srcObject = null;
+    if (state.swapped) onChange(null);
     log.info?.(`[freeze] live camera restored (${reason})`);
     return true;
   }
