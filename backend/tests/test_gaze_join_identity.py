@@ -125,7 +125,7 @@ def gaze_env(monkeypatch):
     monkeypatch.setattr(
         main.cv_engine,
         "gaze_check_detail",
-        lambda _landmarks, _x, _y: {
+        lambda _landmarks, _x, _y, **_timing: {
             "passed": state["passed"],
             "baseline": (0.0, 0.0),
             "dx": 0.12 if state["passed"] else 0.02,

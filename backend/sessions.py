@@ -26,6 +26,7 @@ from uuid import uuid4
 from validators.behavioralFeatures import BehavioralFeatureExtractor
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 from validators.thresholds import THRESHOLDS
+from gaze_config import GAZE_VERTICAL_ENABLED
 
 SESSION_TIMEOUT_SECONDS = 600
 
@@ -1072,11 +1073,20 @@ def session_flags(session):
 # ════════════════════════════════════════════════════════════════════════════
 
 # 3x3 grid: corners + center + edge-midpoints, normalized to [-1, 1].
-GAZE_TARGET_POOL = [
+# Every target asks for a movement away from the centre the eyes start on
+# (the client shows a centre fixation dot first). The centre itself is not a
+# target: a still image "passes" it with zero movement. Targets that need
+# vertical movement only are used only while vertical gaze is judged
+# (gaze_config.GAZE_VERTICAL_ENABLED); corners are then judged on both
+# axes, otherwise on horizontal movement alone.
+GAZE_HORIZONTAL_TARGETS = [
     (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0),  # corners
-    (0.0, 0.0),                                           # center
-    (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0),                 # edge midpoints
+    (-1.0, 0.0), (1.0, 0.0),                             # side midpoints
 ]
+GAZE_VERTICAL_ONLY_TARGETS = [(0.0, 1.0)]                 # bottom midpoint
+GAZE_TARGET_POOL = GAZE_HORIZONTAL_TARGETS + (
+    GAZE_VERTICAL_ONLY_TARGETS if GAZE_VERTICAL_ENABLED else []
+)
 
 GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
@@ -1330,6 +1340,16 @@ def begin_gaze_verify(session, index):
             return None, "not_revealed"
         awaiting[index] = False
         return attempts[index], None
+
+
+def refund_gaze_attempt(session, index):
+    """Give back the attempt the latest reveal of `index` charged: the
+    attempt could not be judged for a reason outside the gaze itself (the
+    face was turned away), so it must not count toward the limit."""
+    with _GAZE_SESSION_CLAIM_LOCK:
+        attempts = _gaze_list(session, "gaze_attempts")
+        if 0 <= index < len(attempts) and attempts[index] > 0:
+            attempts[index] -= 1
 
 
 def record_gaze_result(session, index, passed, step_encoding=None):

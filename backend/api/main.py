@@ -717,6 +717,9 @@ class GazeVerifyRequest(BaseModel):
     timestamps: List[float] = Field(
         default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
     )
+    # When the target dot appeared, on the same clock as `timestamps`. Frames
+    # before it (the client's centre fixation dot) are the gaze baseline.
+    target_shown_at: Optional[float] = None
 
     @model_validator(mode="after")
     def validate_frame_metadata(self):
@@ -729,6 +732,12 @@ class GazeVerifyRequest(BaseModel):
             for earlier, later in zip(self.timestamps, self.timestamps[1:])
         ):
             raise ValueError("non_monotonic_frame_timestamps")
+        if self.target_shown_at is not None and (
+            not math.isfinite(self.target_shown_at)
+            or not self.timestamps
+            or not self.timestamps[0] <= self.target_shown_at <= self.timestamps[-1]
+        ):
+            raise ValueError("invalid_target_shown_at")
         return self
 
 
@@ -3092,7 +3101,7 @@ def _do_gaze_reveal(session_id, index, phone):
     return sessions.reveal_gaze(session_id, index)
 
 
-def _do_gaze_verify(session_id, index, frames, timestamps, phone):
+def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_at=None):
     """Runs `def` (threadpool) — decodes frames and runs the real gaze CV
     (cv_engine.estimate_gaze / check_gaze_at_target), never `async def`."""
     debug = _debug_metrics_enabled()
@@ -3187,8 +3196,8 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
             if face_count == 1 else None
         )
         frontal.append(cv_engine.is_identity_frontal(landmarks))
-        if landmarks is not None:
-            landmarks_sequence.append(landmarks)
+        # One entry per frame (None without a face), aligned with timestamps.
+        landmarks_sequence.append(landmarks)
 
         if debug:
             h, w = frame.shape[:2]
@@ -3207,13 +3216,26 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
                       f"lid_gap={lid:.4f} closed_eye={closed} "
                       f"yaw={pose[0]:.3f} pitch={pose[1]:.3f}")
     decoded_count = len(decoded_frames)
+    height, width = decoded_frames[0].shape[:2]
 
-    gaze_detail = cv_engine.gaze_check_detail(landmarks_sequence, target_x, target_y)
+    # A timed capture (the client's fixation dot, then the target) is judged
+    # against the frames before the target appeared; an older client's
+    # capture against its first frames.
+    timed = target_shown_at is not None and len(timestamps) == len(frames)
+    gaze_detail = cv_engine.gaze_check_detail(
+        landmarks_sequence, target_x, target_y,
+        timestamps=list(timestamps) if timed else None,
+        target_shown_at=target_shown_at if timed else None,
+        frame_aspect=width / height,
+    )
     gaze_passed = gaze_detail["passed"]
 
     if debug:
-        _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
-                                 target_x, target_y, gaze_detail)
+        _log_gaze_debug_metrics(
+            index, len(frames), decoded_count,
+            [lm for lm in landmarks_sequence if lm is not None],
+            target_x, target_y, gaze_detail,
+        )
 
     check = _gaze_step_face_check(
         session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
@@ -3222,7 +3244,14 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
     # thresholds, never face matching. The MediaPipe face rules decide this
     # attempt now; the dlib identity check finishes in the background.
-    if check["status"] in ("pending", "not_applicable"):
+    if check["status"] in ("pending", "not_applicable") and gaze_detail.get("counted") is False:
+        # The face was turned too far to judge the eyes: not a failed
+        # attempt. The attempt is given back and the user asked to face
+        # the camera (the identity check below still runs).
+        sessions.refund_gaze_attempt(session, index)
+        passed = False
+        detail = "face_the_camera"
+    elif check["status"] in ("pending", "not_applicable"):
         passed = gaze_passed
         detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
     else:
@@ -3661,7 +3690,8 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
         "test_mode=%s x_min=%s y_min=%s y_opposite_max=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
-        "outlier_frames=%s baseline=%s dead_reason=%s",
+        "outlier_frames=%s baseline=%s baseline_source=%s vertical=%s "
+        "median_abs_yaw=%s counted=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
@@ -3702,6 +3732,10 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
             "({:.4f},{:.4f})".format(*gaze_detail["baseline"])
             if gaze_detail.get("baseline") else "N/A"
         ),
+        gaze_detail.get("baseline_source", "N/A"),
+        gaze_detail.get("vertical_enabled", "N/A"),
+        _log_number(gaze_detail.get("median_abs_yaw")),
+        gaze_detail.get("counted", "N/A"),
         sessions.gaze_session_dead_reason(session) or "-",
     )
 
@@ -3934,7 +3968,7 @@ def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(requi
         with _http_frame_processing_slot():
             return _do_gaze_verify(
                 request.session_id, request.index, request.frames, request.timestamps,
-                payload["phone"],
+                payload["phone"], target_shown_at=request.target_shown_at,
             )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")

@@ -125,10 +125,12 @@ def _closed_eye_landmarks(iris_offset_y=0.0, lid_gap=0.002):
     return lm
 
 
-def test_a_blink_frame_in_the_baseline_does_not_cause_opposite_y_movement():
+def test_a_blink_frame_in_the_baseline_is_excluded():
+    """Live session e47dd265: a blink in the first frame dragged the old
+    lid-based baseline. A closed-eye frame is now dropped before the
+    baseline whatever it reads."""
     blink = _closed_eye_landmarks(iris_offset_y=-0.01)
-    assert cv_engine.estimate_gaze(blink)[1] == -1.0
-    # A normal look toward the up-left corner (raw x -1): x moves, y stays.
+    assert cv_engine.is_closed_eye_gaze(blink) is True
     open_rest = _make_landmarks(iris_offset_y=-0.003)
     looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
     sequence = [blink, open_rest, open_rest, open_rest] + [looking] * 6
@@ -136,7 +138,9 @@ def test_a_blink_frame_in_the_baseline_does_not_cause_opposite_y_movement():
     detail = cv_engine.gaze_check_detail(sequence, target_x=-1.0, target_y=-1.0)
 
     assert detail["closed_eye_frames"] == 1
-    assert detail["baseline"][1] == pytest.approx(-0.15)
+    assert detail["baseline"][1] == pytest.approx(
+        cv_engine.estimate_gaze(open_rest)[1]
+    )
     assert detail["reason"] == "pass", detail
     assert detail["passed"] is True
 

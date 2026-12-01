@@ -1,0 +1,326 @@
+"""Step 5 gaze fixes, on synthetic landmark sequences (no camera):
+
+a. the baseline comes from frames before the target appeared (timed capture)
+b. eye openness is scale-free; a turned face is not a counted attempt
+c. the centre is never a target
+d. vertical gaze is measured against the eye corners, and judged only when
+   GAZE_VERTICAL_ENABLED is on (off by default)
+e. (client side, GazeChallenge.test.jsx) enough frames per attempt
+f. outliers are judged per phase
+"""
+import math
+import random
+
+import pytest
+
+import cv_engine
+import gaze_config
+import sessions
+import api.main as main
+from tests.test_gaze_join_identity import gaze_env  # noqa: F401 (fixture)
+
+ASPECT = 4.0 / 3.0
+
+
+def face(iris_dx=0.0, iris_dy=0.0, lid_gap=0.04, lid_shift=0.0, scale=1.0,
+         yaw=0.0, roll_degrees=0.0):
+    """478 landmarks of a level face centred at (0.5, 0.5).
+
+    Eyes are 0.10*scale wide (normalized x), lids lid_gap*scale apart,
+    shifted by lid_shift*scale (lids follow the eye up and down); the iris
+    sits at the eye centre plus (iris_dx, iris_dy)*scale. yaw is the
+    landmarkUtils.getYaw value; roll rotates the whole face in pixel space.
+    """
+    s = scale
+    points = [(0.5, 0.5)] * 478
+
+    def put(index, x, y):
+        points[index] = (x, y)
+
+    for centre_x, outer, inner, top, bottom, iris in (
+        (0.5 - 0.10 * s, cv_engine.RIGHT_EYE_OUTER, cv_engine.RIGHT_EYE_INNER,
+         cv_engine.RIGHT_EYE_TOP, cv_engine.RIGHT_EYE_BOTTOM, cv_engine.RIGHT_EYE_IRIS),
+        (0.5 + 0.10 * s, cv_engine.LEFT_EYE_OUTER, cv_engine.LEFT_EYE_INNER,
+         cv_engine.LEFT_EYE_TOP, cv_engine.LEFT_EYE_BOTTOM, cv_engine.LEFT_EYE_IRIS),
+    ):
+        put(outer, centre_x - 0.05 * s if outer == cv_engine.RIGHT_EYE_OUTER else centre_x + 0.05 * s, 0.5)
+        put(inner, centre_x + 0.05 * s if inner == cv_engine.RIGHT_EYE_INNER else centre_x - 0.05 * s, 0.5)
+        put(top, centre_x, 0.5 - lid_gap * s / 2 + lid_shift * s)
+        put(bottom, centre_x, 0.5 + lid_gap * s / 2 + lid_shift * s)
+        for index in iris:
+            put(index, centre_x + iris_dx * s, 0.5 + iris_dy * s)
+    put(234, 0.5 - 0.25 * s, 0.5)                    # cheeks: width 0.5*s
+    put(454, 0.5 + 0.25 * s, 0.5)
+    put(1, 0.5 - yaw * 0.5 * s, 0.52)                 # nose tip -> getYaw == yaw
+    put(10, 0.5, 0.5 - 0.3 * s)                       # forehead / chin
+    put(152, 0.5, 0.5 + 0.3 * s)
+
+    if roll_degrees:
+        angle = math.radians(roll_degrees)
+        cos, sin = math.cos(angle), math.sin(angle)
+
+        def rotate(x, y):
+            px, py = (x - 0.5) * ASPECT, y - 0.5
+            return 0.5 + (px * cos - py * sin) / ASPECT, 0.5 + px * sin + py * cos
+
+        points = [rotate(x, y) for x, y in points]
+    return [cv_engine.Point(x, y, 0.0) for x, y in points]
+
+
+def gx_offset(gx):
+    """iris_dx giving estimate_gaze x == gx (face() eyes are 0.10 wide; iris_dx
+    is scaled with the face, so this holds at any scale)."""
+    return gx * 0.05
+
+
+def timed(sequence_before, sequence_after, step_ms=100.0):
+    """(landmarks, timestamps, target_shown_at) for a fixation + target capture."""
+    landmarks = list(sequence_before) + list(sequence_after)
+    timestamps = [1000.0 + step_ms * i for i in range(len(landmarks))]
+    shown = timestamps[len(sequence_before)] - step_ms / 2
+    return landmarks, timestamps, shown
+
+
+# ── a. baseline from before the target ─────────────────────────────────────
+
+def test_a_fast_saccade_fails_the_leading_frame_baseline_but_passes_timed():
+    """Session 870: frame 0 was dropped as closed-eye, so the old baseline
+    was taken after the eyes had moved (measured dx 0.0125 vs ~0.06)."""
+    blink = face(lid_gap=0.002)
+    moved = face(iris_dx=gx_offset(0.06))
+    rest = face()
+
+    # Old client: capture starts with the dot, the eyes are on it by frame 1.
+    old_capture = [blink] + [moved] * 9
+    legacy = cv_engine.gaze_check_detail(old_capture, 1.0, 0.0, frame_aspect=ASPECT)
+    assert legacy["passed"] is False and legacy["baseline_source"] == "leading_frames"
+
+    # New client: ~500 ms on the centre dot first, then the target.
+    landmarks, timestamps, shown = timed([blink, rest, rest, rest, rest], [moved] * 15)
+    detail = cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT,
+    )
+    assert detail["baseline_source"] == "pre_target"
+    assert detail["baseline"][0] == pytest.approx(0.0)
+    assert detail["dx"] == pytest.approx(0.06)
+    assert detail["passed"] is True
+
+
+def test_a_timed_capture_needs_baseline_frames_before_the_target():
+    landmarks, timestamps, shown = timed([face()], [face(iris_dx=gx_offset(0.1))] * 15)
+    detail = cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+    )
+    assert (detail["passed"], detail["reason"]) == (False, "insufficient_baseline_frames")
+
+
+def test_a_fixed_stare_still_fails_a_timed_capture():
+    stare = face(iris_dx=gx_offset(0.1))
+    landmarks, timestamps, shown = timed([stare] * 5, [stare] * 15)
+    assert cv_engine.check_gaze_at_target(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+    ) is False
+
+
+# ── b. closed eyes and turned faces ────────────────────────────────────────
+
+def test_eye_openness_does_not_depend_on_distance_from_the_camera():
+    near = cv_engine.eye_openness(face(scale=1.0), ASPECT)
+    far = cv_engine.eye_openness(face(scale=0.5), ASPECT)
+    assert near == pytest.approx(far)
+
+
+@pytest.mark.parametrize("raw_gap", [0.0231, 0.0246, 0.0254, 0.025, 0.037])
+def test_open_eyes_the_old_rule_called_closed_are_open(raw_gap):
+    """Live: 0.0231 and 0.0246 were flagged closed (effective cut ~0.025)
+    while normal open eyes measure 0.025-0.037 (normalized y, 480 px)."""
+    scale = 0.75                                   # eye 0.075 wide = 48 px at 640
+    eye = face(lid_gap=raw_gap / scale, scale=scale)
+    assert cv_engine.eye_lid_gap(eye) == pytest.approx(raw_gap)
+    assert cv_engine.is_closed_eye_gaze(eye, frame_aspect=ASPECT) is False
+
+
+def test_a_blink_is_still_closed():
+    scale = 0.75
+    blink = face(lid_gap=0.006 / scale, scale=scale)   # lids ~3 px apart
+    assert cv_engine.is_closed_eye_gaze(blink, frame_aspect=ASPECT) is True
+
+
+def test_a_turned_face_is_not_a_counted_attempt():
+    turned = [face(yaw=0.3, iris_dx=gx_offset(0.1 * (i > 2))) for i in range(10)]
+    detail = cv_engine.gaze_check_detail(turned, 1.0, 0.0)
+    assert (detail["passed"], detail["counted"], detail["reason"]) == (
+        False, False, "face_not_frontal",
+    )
+    assert detail["median_abs_yaw"] == pytest.approx(0.3)
+
+    slight = [face(yaw=0.1)] * 3 + [face(yaw=0.1, iris_dx=gx_offset(0.1))] * 7
+    detail = cv_engine.gaze_check_detail(slight, 1.0, 0.0)
+    assert detail["counted"] is True and detail["passed"] is True
+
+
+# ── c. no centre target ────────────────────────────────────────────────────
+
+def test_the_centre_is_never_a_target_and_cannot_be_passed_by_a_still_image():
+    assert (0.0, 0.0) not in sessions.GAZE_TARGET_POOL
+    still = [face()] * 10
+    detail = cv_engine.gaze_check_detail(still, 0.0, 0.0)
+    assert (detail["passed"], detail["reason"]) == (False, "unsupported_target")
+
+
+def test_the_pool_is_horizontal_only_while_vertical_is_off():
+    assert gaze_config.GAZE_VERTICAL_ENABLED is False
+    assert sessions.GAZE_TARGET_POOL == sessions.GAZE_HORIZONTAL_TARGETS
+    assert all(abs(x) == 1.0 for x, _y in sessions.GAZE_TARGET_POOL)
+    assert len(sessions.GAZE_TARGET_POOL) >= sessions.GAZE_ENROLL_DOT_COUNT
+
+
+# ── d. vertical against the eye corners ────────────────────────────────────
+
+def _old_lid_relative_gy(landmarks):
+    """The previous vertical measure: iris position between the lids."""
+    values = []
+    for iris, top, bottom in (
+        (cv_engine.RIGHT_EYE_IRIS, cv_engine.RIGHT_EYE_TOP, cv_engine.RIGHT_EYE_BOTTOM),
+        (cv_engine.LEFT_EYE_IRIS, cv_engine.LEFT_EYE_TOP, cv_engine.LEFT_EYE_BOTTOM),
+    ):
+        iris_y = sum(landmarks[i][1] for i in iris) / len(iris)
+        y_min, y_max = sorted((landmarks[top][1], landmarks[bottom][1]))
+        values.append(((iris_y - y_min) / (y_max - y_min) - 0.5) * 2.0)
+    return sum(values) / 2
+
+
+def test_downward_gaze_reads_down_consistently_when_the_lids_follow_the_eye():
+    """Looking down moves the iris AND the lids; the lid-relative measure
+    then reads ~0 plus noise, with either sign (live: +0.11 and -0.06 for
+    the same target). Against the corners the sign is consistently down."""
+    rng = random.Random(7)
+    old_signs, new_dys = set(), []
+    for _attempt in range(20):
+        frames = []
+        for i in range(20):
+            down = 0.008 if i >= 5 else 0.0
+            jitter = rng.uniform(-0.0015, 0.0015)
+            frames.append(face(iris_dy=down + jitter, lid_shift=down + rng.uniform(-0.0015, 0.0015)))
+        old = [_old_lid_relative_gy(f) for f in frames]
+        old_signs.add(math.copysign(1, sum(old[5:]) / 15 - sum(old[:5]) / 5))
+        gy = [cv_engine.estimate_gaze(f, ASPECT)[1] for f in frames]
+        new_dys.append(sum(gy[5:]) / 15 - sum(gy[:5]) / 5)
+    assert old_signs == {1.0, -1.0}               # the old measure flips sign
+    assert all(dy > 0.03 for dy in new_dys)       # the new one never does
+
+
+def test_vertical_measure_is_unaffected_by_head_roll():
+    level = cv_engine.estimate_gaze(face(iris_dy=0.01), ASPECT)
+    rolled = cv_engine.estimate_gaze(face(iris_dy=0.01, roll_degrees=12), ASPECT)
+    assert rolled[1] == pytest.approx(level[1], abs=1e-6)
+
+
+def test_with_vertical_off_targets_are_judged_on_x_only():
+    landmarks, timestamps, shown = timed([face()] * 5, [face(iris_dx=gx_offset(0.1))] * 15)
+    kwargs = dict(timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT)
+    corner = cv_engine.gaze_check_detail(landmarks, 1.0, 1.0, **kwargs)
+    assert (corner["passed"], corner["y_required"], corner["vertical_enabled"]) == (True, False, False)
+    vertical_only = cv_engine.gaze_check_detail(landmarks, 0.0, 1.0, **kwargs)
+    assert (vertical_only["passed"], vertical_only["reason"]) == (False, "unsupported_target")
+
+
+def test_with_vertical_on_a_downward_target_needs_downward_movement(monkeypatch):
+    monkeypatch.setattr(cv_engine, "GAZE_VERTICAL_ENABLED", True)
+    rest, down = face(), face(iris_dy=0.008, lid_shift=0.008)
+    landmarks, timestamps, shown = timed([rest] * 5, [down] * 15)
+    kwargs = dict(timestamps=timestamps, target_shown_at=shown, frame_aspect=ASPECT)
+    assert cv_engine.gaze_check_detail(landmarks, 0.0, 1.0, **kwargs)["passed"] is True
+    still, _, _ = timed([rest] * 5, [rest] * 15)
+    assert cv_engine.gaze_check_detail(still, 0.0, 1.0, **kwargs)["reason"] == "no_y_movement"
+
+
+# ── f. outliers per phase ──────────────────────────────────────────────────
+
+def test_a_large_genuine_move_keeps_its_baseline_in_a_timed_capture():
+    """Judged against the whole capture's median, a move larger than
+    GAZE_OUTLIER_MAX_DEVIATION throws away the frames before it."""
+    rest, far = face(), face(iris_dx=gx_offset(0.35))
+    legacy = cv_engine.gaze_check_detail([rest] * 3 + [far] * 12, 1.0, 0.0)
+    assert legacy["passed"] is False and legacy["outlier_frames"] == 3
+
+    landmarks, timestamps, shown = timed([rest] * 5, [far] * 15)
+    detail = cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+    )
+    assert detail["passed"] is True and detail["outlier_frames"] == 0
+    assert detail["dx"] == pytest.approx(0.35)
+
+
+def test_a_tracking_spike_inside_a_phase_is_still_dropped():
+    rest, moved = face(), face(iris_dx=gx_offset(0.08))
+    spike = face(iris_dx=gx_offset(-0.9))
+    landmarks, timestamps, shown = timed([rest, rest, spike, rest, rest], [moved] * 15)
+    detail = cv_engine.gaze_check_detail(
+        landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
+    )
+    assert detail["outlier_frames"] == 1
+    assert detail["baseline"][0] == pytest.approx(0.0)
+    assert detail["passed"] is True
+
+
+# ── server wiring (api/main.py) ────────────────────────────────────────────
+
+def test_the_verify_route_passes_timing_and_frame_aspect(gaze_env, monkeypatch):  # noqa: F811
+    driver, _ = gaze_env
+    seen = {}
+
+    def detail(landmarks, _x, _y, **timing):
+        seen.update(timing, frames=len(landmarks))
+        return {"passed": True, "counted": True, "reason": "pass", "baseline": (0.0, 0.0),
+                "dx": 0.1, "dy": 0.0, "x_required": True, "y_required": False}
+
+    monkeypatch.setattr(main.cv_engine, "gaze_check_detail", detail)
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.reveal(phone, session_id, 0)
+    response = driver.client.post(
+        "/enroll/gaze-verify", headers=driver.headers(phone),
+        json={"session_id": session_id, "index": 0, "frames": ["A"] * 6,
+              "timestamps": [100.0 * i for i in range(6)], "target_shown_at": 250.0},
+    )
+    assert response.status_code == 200, response.json()
+    assert seen["frames"] == 6
+    assert seen["timestamps"] == [100.0 * i for i in range(6)]
+    assert seen["target_shown_at"] == 250.0
+    assert seen["frame_aspect"] == pytest.approx(1.0)  # the fixture's frames are square
+
+
+def test_target_shown_at_must_lie_inside_the_capture(gaze_env):  # noqa: F811
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    driver.reveal(phone, session_id, 0)
+    response = driver.client.post(
+        "/enroll/gaze-verify", headers=driver.headers(phone),
+        json={"session_id": session_id, "index": 0, "frames": ["A"] * 3,
+              "timestamps": [0.0, 100.0, 200.0], "target_shown_at": 900.0},
+    )
+    assert response.status_code == 422
+
+
+def test_a_turned_face_gives_the_attempt_back_and_asks_to_face_the_camera(
+    gaze_env, monkeypatch,  # noqa: F811
+):
+    driver, _ = gaze_env
+    monkeypatch.setattr(
+        main.cv_engine, "gaze_check_detail",
+        lambda _l, _x, _y, **_t: {"passed": False, "counted": False, "reason": "face_not_frontal",
+                                  "baseline": None, "dx": None, "dy": None,
+                                  "x_required": None, "y_required": None},
+    )
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone, dot_count=2)
+    first = driver.step(phone, session_id, 0, "A")
+    assert (first["ok"], first["detail"]) == (False, "face_the_camera")
+    assert sessions.SESSIONS[session_id]["gaze_attempts"][0] == 0
+    # Again and again: never exhausts the attempts.
+    for _ in range(6):
+        result = driver.step(phone, session_id, 0, "A")
+        assert result["detail"] == "face_the_camera"
+        assert result["session_dead"] is False
