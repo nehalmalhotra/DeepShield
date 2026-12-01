@@ -579,6 +579,7 @@ def test_every_attempt_and_identity_check_is_logged(gaze_env, caplog):
     assert "index=0 sequence=2/2 attempt_passed=True status=matched" in identities[1]
     assert "index=1 sequence=2/2 attempt_passed=True status=face_mismatch" in identities[2]
     assert "index=0 sequence=2/2 dot_try=1 target=" in reveals[1]
+    assert "judged_direction=" in reveals[0]
     assert "x_min=0.0400 y_min=0.0300" in attempts[0]
     assert "off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
     assert "vertical_mode=off" in attempts[0] and "min_reaction_ms=120" in attempts[0]

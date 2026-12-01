@@ -310,6 +310,55 @@ def test_calibration_runs_are_not_sequence_limited():
         sessions.SESSIONS.pop(session_id, None)
 
 
+@pytest.mark.parametrize("target, direction", [
+    ((-1.0, -1.0), (-1, 0)), ((-1.0, 0.0), (-1, 0)), ((-1.0, 1.0), (-1, 0)),
+    ((1.0, -1.0), (1, 0)), ((1.0, 0.0), (1, 0)), ((1.0, 1.0), (1, 0)),
+])
+def test_off_mode_judges_corners_by_their_horizontal_side(target, direction):
+    assert sessions.GAZE_VERTICAL_MODE == "off"
+    assert sessions.gaze_judged_direction(target) == direction
+
+
+@pytest.mark.parametrize("earlier", [
+    [(-1.0, -1.0), (-1.0, 1.0)],    # left, left (corners judged on x alone)
+    [(1.0, 0.0), (1.0, -1.0)],      # right, right
+])
+def test_the_last_dot_is_never_judged_the_same_way_as_all_earlier_ones(earlier):
+    for _ in range(50):
+        session_id, session = sessions.create_gaze_session(dot_count=3)
+        try:
+            for index, target in enumerate(earlier):
+                sessions.reveal_gaze(session_id, index)
+                session["last_revealed_target"][index] = target
+                sessions.record_gaze_result(session, index, True)
+            last = sessions.reveal_gaze(session_id, 2)
+            assert (
+                sessions.gaze_judged_direction((last["x"], last["y"]))
+                != sessions.gaze_judged_direction(earlier[0])
+            )
+        finally:
+            sessions.SESSIONS.pop(session_id, None)
+
+
+def test_no_full_sequence_is_judged_in_one_direction():
+    seen = set()
+    for _ in range(200):
+        session_id, session = sessions.create_gaze_session(dot_count=3)
+        try:
+            directions = [
+                sessions.gaze_judged_direction(
+                    (lambda r: (r["x"], r["y"]))(_pass_dot(session_id, session, index))
+                )
+                for index in range(3)
+            ]
+        finally:
+            sessions.SESSIONS.pop(session_id, None)
+        assert len(set(directions)) > 1, directions
+        seen.add(tuple(directions))
+    # Still random: every allowed left/right pattern turns up.
+    assert len(seen) == 6
+
+
 def test_the_old_per_dot_limit_setting_is_refused():
     # A fresh interpreter, so this process's sessions module is untouched.
     import os

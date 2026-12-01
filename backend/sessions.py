@@ -1218,12 +1218,36 @@ def gaze_sequence_label(session):
     return f"{gaze_sequence_number(session)}/{gaze_sequence_limit(session) or 'unlimited'}"
 
 
+def gaze_judged_direction(target):
+    """The direction the judge actually checks for a target: the sign of x,
+    plus the sign of y only when GAZE_VERTICAL_MODE is on. Off and shadow
+    judge x alone, so (-1,-1), (-1,0) and (-1,1) are all "left" there, and a
+    straight up/down target (shadow only, never judged) is (0, 0)."""
+    x, y = target
+    horizontal = (x > 0) - (x < 0)
+    vertical = (y > 0) - (y < 0) if GAZE_VERTICAL_MODE == "on" else 0
+    return horizontal, vertical
+
+
 def _pick_gaze_target(session, index, rng=None):
-    """A random target for `index` of the sequence in progress, never the
-    target this index showed last (in this sequence or the one before)."""
+    """A random target for `index` of the sequence in progress.
+
+    Never the target this index showed last (in this sequence or the one
+    before), and the last dot of a sequence is never judged in the same
+    direction as every earlier dot, so no sequence is left-left-left: a
+    replay that only ever looks one way fails every sequence.
+    """
     rng = rng or random
     last_targets = session["last_revealed_target"]
     pool = list(GAZE_TARGET_POOL)
+    dot_count = len(last_targets)
+    if dot_count > 1 and index == dot_count - 1:
+        earlier = {
+            gaze_judged_direction(target)
+            for target in last_targets[:index] if target is not None
+        }
+        if len(earlier) == 1:
+            pool = [t for t in pool if gaze_judged_direction(t) not in earlier] or pool
     previous = last_targets[index]
     choices = [t for t in pool if t != previous] or pool
     return rng.choice(choices)
@@ -1489,8 +1513,9 @@ def reveal_gaze(session_id, index):
 
     GAZE_LOGGER.info(
         "GAZE_REVEAL session=%s index=%d sequence=%s dot_try=%d target=(%.1f,%.1f) "
-        "calibration=%s",
+        "judged_direction=%+d,%+d calibration=%s",
         tag, index, sequence_label, dot_try, target_x, target_y,
+        *gaze_judged_direction((target_x, target_y)),
         gaze_log_calibration(session),
     )
     return {
