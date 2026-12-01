@@ -1,15 +1,21 @@
 {
-  "generated_at": "2026-12-01T10:57:57+00:00",
+  "generated_at": "2026-12-01T11:31:26+00:00",
   "current_threshold": 0.6,
   "verdict": "too small to trust",
   "verdict_problems": [
-    "only 0 genuine samples (want 100+ from many people)",
-    "only 3 enrolled users, i.e. 3 independent faces behind the impostor pairs (want 20+)"
+    "only 12 genuine samples (want 100+ from many people)",
+    "only 3 enrolled users, i.e. 3 independent faces behind the impostor pairs (want 20+)",
+    "the genuine samples come from only 2 enrolled template(s), i.e. that many people (want 10+)"
   ],
   "counts": {
-    "genuine": 0,
+    "genuine": 12,
     "genuine_censored": 0,
-    "genuine_by_source": {},
+    "genuine_by_source": {
+      "log:GAZE_IDENTITY": 10,
+      "log:JOIN_VERIFY": 2
+    },
+    "genuine_templates": 2,
+    "genuine_template_unknown": 0,
     "genuine_legacy": 0,
     "impostor": 3,
     "impostor_live": 0,
@@ -23,13 +29,14 @@
   },
   "notes": [
     "verification_results.csv: no face_match_value column (older layout); skipped",
+    "server-2026-11-30.log: 12 identity distance lines",
     "server.log: 0 identity distance lines"
   ],
   "rates": [
     {
       "threshold": 0.4,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 0.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -38,8 +45,8 @@
     },
     {
       "threshold": 0.45,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 0.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -48,8 +55,8 @@
     },
     {
       "threshold": 0.5,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 0.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -58,8 +65,8 @@
     },
     {
       "threshold": 0.55,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 0.3333333333333333,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -68,8 +75,8 @@
     },
     {
       "threshold": 0.6,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 1.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -78,8 +85,8 @@
     },
     {
       "threshold": 0.65,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 1.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -88,8 +95,8 @@
     },
     {
       "threshold": 0.7,
-      "frr": null,
-      "frr_max": null,
+      "frr": 0.0,
+      "frr_max": 0.0,
       "far": 1.0,
       "false_rejects": 0,
       "censored_unknown": 0,
@@ -97,5 +104,14 @@
       "far_upper_95": 1.0
     }
   ],
-  "eer": null
+  "eer": {
+    "threshold": 0.376,
+    "eer": 0.0
+  },
+  "zero_false_accept": {
+    "threshold": 0.5113,
+    "frr": 0.0,
+    "frr_max": 0.0,
+    "false_rejects": 0
+  }
 }

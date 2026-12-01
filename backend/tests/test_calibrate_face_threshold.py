@@ -124,3 +124,26 @@ def test_report_runs_end_to_end_without_a_database(tmp_path):
     assert "too small to trust" in report
     assert "| 0.60 |" in report
     assert (tmp_path / "out" / "face_threshold_calibration.png").stat().st_size > 0
+
+
+def test_zero_false_accept_is_the_closest_impostor_and_its_frr():
+    genuine = [cal.sample(d, "t") for d in (0.2, 0.3, 0.45)]
+    impostor = [cal.sample(d, "t") for d in (0.4, 0.7)]
+    point = cal.zero_false_accept(genuine, impostor)
+    assert point["threshold"] == 0.4
+    assert cal.rates(genuine, impostor, point["threshold"])["false_accepts"] == 0
+    assert point["frr"] == pytest.approx(1 / 3) and point["false_rejects"] == 1
+    assert cal.zero_false_accept(genuine, []) is None
+
+
+def test_genuine_samples_are_counted_by_distinct_template(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text(
+        "x GAZE_IDENTITY max_enrolled_distance=0.2 template_verified_at=2026-11-30T10:17:06+00:00\n"
+        "x JOIN_VERIFY join_distance=0.3 template_verified_at=2026-11-30T10:17:06+00:00\n"
+        "x JOIN_VERIFY join_distance=0.3 template_verified_at=2026-11-30T10:16:11+00:00\n"
+        "x JOIN_VERIFY join_distance=0.4 template_verified_at=-\n",
+        encoding="utf-8",
+    )
+    genuine, _notes = cal.read_log_samples([log])
+    assert cal.distinct_templates(genuine) == (2, 1)

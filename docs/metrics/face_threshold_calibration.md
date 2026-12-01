@@ -1,20 +1,23 @@
 # Face-match threshold calibration
 
-Generated 2026-12-01T10:57:57+00:00 by `backend/scripts/calibrate_face_threshold.py`.
+Generated 2026-12-01T11:31:26+00:00 by `backend/scripts/calibrate_face_threshold.py`.
 Report only: the threshold was not changed.
 
 **Verdict: too small to trust.**
-- only 0 genuine samples (want 100+ from many people)
+- only 12 genuine samples (want 100+ from many people)
 - only 3 enrolled users, i.e. 3 independent faces behind the impostor pairs (want 20+)
+- the genuine samples come from only 2 enrolled template(s), i.e. that many people (want 10+)
 
 ## Samples
 
-- Genuine used: 0 (0 censored at >= 0.60), by source: none
+- Genuine used: 12 (0 censored at >= 0.60), by source: {'log:GAZE_IDENTITY': 10, 'log:JOIN_VERIFY': 2}
+- Genuine samples come from 2 distinct enrolled template(s) (0 samples with no template key)
 - Genuine left out (legacy template): 0
 - Impostor used: 3 (0 live impostor trials, 3 template pairs from 3 users with a current template)
 - Impostor pairs left out (a legacy or unknown template): 12
 - Templates in the database: {'unknown': 3, 'current': 3}
 - Note: verification_results.csv: no face_match_value column (older layout); skipped
+- Note: server-2026-11-30.log: 12 identity distance lines
 - Note: server.log: 0 identity distance lines
 
 ## FAR / FRR
@@ -23,17 +26,21 @@ Match rule: distance < threshold. FRR range = censored samples accepted / reject
 
 | threshold | FRR | FRR max | false rejects | FAR | FAR 95% upper | false accepts |
 |---|---|---|---|---|---|---|
-| 0.40 | n/a | n/a | 0 | 0.0% | 100.0% | 0 |
-| 0.45 | n/a | n/a | 0 | 0.0% | 100.0% | 0 |
-| 0.50 | n/a | n/a | 0 | 0.0% | 100.0% | 0 |
-| 0.55 | n/a | n/a | 0 | 33.3% | 74.6% | 1 |
-| 0.60 | n/a | n/a | 0 | 100.0% | 100.0% | 3 |
-| 0.65 | n/a | n/a | 0 | 100.0% | 100.0% | 3 |
-| 0.70 | n/a | n/a | 0 | 100.0% | 100.0% | 3 |
+| 0.40 | 0.0% | 0.0% | 0 | 0.0% | 100.0% | 0 |
+| 0.45 | 0.0% | 0.0% | 0 | 0.0% | 100.0% | 0 |
+| 0.50 | 0.0% | 0.0% | 0 | 0.0% | 100.0% | 0 |
+| 0.55 | 0.0% | 0.0% | 0 | 33.3% | 74.6% | 1 |
+| 0.60 | 0.0% | 0.0% | 0 | 100.0% | 100.0% | 3 |
+| 0.65 | 0.0% | 0.0% | 0 | 100.0% | 100.0% | 3 |
+| 0.70 | 0.0% | 0.0% | 0 | 100.0% | 100.0% | 3 |
+
+## Zero false accepts
+
+Highest threshold with no false accept: 0.5113 (the closest impostor pair). FRR there: 0.0% (0 of 12 genuine rejected).
 
 ## Equal error rate
 
-Not computable: needs both genuine and impostor samples.
+EER ≈ 0.0% at threshold 0.376.
 
 ## Caveats
 

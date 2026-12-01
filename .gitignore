@@ -69,3 +69,8 @@ certs/*.pem
 *.key
 *.p12
 *.pfx
+
+# Backend server logs and verification CSVs (copied Uvicorn output, may
+# hold session tags and timings). Already covered by "logs/" above; listed
+# explicitly so it survives a change to that rule.
+backend/logs/

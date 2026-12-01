@@ -59,6 +59,9 @@ _LOG_DISTANCE = re.compile(
     r"\b(?:join_distance|max_enrolled_distance)=([0-9.]+)\b"
 )
 _LOG_ENCODER = re.compile(r"\btemplate_encoder=(\S+)")
+# The template's verification time identifies which stored template a log
+# line was compared against (no member id is logged).
+_LOG_TEMPLATE = re.compile(r"\btemplate_verified_at=(\S+)")
 
 
 def _float(value):
@@ -69,9 +72,13 @@ def _float(value):
     return number if math.isfinite(number) else None
 
 
-def sample(distance, source, censored=False, legacy=False):
-    """One distance. censored: only known to be >= distance."""
-    return {"distance": distance, "source": source, "censored": censored, "legacy": legacy}
+def sample(distance, source, censored=False, legacy=False, template=None):
+    """One distance. censored: only known to be >= distance. template: an
+    opaque key for the stored template it was measured against, if known."""
+    return {
+        "distance": distance, "source": source, "censored": censored,
+        "legacy": legacy, "template": template,
+    }
 
 
 # ── Inputs ───────────────────────────────────────────────────────────────────
@@ -102,9 +109,11 @@ def read_csv_samples(paths, threshold=CURRENT_THRESHOLD):
                 last[key] = value
                 label = (row.get("trial_label") or "").strip().lower()
                 target = impostor if label.startswith("impostor") else genuine
+                member = row.get("member_id")
                 target.append(sample(
                     (1.0 - value) * threshold, f"csv:{path.name}",
                     censored=value <= 0.0,
+                    template=f"member:{member}" if member else None,
                 ))
     return genuine, impostor, notes
 
@@ -124,10 +133,15 @@ def read_log_samples(paths):
                 if not match:
                     continue
                 encoder = _LOG_ENCODER.search(line)
+                template = _LOG_TEMPLATE.search(line)
                 genuine.append(sample(
                     float(match.group(2)),
                     f"log:{match.group(1)}",
                     legacy=bool(encoder) and encoder.group(1) == "predates_mediapipe_box",
+                    template=(
+                        template.group(1)
+                        if template and template.group(1) != "-" else None
+                    ),
                 ))
                 found += 1
         notes.append(f"{path.name}: {found} identity distance lines")
@@ -238,6 +252,29 @@ def equal_error_rate(genuine, impostor):
     return {"threshold": best[1], "eer": best[2]}
 
 
+def zero_false_accept(genuine, impostor):
+    """The highest threshold with no false accept (the closest impostor
+    distance, since a match is distance < threshold) and the FRR there."""
+    if not impostor:
+        return None
+    threshold = min(item["distance"] for item in impostor)
+    point = rates(genuine, impostor, threshold)
+    return {
+        "threshold": round(threshold, 4),
+        "frr": point["frr"],
+        "frr_max": point["frr_max"],
+        "false_rejects": point["false_rejects"],
+    }
+
+
+def distinct_templates(genuine):
+    """(stored templates the genuine samples were measured against, samples
+    with no template key). CSV rows count by member id."""
+    keys = {item["template"] for item in genuine if item.get("template")}
+    unknown = sum(1 for item in genuine if not item.get("template"))
+    return len(keys), unknown
+
+
 def upper_bound_95(errors, n):
     """One-sided 95% upper bound on an error rate (rule of three at 0)."""
     if not n:
@@ -319,6 +356,9 @@ def write_report(report, out_dir):
         f"- Genuine used: {report['counts']['genuine']} "
         f"({report['counts']['genuine_censored']} censored at >= 0.60), "
         f"by source: {report['counts']['genuine_by_source'] or 'none'}",
+        f"- Genuine samples come from {report['counts']['genuine_templates']} distinct "
+        f"enrolled template(s) ({report['counts']['genuine_template_unknown']} samples "
+        "with no template key)",
         f"- Genuine left out (legacy template): {report['counts']['genuine_legacy']}",
         f"- Impostor used: {report['counts']['impostor']} "
         f"({report['counts']['impostor_live']} live impostor trials, "
@@ -344,7 +384,15 @@ def write_report(report, out_dir):
             f"| {_pct(point['far_upper_95'])} | {point['false_accepts']} |"
         )
     eer = report["eer"]
+    zero_fa = report["zero_false_accept"]
     lines += [
+        "",
+        "## Zero false accepts",
+        "",
+        (f"Highest threshold with no false accept: {zero_fa['threshold']:.4f} "
+         f"(the closest impostor pair). FRR there: {_pct(zero_fa['frr'])} "
+         f"({zero_fa['false_rejects']} of {report['counts']['genuine']} genuine rejected)."
+         if zero_fa else "Not computable: no impostor samples."),
         "",
         "## Equal error rate",
         "",
@@ -413,7 +461,14 @@ def main(argv=None):
         point["far_upper_95"] = upper_bound_95(point["false_accepts"], len(impostor))
         points.append(point)
     eer = equal_error_rate(genuine, impostor)
+    zero_fa = zero_false_accept(genuine, impostor)
+    templates_used, templates_unknown = distinct_templates(genuine)
     verdict, problems = sample_size_verdict(len(genuine), len(current))
+    if genuine and templates_used < 10:
+        problems.append(
+            f"the genuine samples come from only {templates_used} enrolled "
+            "template(s), i.e. that many people (want 10+)"
+        )
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "current_threshold": CURRENT_THRESHOLD,
@@ -423,6 +478,8 @@ def main(argv=None):
             "genuine": len(genuine),
             "genuine_censored": sum(1 for s in genuine if s["censored"]),
             "genuine_by_source": dict(Counter(s["source"] for s in genuine)),
+            "genuine_templates": templates_used,
+            "genuine_template_unknown": templates_unknown,
             "genuine_legacy": len(all_genuine) - len(genuine),
             "impostor": len(impostor),
             "impostor_live": len(csv_impostor),
@@ -434,11 +491,13 @@ def main(argv=None):
         "notes": notes,
         "rates": points,
         "eer": eer,
+        "zero_false_accept": zero_fa,
     }
     out_dir = Path(args.out)
     write_report(report, out_dir)
     plot(genuine, impostor, eer, out_dir / "face_threshold_calibration.png")
-    print(json.dumps({k: report[k] for k in ("verdict", "verdict_problems", "counts", "eer")},
+    print(json.dumps({k: report[k] for k in (
+        "verdict", "verdict_problems", "counts", "eer", "zero_false_accept", "rates")},
                      indent=2, default=str))
     print(f"Wrote {out_dir / 'face_threshold_calibration.md'} (+ .json, .png)")
 
