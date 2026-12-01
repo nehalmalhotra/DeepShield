@@ -1564,7 +1564,12 @@ def _process_monitor_frame(session, frame, timestamp_ms):
     sample_queued = False
     if (
         box is not None
-        and cv_engine.is_identity_frontal(landmarks)
+        # Only between prompts (mid-action frames are turned, blurred or
+        # mouth-open) and only frames good enough for identity.
+        and not sessions.step_in_progress(session)
+        and _identity_frame_quality(
+            [landmarks], [box], frame.shape[1] / frame.shape[0],
+        )[0]["ok"]
         and not session.get("monitor_identity_pending")
         and (
             last_encoding_ts is None
@@ -1978,17 +1983,31 @@ def _process_verify_prompt(
             )
         )
 
-    # ── Face encodings: dlib on sampled frames at MediaPipe's box ───────────
+    # ── Face identity: dlib on identity-quality frames at MediaPipe's box ───
     # Same encoder path as gaze/join (no dlib detector), so enrollment
-    # templates and join checks are comparable. Samples: 3 evenly spaced
-    # single-face frames plus both frames around any face-box jump. Runs on
-    # the face worker, never under the session lock.
+    # templates and join checks are comparable. Only near-frontal, still,
+    # eyes-open, mouth-closed frames are encoded (_identity_frame_quality):
+    # 3 evenly spaced, plus the nearest such frame on each side of a face-box
+    # jump or excused face loss. A step with fewer than
+    # ENROLL_IDENTITY_MIN_FRAMES of them skips its face check
+    # (identity=insufficient_frames) instead of counting a mismatch; an
+    # enrollment still needs ENROLLMENT_MIN_FACE_EVIDENCE_STEPS checked steps
+    # to be saved. A step is judged by the median of its samples' distances.
+    # dlib runs on the face worker, never under the session lock.
     seen_ratios = [ratio for ratio in second_face_ratios if ratio is not None]
     max_second_ratio = max(seen_ratios, default=None)
     ignored_second_faces = sum(
         1 for ratio, count in zip(second_face_ratios, face_counts)
         if ratio is not None and count == 1
     )
+    frame_aspect = decoded_frames[0].shape[1] / decoded_frames[0].shape[0]
+    quality = _identity_frame_quality(landmark_frames, face_boxes, frame_aspect)
+    qualifying = sum(1 for item in quality if item["ok"])
+    rejected = _rejected_summary(quality)
+    encoded = []
+    encodings = []
+    positions = []
+    skipped_identity = False
     try:
         if any(count >= 2 for count in face_counts):
             sessions.ENROLL_LOGGER.info(
@@ -2002,15 +2021,17 @@ def _process_verify_prompt(
                 ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO,
             )
             raise FaceEncodingError("multiple_faces_detected")
+        if not any(box is not None for box in face_boxes):
+            raise FaceEncodingError("no_face_detected")
         identity_groups = None
         if prompt == "occlusion" and occlusion_evidence["passed"]:
             before_positions = [
                 position for position in occlusion_evidence["before_indices"]
-                if face_boxes[position] is not None and frontal[position]
+                if quality[position]["ok"]
             ]
             after_positions = [
                 position for position in occlusion_evidence["after_indices"]
-                if face_boxes[position] is not None and frontal[position]
+                if quality[position]["ok"]
             ]
             before_positions = [
                 before_positions[position]
@@ -2027,41 +2048,48 @@ def _process_verify_prompt(
             identity_groups = (before_positions, after_positions)
             positions = sorted(set(before_positions + after_positions))
             face_jumps = 0
+            enough = (
+                bool(before_positions) and bool(after_positions)
+                and len(positions) >= ENROLL_IDENTITY_MIN_FRAMES
+            )
         else:
-            positions, face_jumps = _face_sample_positions(
-                face_boxes, ENROLLMENT_IDENTITY_SAMPLE_FRAMES,
-                frontal=frontal, breaks=face_loss_breaks,
+            positions, face_jumps = _enrollment_identity_positions(
+                quality, face_boxes, breaks=face_loss_breaks,
             )
-        if not positions:
-            raise FaceEncodingError(
-                "no_frontal_face" if any(box is not None for box in face_boxes)
-                else "no_face_detected"
-            )
-        samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
-        dlib_started = time.perf_counter()
-        with _enrollment_stage(
-            "verify_prompt.face_encoding", sampled=len(samples),
-        ):
-            encoded = _FACE_WORK_EXECUTOR.submit(_encode_face_samples, samples).result()
-        dlib_ms = (time.perf_counter() - dlib_started) * 1000
+            enough = len(positions) >= ENROLL_IDENTITY_MIN_FRAMES
+        if not enough:
+            skipped_identity = True
+            positions = []
+        dlib_ms = 0.0
+        if positions:
+            samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
+            dlib_started = time.perf_counter()
+            with _enrollment_stage(
+                "verify_prompt.face_encoding", sampled=len(samples),
+            ):
+                encoded = _FACE_WORK_EXECUTOR.submit(_encode_face_samples, samples).result()
+            dlib_ms = (time.perf_counter() - dlib_started) * 1000
         failure = next((error for _p, _e, error in encoded if error), None)
         encodings = [encoding for _p, encoding, _error in encoded if encoding is not None]
         sessions.ENROLL_LOGGER.info(
             "ENROLL_FACE_SAMPLES session=%s index=%d attempt=%s frames=%d "
-            "single_face_frames=%d frontal_frames=%d excused_face_loss=%d "
+            "single_face_frames=%d frontal_frames=%d qualifying_frames=%d "
+            "rejected=%s excused_face_loss=%d "
             "ignored_second_faces=%d max_second_face_ratio=%s "
             "sampled=%d face_jumps=%d max_samples=%d dlib_ms=%.0f status=%s",
             sessions.gaze_session_tag(session_id), prompt_index, attempt_number_used,
             len(frames), sum(1 for box in face_boxes if box is not None),
             sum(1 for box, ok in zip(face_boxes, frontal) if box is not None and ok),
+            qualifying, rejected,
             len(excused_loss), ignored_second_faces, _log_ratio(max_second_ratio),
-            len(samples), face_jumps,
-            IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms, failure or "encoded",
+            len(positions), face_jumps,
+            IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms,
+            failure or ("insufficient_frames" if skipped_identity else "encoded"),
         )
         if failure is not None:
             raise FaceEncodingError(failure)
 
-        if identity_groups is not None:
+        if identity_groups is not None and not skipped_identity:
             before_positions, after_positions = identity_groups
             before_encodings = [
                 encoding for position, encoding, _error in encoded
@@ -2073,10 +2101,10 @@ def _process_verify_prompt(
             ]
             if not before_encodings or not after_encodings:
                 raise FaceEncodingError("occlusion_face_identity_unavailable")
-            occlusion_distance = max(
+            occlusion_distance = sessions._median([
                 sessions.l2_distance(before, after)
                 for before in before_encodings for after in after_encodings
-            )
+            ])
             if occlusion_distance >= sessions.IDENTITY_MAX_DISTANCE:
                 sessions.record_step_face_match(
                     session, prompt_index, attempt_number_used, False,
@@ -2095,7 +2123,7 @@ def _process_verify_prompt(
             "verify_prompt.mean_face_encoding",
             encoding_count=len(encodings),
         ):
-            mean_enc = _mean_encoding(encodings)
+            mean_enc = _mean_encoding(encodings) if encodings else None
     except FaceEncodingError as exc:
         sessions.record_prompt_result(
             session, prompt, False, reaction_ms, prompt_index,
@@ -2103,6 +2131,12 @@ def _process_verify_prompt(
         )
         return _finalize_response(
             False, f"Face encoding failed: {exc}", session, prompt_index, phone
+        )
+
+    if skipped_identity:
+        return _finish_step_without_identity(
+            session, session_id, prompt, prompt_index, attempt_number_used,
+            phone, liveness_ok, liveness_detail, reaction_ms, qualifying, rejected,
         )
 
     if mean_enc is None:
@@ -2122,6 +2156,10 @@ def _process_verify_prompt(
     with _enrollment_stage("verify_prompt.user_lookup"):
         user = users_collection.find_one({"phone": phone}) if phone else None
 
+    sampled = [(position, encoding) for position, encoding, _error in encoded if encoding is not None]
+    references = sessions.identity_references(session, exclude_index=prompt_index)
+    brackets = [*cv_engine.face_box_jumps(face_boxes), *face_loss_breaks]
+
     if user and user.get("face_encoding"):
         try:
             stored = validate_face_encoding(user["face_encoding"])
@@ -2134,21 +2172,18 @@ def _process_verify_prompt(
                 False, f"Stored face encoding is invalid: {exc}",
                 session, prompt_index, phone,
             )
-        distance = sessions.l2_distance(stored, mean_enc)
-        # Any sampled frame that does not match the stored face fails, and so
-        # does a face that differs from this session's other steps.
-        worst = max(
-            [distance] + [sessions.l2_distance(stored, encoding) for encoding in encodings]
+        # The stored template and this session's references each judge the
+        # step by the median distance of its samples.
+        step_distance, per_sample, parts, inliers = _step_identity_distances(
+            sampled, stored, references, brackets,
         )
-        reference_distance = sessions.identity_reference_distance(
-            session, mean_enc, exclude_index=prompt_index,
+        face_match = bool(
+            step_distance is not None and step_distance < sessions.IDENTITY_MAX_DISTANCE
         )
-        if reference_distance is not None:
-            worst = max(worst, reference_distance)
-        face_match = bool(worst < sessions.IDENTITY_MAX_DISTANCE)
         sessions.record_step_face_match(
-            session, prompt_index, attempt_number_used, face_match, worst,
+            session, prompt_index, attempt_number_used, face_match, step_distance,
             "stored_template",
+            detail=_identity_log_detail(per_sample, quality, parts, qualifying, rejected),
         )
         final_ok = bool(
             face_match and liveness_ok and not session["identity_inconsistent"]
@@ -2156,7 +2191,9 @@ def _process_verify_prompt(
         attempt["verification"]["face_match_passed"] = face_match
 
         if final_ok:
-            sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+            # The mean of the samples that matched: an odd one never
+            # pollutes the staged face (and so the template).
+            sessions.stage_candidate_encoding(session, prompt_index, _mean_encoding(inliers))
 
         sessions.record_prompt_result(
             session, prompt, final_ok, reaction_ms, prompt_index,
@@ -2173,31 +2210,27 @@ def _process_verify_prompt(
             else "Enrollment identity continuity failed"
         )
         return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
-            "distance": float(distance),
+            "distance": float(parts["template"]) if parts["template"] is not None else None,
             "face_match": face_match,
             "liveness_ok": liveness_ok,
         })
 
     else:
-        # Largest distance to the heartbeat samples and the other steps, and
-        # between this step's own sampled frames (two different faces).
-        distances = [
-            sessions.identity_reference_distance(
-                session, mean_enc, exclude_index=prompt_index,
-            )
-        ] + [
-            sessions.l2_distance(a, b)
-            for i, a in enumerate(encodings) for b in encodings[i + 1:]
-        ]
-        distances = [value for value in distances if value is not None]
-        worst = max(distances, default=None)
-        identity_consistent = worst is None or worst < sessions.IDENTITY_MAX_DISTANCE
+        # Against the heartbeat samples and the other steps (median per
+        # sample), or, with none yet, between this step's own samples.
+        step_distance, per_sample, parts, inliers = _step_identity_distances(
+            sampled, None, references, brackets,
+        )
+        identity_consistent = (
+            step_distance is None or step_distance < sessions.IDENTITY_MAX_DISTANCE
+        )
         sessions.record_step_face_match(
             session, prompt_index, attempt_number_used, identity_consistent,
-            worst, "session_references",
+            step_distance, "session_references",
+            detail=_identity_log_detail(per_sample, quality, parts, qualifying, rejected),
         )
         if identity_consistent and liveness_ok:
-            sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+            sessions.stage_candidate_encoding(session, prompt_index, _mean_encoding(inliers))
         identity_consistent = identity_consistent and not session["identity_inconsistent"]
         attempt["verification"]["identity_consistency_passed"] = (
             identity_consistent
@@ -2228,6 +2261,67 @@ def _process_verify_prompt(
             "face_match": identity_consistent,
             "liveness_ok": liveness_ok,
         })
+
+
+IDENTITY_INSUFFICIENT_FRAMES_DETAIL = (
+    "Not enough clear frames to check your face: face the camera and hold still"
+)
+
+
+def _finish_step_without_identity(session, session_id, prompt, prompt_index,
+                                  attempt_number, phone, liveness_ok, liveness_detail,
+                                  reaction_ms, qualifying, rejected):
+    """A step whose frames were too poor for a face check
+    (identity=insufficient_frames): no mismatch is counted and no encoding
+    is staged. It passes on liveness alone only while enough other steps can
+    still provide the ENROLLMENT_MIN_FACE_EVIDENCE_STEPS needed to save the
+    enrollment; otherwise it fails (retryable) so the user redoes it."""
+    prompts = session.get("prompts") or []
+    results = session.get("prompt_results_by_index") or []
+    evidence = sessions.face_evidence_steps(session, exclude_index=prompt_index)
+    pending = [
+        position for position in range(len(prompts))
+        if position != prompt_index
+        and not (
+            position < len(results) and isinstance(results[position], dict)
+            and results[position].get("ok") is True
+        )
+    ]
+    needed = min(sessions.ENROLLMENT_MIN_FACE_EVIDENCE_STEPS, len(prompts))
+    can_skip = len(evidence) + len(pending) >= needed
+    sessions.record_step_face_match(
+        session, prompt_index, attempt_number, None, None, "skipped",
+        detail=(
+            f"identity=insufficient_frames qualifying_frames={qualifying} "
+            f"min_frames={ENROLL_IDENTITY_MIN_FRAMES} rejected={rejected} "
+            f"face_evidence_steps={len(evidence)} step_passes_without_face="
+            f"{bool(can_skip and liveness_ok)}"
+        ),
+    )
+    step_ok = bool(can_skip and liveness_ok and not session["identity_inconsistent"])
+    sessions.record_prompt_result(
+        session, prompt, step_ok, reaction_ms, prompt_index,
+        attempt_number=attempt_number,
+    )
+    committed = False
+    if step_ok:
+        with _enrollment_stage("verify_prompt.enrollment_commit"):
+            committed = _commit_enrollment_face_encoding(session, phone, prompt_index)
+    if committed and sessions.all_prompt_results_passed(session):
+        detail = "Enrollment complete"
+    elif step_ok:
+        detail = "Enrollment prompt passed"
+    elif not liveness_ok:
+        detail = liveness_detail
+    elif not can_skip:
+        detail = IDENTITY_INSUFFICIENT_FRAMES_DETAIL
+    else:
+        detail = "Enrollment identity continuity failed"
+    return _finalize_response(step_ok, detail, session, prompt_index, phone, extra={
+        "face_match": None,
+        "identity": "insufficient_frames",
+        "liveness_ok": liveness_ok,
+    })
 
 
 def _do_verify_prompt(
@@ -2529,10 +2623,12 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
     candidates = session.get("candidate_encodings")
     if not isinstance(candidates, list) or len(candidates) != len(prompts):
         return False
+    evidence = [candidates[index] for index in successful_indexes
+                if candidates[index] is not None]
+    if len(evidence) < sessions.ENROLLMENT_MIN_FACE_EVIDENCE_STEPS:
+        return False          # too few steps whose face was checked
     try:
-        face_encoding = _mean_encoding(
-            [candidates[index] for index in successful_indexes]
-        )
+        face_encoding = _mean_encoding(evidence)
     except FaceEncodingError:
         logger.exception("Development partial enrollment has invalid face encodings.")
         return False
@@ -3511,8 +3607,213 @@ JOIN_REPORTED_DEAD_REASONS = frozenset({
     "face_mismatch", "face_inconsistent_across_steps", "gaze_identity_unverified",
 })
 
-# Enrollment steps sample dlib like the gaze check.
+# Enrollment steps encode this many evenly spaced identity-quality frames.
 ENROLLMENT_IDENTITY_SAMPLE_FRAMES = 3
+
+# Identity-quality frames for enrollment (steps and heartbeat samples). dlib
+# encodings of turned, moving, eyes-closed or mouth-open frames drift far from
+# the same person's frontal template (live session 7577519e: 0.68-0.82 during
+# nod/turn prompts, 0.15-0.19 for the same face in the gaze check a minute
+# later). A measure that can't be computed (partial landmarks) excludes nothing.
+# - |yaw proxy| at most ENROLL_IDENTITY_MAX_ABS_YAW (turn prompts pass at 0.08,
+#   neutral frames read up to ~0.09 live);
+# - pitch proxy within ENROLL_IDENTITY_MAX_PITCH_DEVIATION of the step's median
+#   (the proxy is not centred on 0: neutral reads 0.10-0.19);
+# - face-box centre moved at most ENROLL_IDENTITY_MAX_MOTION box widths to
+#   either neighbouring frame;
+# - eyes open (cv_engine.eye_openness >= GAZE_CLOSED_EYE_RATIO);
+# - lips at most ENROLL_IDENTITY_MAX_MOUTH_OPENING apart (normalized y; the
+#   nod_open_mouth prompt counts 0.025 as open).
+ENROLL_IDENTITY_MAX_ABS_YAW = float(os.getenv("ENROLL_IDENTITY_MAX_ABS_YAW", "0.12"))
+ENROLL_IDENTITY_MAX_PITCH_DEVIATION = float(
+    os.getenv("ENROLL_IDENTITY_MAX_PITCH_DEVIATION", "0.10")
+)
+ENROLL_IDENTITY_MAX_MOTION = float(os.getenv("ENROLL_IDENTITY_MAX_MOTION", "0.03"))
+ENROLL_IDENTITY_MAX_MOUTH_OPENING = float(
+    os.getenv("ENROLL_IDENTITY_MAX_MOUTH_OPENING", "0.025")
+)
+# A step with fewer identity-quality frames than this skips its face check
+# (identity=insufficient_frames) instead of counting a mismatch.
+ENROLL_IDENTITY_MIN_FRAMES = 2
+
+
+def _identity_frame_quality(landmark_frames, face_boxes, frame_aspect):
+    """One dict per frame: ok, yaw, pitch, motion, eye_openness,
+    mouth_opening and why (the first failed criterion, or None)."""
+    poses = [cv_engine.head_pose_proxies(lm) if lm else None for lm in landmark_frames]
+    pitches = [
+        pose[1] for pose, box in zip(poses, face_boxes)
+        if pose is not None and box is not None
+    ]
+    neutral_pitch = sessions._median(pitches) if len(pitches) > 1 else None
+    centres = [
+        None if box is None
+        else ((box[1] + box[3]) / 2.0, (box[0] + box[2]) / 2.0, max(1, box[1] - box[3]))
+        for box in face_boxes
+    ]
+    out = []
+    for position, (landmarks, box) in enumerate(zip(landmark_frames, face_boxes)):
+        quality = {"ok": False, "yaw": None, "pitch": None, "motion": None,
+                   "eye_openness": None, "mouth_opening": None, "why": None}
+        out.append(quality)
+        if landmarks is None or box is None:
+            quality["why"] = "no_single_face"
+            continue
+        if poses[position] is not None:
+            quality["yaw"], quality["pitch"] = poses[position]
+        x, y, width = centres[position]
+        shifts = [
+            math.hypot(centres[n][0] - x, centres[n][1] - y) / width
+            for n in (position - 1, position + 1)
+            if 0 <= n < len(centres) and centres[n] is not None
+        ]
+        quality["motion"] = max(shifts) if shifts else None
+        quality["eye_openness"] = cv_engine.eye_openness(landmarks, frame_aspect)
+        try:
+            quality["mouth_opening"] = float(getMouthOpening(landmarks))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            quality["mouth_opening"] = None
+        reasons = []
+        if quality["yaw"] is not None and abs(quality["yaw"]) > ENROLL_IDENTITY_MAX_ABS_YAW:
+            reasons.append("turned")
+        if quality["pitch"] is not None and (
+            abs(quality["pitch"] - neutral_pitch) > ENROLL_IDENTITY_MAX_PITCH_DEVIATION
+            if neutral_pitch is not None
+            else abs(quality["pitch"]) > cv_engine.IDENTITY_MAX_ABS_PITCH
+        ):
+            reasons.append("pitched")
+        if quality["motion"] is not None and quality["motion"] > ENROLL_IDENTITY_MAX_MOTION:
+            reasons.append("moving")
+        if (
+            quality["eye_openness"] is not None
+            and quality["eye_openness"] < cv_engine.GAZE_CLOSED_EYE_RATIO
+        ):
+            reasons.append("eyes_closed")
+        if (
+            quality["mouth_opening"] is not None
+            and quality["mouth_opening"] > ENROLL_IDENTITY_MAX_MOUTH_OPENING
+        ):
+            reasons.append("mouth_open")
+        quality["ok"] = not reasons
+        quality["why"] = reasons[0] if reasons else None
+    return out
+
+
+def _enrollment_identity_positions(quality, face_boxes, breaks=()):
+    """(positions, jump_count): ENROLLMENT_IDENTITY_SAMPLE_FRAMES evenly
+    spaced identity-quality frames, plus, for every face-box jump and excused
+    face loss without a chosen frame on one side, the nearest identity-quality
+    frame on that side (a still, frontal frame, never a mid-motion one), so
+    the same face is still checked before and after it."""
+    usable = [position for position, item in enumerate(quality) if item["ok"]]
+    cap = IDENTITY_MAX_SAMPLES_PER_STEP
+    chosen = [
+        usable[i] for i in _evenly_spaced(len(usable), min(ENROLLMENT_IDENTITY_SAMPLE_FRAMES, cap))
+    ]
+    jumps = cv_engine.face_box_jumps(face_boxes)
+    for before, after in [*jumps, *breaks]:
+        if not any(p <= before for p in chosen):
+            side = max((p for p in usable if p <= before), default=None)
+            if side is not None and len(chosen) < cap:
+                chosen.append(side)
+        if not any(p >= after for p in chosen):
+            side = min((p for p in usable if p >= after), default=None)
+            if side is not None and len(chosen) < cap:
+                chosen.append(side)
+    return sorted(set(chosen)), len(jumps)
+
+
+def _step_identity_distances(encoded, stored, references, brackets=()):
+    """Per-sample and step distances for one enrollment step.
+
+    encoded: [(position, encoding)]. Each sample is compared with
+    - the stored template (re-enrollment),
+    - the session's references (heartbeat samples, other steps): the median
+      of its distances to them,
+    - with neither, the element-wise median of this step's samples (a robust
+      centre: one odd sample does not move it).
+    The step is judged by the MEDIAN over its samples of each comparison, so
+    one blurred frame no longer fails it. Separately, for every face-box jump
+    or excused face loss (before, after) with samples on both sides, the
+    median distance between the samples before and after it must also pass:
+    the same face on both sides (a swap hidden in the movement).
+    Returns (step_distance, per_sample [(position, distance)], parts, inliers)
+    where parts holds the medians ("template", "references", "self",
+    "continuity"; None when not computed), step_distance is the largest of
+    them, and inliers are the encodings whose own distance passed."""
+    vectors = [np.asarray(encoding, dtype=float) for _position, encoding in encoded]
+    centre = np.median(np.stack(vectors), axis=0) if vectors else None
+    rows = []
+    for (position, encoding), vector in zip(encoded, vectors):
+        t = sessions.l2_distance(stored, encoding) if stored is not None else None
+        r = (
+            sessions._median([sessions.l2_distance(ref, encoding) for ref in references])
+            if references else None
+        )
+        c = (
+            float(np.linalg.norm(vector - centre))
+            if stored is None and not references else None
+        )
+        rows.append((position, encoding, t, r, c))
+
+    def median_of(index):
+        values = [row[index] for row in rows if row[index] is not None]
+        return sessions._median(values) if values else None
+
+    continuity = []
+    for before, after in brackets:
+        left = [row[1] for row in rows if row[0] <= before]
+        right = [row[1] for row in rows if row[0] >= after]
+        if left and right:
+            continuity.append(sessions._median([
+                sessions.l2_distance(a, b) for a in left for b in right
+            ]))
+    parts = {
+        "template": median_of(2),
+        "references": median_of(3),
+        "self": median_of(4),
+        "continuity": max(continuity) if continuity else None,
+    }
+    per_sample = [
+        (row[0], max([v for v in row[2:] if v is not None], default=None)) for row in rows
+    ]
+    inliers = [
+        row[1] for row, (_position, distance) in zip(rows, per_sample)
+        if distance is None or distance < sessions.IDENTITY_MAX_DISTANCE
+    ]
+    present = [value for value in parts.values() if value is not None]
+    return (max(present) if present else None), per_sample, parts, inliers
+
+
+def _identity_log_detail(per_sample, quality, parts, qualifying, rejected):
+    """samples=pos:distance/yaw/pitch/motion,... worst_sample=pos and the
+    medians behind the decision, for the ENROLL_FACE_MATCH line."""
+    def number(value, digits=3):
+        return "N/A" if value is None else f"{value:.{digits}f}"
+
+    samples = ",".join(
+        f"{position}:{number(distance, 4)}/y{number(quality[position]['yaw'])}"
+        f"/p{number(quality[position]['pitch'])}/m{number(quality[position]['motion'])}"
+        for position, distance in per_sample
+    )
+    scored = [(distance, position) for position, distance in per_sample if distance is not None]
+    worst = max(scored)[1] if scored else "-"
+    return (
+        f"identity=checked qualifying_frames={qualifying} rejected={rejected} "
+        f"template_median={number(parts['template'], 4)} "
+        f"reference_median={number(parts['references'], 4)} "
+        f"self_median={number(parts['self'], 4)} "
+        f"continuity_median={number(parts['continuity'], 4)} "
+        f"samples={samples or '-'} worst_sample={worst}"
+    )
+
+
+def _rejected_summary(quality):
+    counts = {}
+    for item in quality:
+        if not item["ok"]:
+            counts[item["why"]] = counts.get(item["why"], 0) + 1
+    return ",".join(f"{why}:{count}" for why, count in sorted(counts.items())) or "-"
 ENROLLMENT_MIN_SINGLE_FACE_FRACTION = 0.8
 
 # One worker runs ALL dlib work (gaze/join identity, enrollment step

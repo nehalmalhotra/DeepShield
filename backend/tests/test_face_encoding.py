@@ -234,15 +234,16 @@ def test_enrollment_stores_only_a_valid_real_embedding(
 
     try:
         result = main._do_verify_prompt(
-            phone, session_id, 0, ["frame"], [], [], [], None,
-            **reveal_for_verify(main, phone, session_id, 0, 1),
+            # Two frames: a step needs ENROLL_IDENTITY_MIN_FRAMES of them.
+            phone, session_id, 0, ["frame", "frame"], [], [], [], None,
+            **reveal_for_verify(main, phone, session_id, 0, 2),
         )
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
     assert result["ok"] is expected_ok
     # The same known-box encoder as gaze/join: MediaPipe's box, dlib order.
-    assert calls == [[(1, 7, 7, 1)]]
+    assert calls == [[(1, 7, 7, 1)]] * 2
     if expected_ok:
         assert collection.document["face_encoding"] == _valid_encoding().tolist()
         assert len(collection.document["face_encoding"]) == face_utils.ENCODING_DIM
@@ -295,17 +296,18 @@ def test_enrollment_frames_without_a_mediapipe_face_never_reach_dlib(monkeypatch
             phone, session_id, 0,
             [
                 "frame-with-face",
+                "frame-with-face",
                 "frame-with-invalid-box-1",
                 "frame-with-invalid-box-2",
                 "frame-with-invalid-box-3",
                 "frame-without-face",
             ],
-            [1000.0, 1150.0, 1300.0, 1450.0, 1600.0], [], [], None,
-            **reveal_for_verify(main, phone, session_id, 0, 5),
+            [1000.0, 1150.0, 1300.0, 1450.0, 1600.0, 1750.0], [], [], None,
+            **reveal_for_verify(main, phone, session_id, 0, 6),
         )
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert result["ok"] is True
-    assert encoded == [1]
+    assert result["ok"] is True, result
+    assert encoded == [1, 1]
     assert collection.document["face_encoding"] == _valid_encoding().tolist()

@@ -692,23 +692,30 @@ def _active_step_indices(session):
     return sorted(active)
 
 
-def record_step_face_match(session, index, attempt, matched, distance, source):
+def record_step_face_match(session, index, attempt, matched, distance, source,
+                           detail=None):
     """Count a step's face-identity result and log its distance.
 
     A mismatch fails only that step; ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
     mismatched steps in a row end the session (dead_reason=face_mismatch).
-    A matched step resets the count. Returns the session's dead reason.
+    A matched step resets the count. matched=None is a skipped check (too
+    few identity-quality frames): it neither counts nor resets. `detail`
+    is appended to the log line (per-sample distances, the worst sample).
+    Returns the session's dead reason.
     """
     with _GAZE_SESSION_CLAIM_LOCK:
-        if matched:
+        if matched is None:
+            pass
+        elif matched:
             session["consecutive_face_mismatches"] = 0
         else:
             session["consecutive_face_mismatches"] = (
                 session.get("consecutive_face_mismatches", 0) + 1
             )
-        strikes = session["consecutive_face_mismatches"]
+        strikes = session.get("consecutive_face_mismatches", 0)
         ended = (
-            not matched and strikes >= ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
+            matched is False
+            and strikes >= ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
         )
         if ended:
             session["identity_inconsistent"] = True
@@ -717,30 +724,44 @@ def record_step_face_match(session, index, attempt, matched, distance, source):
         dead_reason = session.get("dead_reason")
     ENROLL_LOGGER.info(
         "ENROLL_FACE_MATCH session=%s index=%d attempt=%s source=%s result=%s "
-        "distance=%s threshold=%.2f consecutive_mismatches=%d/%d session_ended=%s",
+        "distance=%s threshold=%.2f consecutive_mismatches=%d/%d session_ended=%s%s",
         gaze_session_tag(session.get("session_id")), index,
         attempt if attempt is not None else "-", source,
-        "match" if matched else "mismatch",
+        "skipped" if matched is None else "match" if matched else "mismatch",
         "N/A" if distance is None else f"{distance:.4f}",
         IDENTITY_MAX_DISTANCE, strikes, ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES,
-        ended,
+        ended, f" {detail}" if detail else "",
     )
     return dead_reason
 
 
-def identity_reference_distance(session, encoding, exclude_index=None):
-    """Largest distance from `encoding` to the session's identity references:
-    the heartbeat samples and every other step's staged encoding (None when
-    there are none yet)."""
-    references = list(session.get("monitor_encodings", [])) + [
+def identity_references(session, exclude_index=None):
+    """The session's identity references: the heartbeat samples and every
+    other step's staged encoding."""
+    return list(session.get("monitor_encodings", [])) + [
         staged for position, staged in enumerate(
             session.get("candidate_encodings", [])
         )
         if position != exclude_index and staged is not None
     ]
+
+
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def identity_reference_distance(session, encoding, exclude_index=None):
+    """Median distance from `encoding` to the session's identity references
+    (None when there are none yet). The median, not the largest: one poor
+    reference must not fail every later comparison (live session 7577519e)."""
+    references = identity_references(session, exclude_index)
     if not references:
         return None
-    return max(l2_distance(reference, encoding) for reference in references)
+    return _median([l2_distance(reference, encoding) for reference in references])
 
 
 def skip_action(session, index):
@@ -1006,13 +1027,34 @@ def stage_candidate_encoding(session, prompt_index, encoding):
     session["candidate_encodings"][prompt_index] = encoding
 
 
+# Steps whose face was checked (a staged encoding) needed before an
+# enrollment is saved. A step may pass without one when too few of its
+# frames were good enough to check identity (identity=insufficient_frames).
+ENROLLMENT_MIN_FACE_EVIDENCE_STEPS = 2
+
+
+def face_evidence_steps(session, exclude_index=None):
+    return [
+        position for position, encoding in enumerate(session.get("candidate_encodings", []))
+        if encoding is not None and position != exclude_index
+    ]
+
+
 def get_candidate_encodings(session):
+    """The staged step encodings, or None with fewer than
+    ENROLLMENT_MIN_FACE_EVIDENCE_STEPS of them."""
     encodings = session.get("candidate_encodings", [])
     if len(encodings) != len(session["prompts"]):
         return None
-    if not encodings or any(encoding is None for encoding in encodings):
+    staged = [encoding for encoding in encodings if encoding is not None]
+    if len(staged) < min(ENROLLMENT_MIN_FACE_EVIDENCE_STEPS, len(encodings)):
         return None
-    return list(encodings)
+    return staged
+
+
+def step_in_progress(session):
+    """True while any enrollment step is revealed and not yet answered."""
+    return bool(_active_step_indices(session))
 
 
 def record_prompt_result(
