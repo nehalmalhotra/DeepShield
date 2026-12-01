@@ -33,8 +33,26 @@ export const TRUST_SIGNALS = [
 
 const STATUS_BADGE = { verified: "green", unverified: "red", checking: "grey" };
 
+// Server reasons that mean "no verdict is possible yet", never a failure:
+// too little signal weight available, or a behavioural baseline that is
+// provisional or missing. The server marks the latter two unverified (red);
+// they are shown neutral grey. Red "High risk" stays for real failures
+// (failed liveness, face mismatch, identity not verified, a low fused score).
+export const NOT_ENOUGH_DATA_REASONS = new Set([
+  "insufficient_signals",
+  "BASELINE_PROVISIONAL",
+  "NO_BASELINE",
+]);
+export const NOT_ENOUGH_DATA_LABEL = "Not enough data yet";
+
+function notEnoughData(summary) {
+  const reason = summary?.trust_dashboard?.reason ?? summary?.verification_result?.reason;
+  return NOT_ENOUGH_DATA_REASONS.has(reason);
+}
+
 /** "green" | "yellow" | "red" | "grey" for one participant. */
 export function trustBadgeKey(summary, member) {
+  if (notEnoughData(summary)) return "grey";
   const badge = summary?.trust_dashboard?.badge;
   if (Object.hasOwn(BADGE_LABELS, badge)) return badge;
   // A server without trust_dashboard: fall back to the fused status.
@@ -48,7 +66,8 @@ export function trustBadgeKey(summary, member) {
 /** { key, label, pill } for one participant's badge. */
 export function trustBadge(summary, member) {
   const key = trustBadgeKey(summary, member);
-  return { key, label: BADGE_LABELS[key], pill: BADGE_PILL[key] };
+  const label = notEnoughData(summary) ? NOT_ENOUGH_DATA_LABEL : BADGE_LABELS[key];
+  return { key, label, pill: BADGE_PILL[key] };
 }
 
 /** Badge colour for a single 0-1 score, or "grey" when there is none. */
