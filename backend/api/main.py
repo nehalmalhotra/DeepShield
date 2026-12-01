@@ -45,6 +45,7 @@ from config import APP_ENV, settings
 import appearance
 import cv_engine
 import log_hygiene
+from phone_numbers import normalize_phone, normalize_phone_or_none
 import ml_signals
 import sessions
 import rooms
@@ -578,9 +579,15 @@ def require_auth(authorization: str = Header(None)):
     token = authorization.split(" ", 1)[1].strip()
 
     try:
-        return decode_token(token)
+        payload = decode_token(token)
     except TokenError as exc:
         raise HTTPException(status_code=401, detail=exc.reason)
+    # A token issued before phone normalisation carries the number as typed
+    # (10 digits or +91...): every lookup uses the canonical E.164 form.
+    canonical = normalize_phone_or_none(payload.get("phone"))
+    if canonical is not None:
+        payload["phone"] = canonical
+    return payload
 
 
 # ── Request Models ────────────────────────────────────────────────────────────
@@ -591,10 +598,8 @@ class SendOtpRequest(BaseModel):
     @field_validator("phone")
     @classmethod
     def validate_phone(cls, value):
-        if not ((len(value) == 10 and value.isdigit()) or
-                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
-            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
-        return value
+        # One canonical form (E.164) whichever way the number was typed.
+        return normalize_phone(value)
 
 
 class VerifyOtpRequest(BaseModel):
@@ -604,10 +609,8 @@ class VerifyOtpRequest(BaseModel):
     @field_validator("phone")
     @classmethod
     def validate_phone(cls, value):
-        if not ((len(value) == 10 and value.isdigit()) or
-                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
-            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
-        return value
+        # One canonical form (E.164) whichever way the number was typed.
+        return normalize_phone(value)
 
 
 class EnrollmentConsentRequest(BaseModel):
@@ -1087,6 +1090,7 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
 def _do_send_otp(phone, name):
     if not phone or not name:
         raise HTTPException(status_code=400, detail="phone and name are required")
+    phone = _canonical_phone(phone)
     if is_otp_on_cooldown(phone):
         raise HTTPException(status_code=429, detail="otp_cooldown")
 
@@ -1143,7 +1147,9 @@ def _upsert_user(phone, name):
     different name cannot rename an enrolled identity that other people in a
     call see. Returns the name now stored on the record, which is what the
     JWT and every call session carry -- never the newly submitted one.
+    `phone` is stored in its canonical E.164 form (phone_numbers.py).
     """
+    phone = _canonical_phone(phone)
     user = users_collection.find_one({"phone": phone})
 
     if user is None:
@@ -1165,9 +1171,17 @@ def _upsert_user(phone, name):
     return stored_name
 
 
+def _canonical_phone(phone):
+    try:
+        return normalize_phone(phone)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid_phone") from None
+
+
 def _do_verify_otp(phone, otp):
     if not phone or not otp:
         raise HTTPException(status_code=400, detail="phone and otp are required")
+    phone = _canonical_phone(phone)
 
     # Read the name off the OTP record first — verify_otp() consumes it.
     name = get_otp_name(phone)

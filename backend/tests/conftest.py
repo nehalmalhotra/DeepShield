@@ -15,7 +15,31 @@ os.environ["DEEPSHIELD_DLIB_SUBPROCESS"] = "false"
 os.environ["DEEPSHIELD_GENCONVIT_ENABLED"] = "false"
 
 
-import pytest
+# The team's MongoDB (Atlas) is shared: no test may ever connect to it. Any
+# real client construction fails loudly; tests that exercise the connection
+# code (test_mongo.py) patch database.mongo.MongoClient with a fake.
+import pymongo  # noqa: E402
+
+
+class _NoRealMongoClient:
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError("tests must never connect to a real MongoDB")
+
+
+pymongo.MongoClient = _NoRealMongoClient
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_database():
+    import database.mongo as mongo
+
+    assert os.environ["MONGO_URI"] == "disabled-for-tests"
+    assert mongo.MongoClient is _NoRealMongoClient or mongo.MongoClient is None
+    assert mongo.client is None, "a test connected to MongoDB"
+    yield
+    assert mongo.client is None or not isinstance(mongo.client, pymongo.mongo_client.MongoClient),         "a test connected to MongoDB"
 
 
 @pytest.fixture(autouse=True)

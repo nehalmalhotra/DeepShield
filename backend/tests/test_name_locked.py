@@ -85,7 +85,7 @@ def _call_token(client, jwt, phone):
 
 
 def test_second_login_with_a_different_name_keeps_the_original(client):
-    phone = "9222200021"
+    phone = "+919222200021"
 
     first_jwt = _otp_login(client, phone, "Ada Lovelace")
     assert decode_token(first_jwt)["name"] == "Ada Lovelace"
@@ -98,7 +98,7 @@ def test_second_login_with_a_different_name_keeps_the_original(client):
 
 
 def test_call_me_still_shows_the_original_name(client):
-    phone = "9222200022"
+    phone = "+919222200022"
 
     _otp_login(client, phone, "Grace Hopper")
     main.users_collection.update_one(
@@ -116,7 +116,7 @@ def test_call_me_still_shows_the_original_name(client):
 
 
 def test_the_room_shows_the_original_name(client):
-    phone = "9222200023"
+    phone = "+919222200023"
 
     _otp_login(client, phone, "Alan Turing")
     main.users_collection.update_one(
@@ -135,7 +135,7 @@ def test_the_room_shows_the_original_name(client):
 
 def test_a_record_with_no_name_yet_still_accepts_one(client):
     """Write-once, not write-never: a nameless legacy record gets filled in."""
-    phone = "9222200024"
+    phone = "+919222200024"
     main.users_collection.insert_one({"phone": phone, "name": None})
 
     jwt = _otp_login(client, phone, "Backfilled")

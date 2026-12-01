@@ -88,7 +88,7 @@ def _call_token(client, jwt, phone):
 
 
 def test_verify_otp_mints_a_twelve_hex_member_id(client):
-    phone = "9111100011"
+    phone = "+919111100011"
     _verified_user(client, phone, "Ada")
 
     record = main.users_collection.find_one({"phone": phone})
@@ -99,7 +99,7 @@ def test_verify_otp_mints_a_twelve_hex_member_id(client):
 
 
 def test_member_id_is_stable_across_repeat_logins(client):
-    phone = "9111100012"
+    phone = "+919111100012"
     _verified_user(client, phone, "Ada")
     first = main.users_collection.find_one({"phone": phone})["member_id"]
 
@@ -110,7 +110,7 @@ def test_member_id_is_stable_across_repeat_logins(client):
 
 
 def test_join_verify_backfills_a_missing_member_id(client):
-    phone = "9111100013"
+    phone = "+919111100013"
     main.users_collection.insert_one({
         "phone": phone, "name": "Legacy", "face_encoding": [0.1] * 128,
         **_identity_fields(),
@@ -126,7 +126,7 @@ def test_join_verify_backfills_a_missing_member_id(client):
 
 
 def test_matching_phone_suffixes_get_distinct_ids_and_both_appear(client):
-    alice_phone, bob_phone = "9876543210", "9000003210"
+    alice_phone, bob_phone = "+919876543210", "+919000003210"
     alice_jwt = _verified_user(client, alice_phone, "Alice")
     bob_jwt = _verified_user(client, bob_phone, "Bob")
 
@@ -153,7 +153,7 @@ def test_matching_phone_suffixes_get_distinct_ids_and_both_appear(client):
 
 
 def test_room_snapshot_carries_self_member_id(client):
-    alice_phone, bob_phone = "9876543211", "9000003211"
+    alice_phone, bob_phone = "+919876543211", "+919000003211"
     alice_call = _call_token(client, _verified_user(client, alice_phone, "Alice"), alice_phone)
     bob_call = _call_token(client, _verified_user(client, bob_phone, "Bob"), bob_phone)
 

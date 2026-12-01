@@ -71,7 +71,7 @@ def _identity_fields():
 
 
 def test_verify_otp_creates_user_with_name_and_name_claim(client):
-    phone = "9000000001"
+    phone = "+919000000001"
 
     response = _verify_otp(client, phone, "Ada Lovelace")
 
@@ -85,7 +85,7 @@ def test_verify_otp_creates_user_with_name_and_name_claim(client):
 
 
 def test_enrollment_updates_the_same_record_instead_of_adding_one(client):
-    phone = "9000000002"
+    phone = "+919000000002"
     _verify_otp(client, phone, "Grace Hopper")
 
     main.users_collection.update_one(
@@ -101,7 +101,7 @@ def test_enrollment_updates_the_same_record_instead_of_adding_one(client):
 
 
 def test_join_verify_404s_for_a_user_with_no_face_encoding(client):
-    phone = "9000000003"
+    phone = "+919000000003"
     token = _verify_otp(client, phone, "Not Enrolled").json()["token"]
 
     response = client.post(
@@ -115,7 +115,7 @@ def test_join_verify_404s_for_a_user_with_no_face_encoding(client):
 
 
 def test_call_session_name_is_the_enrolled_name(client, monkeypatch):
-    phone = "9000000004"
+    phone = "+919000000004"
     token = _verify_otp(client, phone, "Alan Turing").json()["token"]
     main.users_collection.update_one(
         {"phone": phone},

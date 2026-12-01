@@ -271,14 +271,14 @@ def test_gaze_verify_passes_end_to_end_via_real_extract_landmarks_pipeline(monke
     client = TestClient(m.app)
     # A join gaze session also checks each step's face against the enrolled
     # one (dlib is stubbed here; this test is about the landmark path).
-    enrolled = {"phone": "9876543210", "face_encoding": [0.1] * 128}
+    enrolled = {"phone": "+919876543210", "face_encoding": [0.1] * 128}
     monkeypatch.setattr(
         m, "users_collection",
-        MagicMock(find_one=lambda query: enrolled if query == {"phone": "9876543210"} else None),
+        MagicMock(find_one=lambda query: enrolled if query == {"phone": "+919876543210"} else None),
     )
     monkeypatch.setattr(m.ml_signals, "compute_encoding_at", lambda _frame, _box: [0.1] * 128)
 
-    headers = {"Authorization": f"Bearer {issue_token('9876543210')}"}
+    headers = {"Authorization": f"Bearer {issue_token('+919876543210')}"}
 
     r = client.get("/enroll/gaze-challenge", params={"dot_count": 1}, headers=headers)
     session_id = r.json()["session_id"]

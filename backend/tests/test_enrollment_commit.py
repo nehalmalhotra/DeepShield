@@ -13,7 +13,7 @@ import sessions
 from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
-PHONE = "9876543210"
+PHONE = "+919876543210"
 PROMPTS = ["blink_smile", "blink_nod"]
 Point = namedtuple("Point", "x y z")
 

@@ -23,7 +23,7 @@ import rooms
 import sessions
 from auth_jwt import issue_token
 
-PHONE = "9876543210"
+PHONE = "+919876543210"
 
 
 @pytest.fixture(autouse=True)

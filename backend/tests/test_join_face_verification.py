@@ -89,7 +89,7 @@ def _enrolled_user(phone, **fields):
 
 def test_join_matches_mean_of_multiple_server_generated_encodings(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000001"
+    phone = "+917000000001"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     outputs = iter(([0.0] * 128, [0.01] * 128))
@@ -107,7 +107,7 @@ def test_join_matches_mean_of_multiple_server_generated_encodings(join_setup, mo
 
 def test_join_rejects_mismatching_embedding_without_issuing_token(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000002"
+    phone = "+917000000002"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     stub_face_pipeline(monkeypatch, main, lambda _frame: [1.0] * 128)
@@ -121,7 +121,7 @@ def test_join_rejects_mismatching_embedding_without_issuing_token(join_setup, mo
 
 def test_join_rejects_missing_enrollment_without_issuing_token(join_setup):
     client, _users = join_setup
-    phone = "7000000003"
+    phone = "+917000000003"
     gaze_id = _passed_gaze_session(phone)
 
     response = _request_join(client, phone, gaze_id, ["frame"])
@@ -139,7 +139,7 @@ def test_join_rejects_incomplete_identity_verification(
     join_setup, monkeypatch, identity_status, checks_passed
 ):
     client, users = join_setup
-    phone = "7000000010"
+    phone = "+917000000010"
     users.insert_one(_enrolled_user(
         phone,
         identity_verification={
@@ -166,7 +166,7 @@ def test_provisional_behavioral_baseline_does_not_block_eligible_join(
     join_setup, monkeypatch
 ):
     client, users = join_setup
-    phone = "7000000011"
+    phone = "+917000000011"
     users.insert_one(_enrolled_user(
         phone,
         behavioral_profile={
@@ -192,7 +192,7 @@ def test_development_partial_identity_can_join_after_gaze_and_face_match(
     join_setup, monkeypatch, checks_passed
 ):
     client, users = join_setup
-    phone = "7000000014"
+    phone = "+917000000014"
     monkeypatch.setattr(main, "APP_ENV", "development")
     monkeypatch.setenv("APP_ENV", "development")
     users.insert_one(_enrolled_user(
@@ -222,7 +222,7 @@ def test_development_partial_join_does_not_require_new_marker(
     join_setup, monkeypatch
 ):
     client, users = join_setup
-    phone = "7000000019"
+    phone = "+917000000019"
     monkeypatch.setattr(main, "APP_ENV", "development")
     monkeypatch.setenv("APP_ENV", "development")
     users.insert_one(_enrolled_user(
@@ -249,7 +249,7 @@ def test_production_does_not_allow_development_partial_identity_to_join(
     join_setup, monkeypatch, checks_passed
 ):
     client, users = join_setup
-    phone = "7000000015"
+    phone = "+917000000015"
     monkeypatch.setattr(main, "APP_ENV", "production")
     monkeypatch.setenv("APP_ENV", "production")
     users.insert_one(_enrolled_user(
@@ -278,7 +278,7 @@ def test_development_partial_identity_with_zero_checks_cannot_join(
     join_setup, monkeypatch
 ):
     client, users = join_setup
-    phone = "7000000017"
+    phone = "+917000000017"
     monkeypatch.setattr(main, "APP_ENV", "development")
     monkeypatch.setenv("APP_ENV", "development")
     users.insert_one(_enrolled_user(
@@ -306,7 +306,7 @@ def test_development_partial_identity_with_zero_checks_cannot_join(
 
 def test_production_still_allows_fully_verified_identity(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000018"
+    phone = "+917000000018"
     monkeypatch.setattr(main, "APP_ENV", "production")
     monkeypatch.setenv("APP_ENV", "production")
     users.insert_one(_enrolled_user(phone))
@@ -322,7 +322,7 @@ def test_production_still_allows_fully_verified_identity(join_setup, monkeypatch
 
 def test_profile_reports_identity_gaze_and_behavioral_baseline_separately(join_setup):
     client, users = join_setup
-    phone = "7000000012"
+    phone = "+917000000012"
     users.insert_one(_enrolled_user(
         phone,
         behavioral_profile={
@@ -366,7 +366,7 @@ def test_profile_reports_development_partial_access_without_marking_verified(
     join_setup, monkeypatch, checks_passed
 ):
     client, users = join_setup
-    phone = "7000000016"
+    phone = "+917000000016"
     monkeypatch.setattr(main, "APP_ENV", "development")
     monkeypatch.setenv("APP_ENV", "development")
     users.insert_one(_enrolled_user(
@@ -406,7 +406,7 @@ def test_profile_requires_authentication(join_setup):
 
 def test_legacy_profile_requires_three_distinct_successful_prompt_summaries():
     user = _enrolled_user(
-        "7000000013",
+        "+917000000013",
         identity_verification=None,
         behavioral_profile={
             "enrollment_sessions": [{
@@ -431,7 +431,7 @@ def test_legacy_profile_requires_three_distinct_successful_prompt_summaries():
 
 def test_join_rejects_identity_without_valid_enrollment_consent(join_setup):
     client, users = join_setup
-    phone = "7000000014"
+    phone = "+917000000014"
     user = _enrolled_user(phone)
     user.pop("enrollment_consent")
     users.insert_one(user)
@@ -448,7 +448,7 @@ def test_join_rejects_identity_without_valid_enrollment_consent(join_setup):
 
 def test_join_rejects_empty_or_undecodable_frames(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000004"
+    phone = "+917000000004"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
 
@@ -476,7 +476,7 @@ def test_join_rejects_empty_or_undecodable_frames(join_setup, monkeypatch):
 )
 def test_join_rejects_unusable_face_encodings(join_setup, monkeypatch, encoding, detail):
     client, users = join_setup
-    phone = "7000000005"
+    phone = "+917000000005"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
 
@@ -494,7 +494,7 @@ def test_join_rejects_unusable_face_encodings(join_setup, monkeypatch, encoding,
 
 def test_join_rejects_client_supplied_match_score(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000006"
+    phone = "+917000000006"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)
@@ -509,7 +509,7 @@ def test_join_rejects_client_supplied_match_score(join_setup, monkeypatch):
 
 def test_gaze_session_cannot_mint_multiple_call_tokens(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000007"
+    phone = "+917000000007"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)
@@ -524,7 +524,7 @@ def test_gaze_session_cannot_mint_multiple_call_tokens(join_setup, monkeypatch):
 
 def test_failed_face_check_consumes_gaze_session(join_setup, monkeypatch):
     client, users = join_setup
-    phone = "7000000008"
+    phone = "+917000000008"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     stub_face_pipeline(monkeypatch, main, lambda _frame: [1.0] * 128)
@@ -540,7 +540,7 @@ def test_failed_face_check_consumes_gaze_session(join_setup, monkeypatch):
 
 def test_concurrent_join_requests_can_claim_gaze_session_only_once(join_setup, monkeypatch):
     _client, users = join_setup
-    phone = "7000000009"
+    phone = "+917000000009"
     users.insert_one(_enrolled_user(phone))
     gaze_id = _passed_gaze_session(phone)
     stub_face_pipeline(monkeypatch, main, lambda _frame: [0.0] * 128)

@@ -259,7 +259,7 @@ export default function LoginPage() {
                 <button
                   className="btn btn-primary btn-lg btn-block otp-btn"
                   onClick={handleSendOtp}
-                  disabled={!(phone.replace(/\s/g, "").match(/^(\d{10}|\+91\d{10})$/)) || !fullName.trim()}
+                  disabled={!(phone.replace(/[\s\-.()]/g, "").match(/^(0?\d{10}|\+?91\d{10})$/)) || !fullName.trim()}
                 >
                   Send OTP
                 </button>

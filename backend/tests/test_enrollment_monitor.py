@@ -13,8 +13,8 @@ from test_support import stub_mediapipe
 from auth_jwt import issue_token
 
 
-PHONE_A = "9000000001"
-PHONE_B = "9000000002"
+PHONE_A = "+919000000001"
+PHONE_B = "+919000000002"
 
 
 def _session(phone=PHONE_A):

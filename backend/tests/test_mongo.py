@@ -151,18 +151,18 @@ def test_user_creation_and_retrieval_continue_working(monkeypatch):
     collection = mongo._InMemoryCollection()
     monkeypatch.setattr(main, "users_collection", collection)
 
-    stored_name = main._upsert_user("9000000101", "Ada Lovelace")
-    user = collection.find_one({"phone": "9000000101"})
+    stored_name = main._upsert_user("+919000000101", "Ada Lovelace")
+    user = collection.find_one({"phone": "+919000000101"})
 
     assert stored_name == "Ada Lovelace"
     assert user["name"] == "Ada Lovelace"
-    assert user["phone"] == "9000000101"
+    assert user["phone"] == "+919000000101"
     assert user["member_id"]
 
 
 def test_existing_user_updates_preserve_ids_and_face_enrollment(monkeypatch):
     collection = mongo._InMemoryCollection()
-    phone = "9000000102"
+    phone = "+919000000102"
     face_encoding = [0.25] * 128
     baseline = {"reaction": 0.4}
     liveness_sessions = [{"ok": True}]

@@ -23,7 +23,7 @@ from auth_jwt import issue_token
 from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
-PHONE = "9000000071"
+PHONE = "+919000000071"
 
 
 def _session():

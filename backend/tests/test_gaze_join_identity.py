@@ -166,7 +166,7 @@ class _GazeDriver:
         self.users = users
 
     def enrolled_user(self):
-        phone = str(next(_PHONES))
+        phone = "+91" + str(next(_PHONES))
         now = datetime.now(timezone.utc)
         self.users.documents[phone] = {
             "phone": phone,
