@@ -411,10 +411,11 @@ GAZE_MIN_BASELINE_FRAMES = _positive_int_env("GAZE_MIN_BASELINE_FRAMES", 2)
 # ms, and a frame's timestamp is when the client drew it, after camera
 # latency, so measured latency only reads longer). An attempt whose eye
 # movement starts earlier was not a reaction to the dot: it fails as
-# reaction_too_fast. Onset is the first frame of the unbroken run of frames
-# at least GAZE_REACTION_ONSET_FRACTION of the axis minimum toward the
-# target that ends at the first frame reaching the minimum, so a single
-# noisy frame long before the move does not count as the start.
+# reaction_too_fast. Onset is the first post-target frame whose displacement
+# along the judged axis reaches GAZE_REACTION_ONSET_FRACTION of that
+# attempt's own peak displacement. Relative to the peak, baseline noise
+# (live: +-0.01 around target onset, which a fixed 0.02 cut read as the
+# start, 6 ms after the target) does not count as the start of the move.
 GAZE_MIN_REACTION_MS = _positive_float_env("GAZE_MIN_REACTION_MS", 120.0)
 GAZE_REACTION_ONSET_FRACTION = _positive_float_env("GAZE_REACTION_ONSET_FRACTION", 0.5)
 
@@ -754,28 +755,25 @@ def _gaze_result(passed, reason, baseline, dx, dy, x_required, y_required,
     return result
 
 
-def gaze_reaction_onset(values, elapsed, baseline_val, sign, minimum,
-                        fraction=None):
+def gaze_reaction_onset(values, elapsed, baseline_val, sign, fraction=None):
     """Milliseconds after the target appeared at which the eyes started
-    toward it on one axis, or None (never reached `minimum`, or no timing).
+    toward it on one axis, or None (no movement toward it, or no timing).
 
-    The start is the first frame of the unbroken run of frames displaced at
-    least fraction * minimum toward the target (`sign`) that ends at the
-    first frame displaced `minimum` or more."""
+    `values` are the post-target frames in order. The start is the first of
+    them displaced toward the target (`sign`) by at least `fraction`
+    (GAZE_REACTION_ONSET_FRACTION) of the largest such displacement."""
     if fraction is None:
         fraction = GAZE_REACTION_ONSET_FRACTION
     if not values or elapsed is None or len(elapsed) != len(values):
         return None
     displacement = [(value - baseline_val) * sign for value in values]
-    arrival = next(
-        (position for position, value in enumerate(displacement) if value >= minimum),
-        None,
-    )
-    if arrival is None:
+    peak = max(displacement)
+    if peak <= 0:
         return None
-    onset = arrival
-    while onset > 0 and displacement[onset - 1] >= minimum * fraction:
-        onset -= 1
+    onset = next(
+        position for position, value in enumerate(displacement)
+        if value >= fraction * peak
+    )
     return elapsed[onset]
 
 
@@ -849,12 +847,12 @@ def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance, phases=None,
     if x_required:
         measured["reaction_axis"] = "x"
         measured["reaction_ms"] = gaze_reaction_onset(
-            gx_values, evaluation_elapsed, baseline_x, x_sign, GAZE_MOVEMENT_MIN_X,
+            gx_values, evaluation_elapsed, baseline_x, x_sign,
         )
     elif has_y:
         measured["reaction_axis"] = "y"
         measured["reaction_ms"] = gaze_reaction_onset(
-            gy_values, evaluation_elapsed, baseline_y, y_sign, GAZE_MOVEMENT_MIN_Y,
+            gy_values, evaluation_elapsed, baseline_y, y_sign,
         )
 
     if not x_required and (not has_y or mode == "off"):

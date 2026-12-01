@@ -396,19 +396,50 @@ def test_a_movement_sooner_than_the_minimum_reaction_fails():
     assert _reaction_capture(1)["passed"] is True     # 150 ms
 
 
-def test_onset_is_the_start_of_the_run_into_the_target_not_an_early_noisy_frame():
+def test_onset_is_half_the_peak_not_an_early_noisy_frame():
     rest = face()
-    half = face(iris_dx=gx_offset(0.025))              # >= half the 0.04 minimum
+    half = face(iris_dx=gx_offset(0.025))              # a quarter of the 0.1 peak
     moved = face(iris_dx=gx_offset(0.1))
-    # 50 ms: a noise frame; 150 ms: back at rest; 250 ms: starting; 350 ms: there.
+    # 50 ms: a noise frame; 150 ms: back at rest; 250 ms: drifting; 350 ms: there.
     landmarks, timestamps, shown = timed(
         [rest] * 5, [half, rest, half] + [moved] * 12, still_frames=0,
     )
     detail = cv_engine.gaze_check_detail(
         landmarks, 1.0, 0.0, timestamps=timestamps, target_shown_at=shown,
     )
-    assert detail["reaction_ms"] == pytest.approx(250.0)
+    assert detail["reaction_ms"] == pytest.approx(350.0)
     assert detail["passed"] is True
+
+
+LIVE_3A8EC06C_X = [-0.0139, 0.0127, -0.0186, -0.0086, 0.0091, 0.0127, 0.0148, 0.012, 0.0177, 0.0526, 0.0544, 0.0366, 0.0616, 0.0601, 0.0675, 0.0608, 0.0714, 0.064, 0.0509, 0.0319, 0.0472, 0.0342, 0.0516, 0.0581, 0.0515]
+
+
+def test_live_session_3a8ec06c_baseline_noise_is_not_a_too_fast_reaction():
+    """Live session 3a8ec06c index=1 attempt=1 (target (1,-1), frames every
+    100 ms, the target appearing 495 ms into the capture): the old rule read
+    the +-0.01 noise on frames 5-8 as the start (reaction_ms=6) and failed a
+    genuine attempt whose eyes moved at frame 9. Replayed from its logged x."""
+    x = LIVE_3A8EC06C_X
+    frames = [face(iris_dx=gx_offset(value)) for value in x]
+    timestamps = [1000.0 + 100.0 * i for i in range(len(frames))]
+    shown = timestamps[0] + 495.0
+    detail = cv_engine.gaze_check_detail(
+        frames, 1.0, -1.0, timestamps=timestamps, target_shown_at=shown,
+        frame_aspect=ASPECT,
+    )
+    assert (detail["baseline_frame_count"], detail["target_frame_count"]) == (5, 20)
+    assert detail["baseline"][0] == pytest.approx(-0.0086, abs=1e-4)
+    assert detail["dx"] == pytest.approx(0.0800, abs=1e-4)
+    # Frame 9: 900 ms into the capture, 405 ms after the target appeared.
+    assert detail["reaction_ms"] == pytest.approx(405.0)
+    assert (detail["passed"], detail["reason"]) == (True, "pass")
+    # The same eyes 30 ms after the target are still too fast.
+    early = cv_engine.gaze_check_detail(
+        frames, 1.0, -1.0, timestamps=timestamps, target_shown_at=timestamps[9] - 30,
+        frame_aspect=ASPECT,
+    )
+    assert early["reaction_ms"] == pytest.approx(30.0)
+    assert early["reason"] == "reaction_too_fast"
 
 
 def test_an_untimed_capture_has_no_reaction_and_is_not_rejected_for_it():
@@ -417,10 +448,13 @@ def test_an_untimed_capture_has_no_reaction_and_is_not_rejected_for_it():
     assert detail["reaction_ms"] is None and detail["passed"] is True
 
 
-def test_the_onset_helper_without_a_movement_is_none():
-    assert cv_engine.gaze_reaction_onset([0.0, 0.01], [10.0, 20.0], 0.0, 1.0, 0.04) is None
-    assert cv_engine.gaze_reaction_onset([0.05], None, 0.0, 1.0, 0.04) is None
-    assert cv_engine.gaze_reaction_onset([0.0, 0.05], [10.0, 20.0], 0.0, -1.0, 0.04) is None
+def test_the_onset_helper():
+    onset = cv_engine.gaze_reaction_onset
+    assert onset([0.0, 0.01, 0.04, 0.08], [10.0, 20.0, 30.0, 40.0], 0.0, 1.0) == 30.0
+    assert onset([0.0, 0.0], [10.0, 20.0], 0.0, 1.0) is None          # never moved
+    assert onset([0.05], None, 0.0, 1.0) is None                       # no timing
+    assert onset([0.0, 0.05], [10.0, 20.0], 0.0, -1.0) is None         # only away
+    assert onset([0.0, 0.03, 0.08], [10.0, 20.0, 30.0], 0.0, 1.0, fraction=0.3) == 20.0
 
 
 # ── server wiring (api/main.py) ────────────────────────────────────────────
