@@ -3938,11 +3938,30 @@ def _reset_liveness_schedule(call_session):
     call_session["last_liveness_challenge_status"] = "passed"
 
 
+# Room lifecycle lines. Rooms live only in this process's memory, so a
+# restart forgets every room: process_started / pid on each line show
+# whether a room_not_found came from a different or restarted process.
+ROOM_LOGGER = sessions.stderr_logger("deepshield.rooms")
+PROCESS_STARTED_AT = datetime.now(timezone.utc)
+
+
+def _log_room_event(event, room_id, member_id=None):
+    # room_id may come straight from the URL: never let it forge log lines.
+    safe_room = re.sub(r"[^A-Za-z0-9]", "?", str(room_id))[:16] or "-"
+    ROOM_LOGGER.info(
+        "ROOM_EVENT event=%s room=%s member=%s rooms_in_process=%d "
+        "process_started=%s pid=%d",
+        event, safe_room, member_id or "-", len(rooms.ROOMS),
+        PROCESS_STARTED_AT.isoformat(timespec="seconds"), os.getpid(),
+    )
+
+
 @app.post("/call/rooms")
 async def create_call_room(call_session: dict = Depends(require_call_token)):
     previous_room_id = call_session.get("room_id")
     room_id = rooms.create_room()
     member_id = _join_room(call_session, room_id)
+    _log_room_event("create", room_id, member_id)
     call_session["room_id"] = room_id
     _reset_liveness_schedule(call_session)
     if previous_room_id and previous_room_id != room_id:
@@ -3960,7 +3979,9 @@ async def join_call_room(room_id: str, call_session: dict = Depends(require_call
     try:
         member_id = _join_room(call_session, room_id)
     except rooms.RoomNotFoundError:
+        _log_room_event("join_not_found", room_id, _member_id(call_session))
         raise HTTPException(status_code=404, detail="room_not_found")
+    _log_room_event("join", room_id, member_id)
     call_session["room_id"] = room_id
     if previous_room_id != room_id:
         _reset_liveness_schedule(call_session)
