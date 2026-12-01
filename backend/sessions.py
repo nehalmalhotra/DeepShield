@@ -95,6 +95,14 @@ ACTION_LOGGER = stderr_logger("deepshield.liveness_action")
 # ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS.
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 5
+# This many heartbeats in a row with a counted second face (one at least
+# ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO of the primary, see main.py) are a
+# continuity break too: the step in progress fails and is retried, the
+# session goes on. One such heartbeat alone is tolerated as a false
+# detection. Between steps nothing fails, but the client is told.
+CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES = _positive_int_env(
+    "CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES", 2,
+)
 ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS = _positive_float_env(
     "ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS", 15,
 )
@@ -864,7 +872,7 @@ def _excuse_missing_face(session, timestamp_ms):
     return False
 
 
-def check_monitor_continuity(session, timestamps, face_present_flags):
+def check_monitor_continuity(session, timestamps, face_present_flags, face_counts=None):
     """Update session continuity flag from a batch of monitor frames.
 
     timestamps: list of ms (float) or None, one per monitor frame.
@@ -872,10 +880,25 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
     or not), or None for a heartbeat that ARRIVED but was not processed
     (server busy / rate limited): it proves the client is still sending, so
     it counts against the gap, but says nothing about the face.
+    face_counts: optional, one per monitor frame: the face count as
+    enrollment counts it (2 = a second face large enough to matter), or
+    None when unknown. CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES such
+    heartbeats in a row break step continuity like a no-face streak.
     """
     consecutive_no_face = session.setdefault("monitor_consecutive_no_face", 0)
+    consecutive_multiple = session.setdefault("monitor_consecutive_multiple_faces", 0)
 
     for i, present in enumerate(face_present_flags):
+        count = face_counts[i] if face_counts is not None and i < len(face_counts) else None
+        if present is not None and count is not None:
+            # Only a processed heartbeat says anything about extra faces.
+            consecutive_multiple = consecutive_multiple + 1 if count >= 2 else 0
+        if consecutive_multiple >= CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES:
+            _break_step_continuity(
+                session, f"multiple_faces count={consecutive_multiple}"
+            )
+            consecutive_multiple = 0
+
         ts = timestamps[i] if i < len(timestamps) else None
         previous_ts = session["last_monitor_ts"]
 
@@ -918,6 +941,7 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
             consecutive_no_face = 0
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
+    session["monitor_consecutive_multiple_faces"] = consecutive_multiple
     if session.get("last_monitor_ts") is not None:
         session["face_loss_windows"] = [
             window for window in session.get("face_loss_windows", [])

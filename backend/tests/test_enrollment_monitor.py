@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import time
 
 import numpy as np
 import pytest
@@ -125,3 +126,59 @@ def test_monitor_request_id_is_echoed_and_logged(caplog):
         and "stage=monitor.request" in record.getMessage()
         for record in caplog.records
     )
+
+
+_FACE = [main.cv_engine.Point(0.2, 0.2, 0.0), main.cv_engine.Point(0.8, 0.8, 0.0)]
+
+
+def _post_heartbeats(monkeypatch, primary_face_results):
+    """POST one heartbeat per (landmarks, face_count, ratio) MediaPipe result."""
+    import cv_engine
+
+    session_id, session = _session()
+    sessions.reveal(session_id, 0, now_ms=time.time() * 1000)
+    # No background dlib identity sample: only continuity is under test.
+    session["monitor_identity_pending"] = True
+    users = mongo._InMemoryCollection()
+    users.insert_one({"phone": PHONE_A, "member_id": "member-a"})
+    monkeypatch.setattr(main, "users_collection", users)
+    monkeypatch.setattr(main, "_decode_frame", lambda _data: np.zeros((8, 8, 3), np.uint8))
+    results = iter(primary_face_results)
+    monkeypatch.setattr(cv_engine, "extract_primary_face", lambda _frame: next(results))
+    client = TestClient(main.app)
+    headers = {"Authorization": f"Bearer {issue_token(PHONE_A)}"}
+    try:
+        responses = [
+            client.post(
+                "/enroll/monitor", headers=headers,
+                json={"session_id": session_id, "frame": "frame"},
+            ).json()
+            for _ in primary_face_results
+        ]
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+    return session, responses
+
+
+def test_monitor_reports_a_large_second_face_and_fails_the_step_after_two(monkeypatch):
+    face = _FACE
+    session, responses = _post_heartbeats(
+        monkeypatch, [(face, 2, 0.866), (face, 2, 0.9)],
+    )
+
+    assert [r["multiple_faces"] for r in responses] == [True, True]
+    assert [r["continuity_ok"] for r in responses] == [True, True]
+    assert responses[-1]["continuity_lost_steps"] == [0]
+    assert (sessions.step_continuity_failure(session, 0) or "").startswith("multiple_faces")
+    assert responses[-1]["session_dead"] is False
+
+
+def test_monitor_ignores_a_small_background_face(monkeypatch):
+    face = _FACE
+    small = main.ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO / 2
+    session, responses = _post_heartbeats(
+        monkeypatch, [(face, 2, small), (face, 2, small), (face, 2, small)],
+    )
+
+    assert [r["multiple_faces"] for r in responses] == [False, False, False]
+    assert sessions.step_continuity_failure(session, 0) is None

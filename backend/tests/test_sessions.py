@@ -382,3 +382,49 @@ def test_an_unprocessed_heartbeat_is_an_arrival_not_a_missing_face():
     assert session["monitor_consecutive_no_face"] == 1
     assert session["last_monitor_ts"] == 6000
     assert session["continuity_broken"] is False
+
+
+# ── A second face on the heartbeat (finding F) ──────────────────────────────
+
+def test_multiple_faces_streak_is_two_heartbeats_by_default():
+    assert sessions.CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES == 2
+
+
+def test_one_stray_second_face_heartbeat_is_tolerated():
+    _, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0, 1000, 2000], [True] * 3, [2, 1, 2])
+    assert sessions.step_continuity_failure(session, 0) is None
+    assert session["monitor_consecutive_multiple_faces"] == 1
+
+
+def test_two_second_face_heartbeats_in_a_row_fail_the_step_not_the_session():
+    _, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0], [True], [2])
+    sessions.check_monitor_continuity(session, [1000], [True], [2])
+    _assert_step_failed_not_session(session, "multiple_faces count=2")
+    # The streak starts over for the retried step.
+    assert session["monitor_consecutive_multiple_faces"] == 0
+
+
+def test_second_faces_between_steps_fail_no_step_and_never_end_the_session():
+    _, session = _fresh_session(prompt_count=1)
+    sessions.check_monitor_continuity(session, [0, 1000, 2000], [True] * 3, [2, 2, 2])
+    assert sessions.step_continuity_failure(session, 0) is None
+    assert session["continuity_broken"] is False
+    assert session["dead_reason"] is None
+
+
+def test_an_unprocessed_heartbeat_neither_extends_nor_resets_the_streak():
+    _, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0], [True], [2])
+    sessions.note_unprocessed_heartbeat(session, 500)
+    assert session["monitor_consecutive_multiple_faces"] == 1
+    sessions.check_monitor_continuity(session, [1000], [True], [2])
+    _assert_step_failed_not_session(session, "multiple_faces")
+
+
+def test_callers_without_face_counts_are_unchanged():
+    _, session = _revealed_session()
+    sessions.check_monitor_continuity(session, [0, 1000, 2000], [True] * 3)
+    assert session["monitor_consecutive_multiple_faces"] == 0
+    assert sessions.step_continuity_failure(session, 0) is None

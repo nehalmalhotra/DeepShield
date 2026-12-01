@@ -128,4 +128,29 @@ describe("ended enrollment sessions", () => {
     expect(screen.getByText("We lost your face — let's try that step again.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Start over" })).toBeNull();
   }, 10000);
+
+  it("a step failed by a second face says so and is retried with a new action", async () => {
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (url === "/enroll/challenge") return jsonResponse(challenge(1));
+      if (url === "/enroll/consent" && options.method === "POST") return jsonResponse({ ok: true });
+      if (url === "/enroll/monitor") {
+        return jsonResponse({ ok: true, continuity_ok: true, session_dead: false, multiple_faces: true });
+      }
+      if (url.startsWith("/enroll/reveal?")) {
+        return jsonResponse({ prompt: "blink_smile", attempt: 1, revealed_at: Date.now(), response_window_ms: 600 });
+      }
+      if (url === "/enroll/verify-prompt") {
+        return jsonResponse({
+          ok: false, detail: "continuity_lost", continuity_reason: "multiple_faces count=2",
+          attempt: 1, session_dead: false, dead_reason: null,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    await startActions(fetchMock);
+
+    await screen.findByRole("button", { name: "Try again with a new action" }, { timeout: 5000 });
+    expect(screen.getByText(/Another face was in view\. Make sure only you are in the frame, then/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start over" })).toBeNull();
+  }, 10000);
 });

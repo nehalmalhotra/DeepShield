@@ -1480,7 +1480,7 @@ def _process_monitor_frame(session, frame, timestamp_ms):
 
     with _enrollment_stage("monitor.continuity"):
         sessions.check_monitor_continuity(
-            session, [timestamp_ms], [face_present]
+            session, [timestamp_ms], [face_present], [face_count]
         )
     return face_present, face_count, sample_queued
 
@@ -1570,6 +1570,7 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
                 "ok": True,
                 "skipped": "busy",
                 "face_present": None,
+                "multiple_faces": None,
                 **_monitor_session_state(session),
             }
 
@@ -1609,6 +1610,9 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
     return {
         "ok": True,
         "face_present": face_present,
+        # A second face large enough to count (see _enrollment_face), so
+        # the client can ask the user to be alone in view at once.
+        "multiple_faces": face_count >= 2,
         **state,
     }
 
