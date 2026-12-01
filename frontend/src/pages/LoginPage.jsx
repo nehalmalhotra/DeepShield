@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import NavBar from "../components/NavBar";
 import { ArrowLeftIcon, CheckIcon, LockIcon, PhoneIcon, ShieldIcon, UserIcon } from "../components/icons";
 
@@ -20,6 +20,10 @@ const styles = `
 
   .login-card { background: var(--ds-surface); border: 1px solid var(--ds-border); border-radius: var(--r-lg);
                 padding: var(--sp-8); }
+
+  .session-notice { margin: 0 0 var(--sp-4); padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md);
+                    background: var(--ds-warning-soft); border: 1px solid var(--ds-warning);
+                    font-size: var(--fs-14); color: var(--ds-text); }
 
   .info-text { margin: 0 0 var(--sp-6); font-size: var(--fs-14); color: var(--ds-muted); line-height: 1.5; }
 
@@ -76,6 +80,8 @@ function formatPhone(val) {
 
 export default function LoginPage() {
   const navigate = useNavigate();
+  // e.g. "Session expired, please log in again" from SessionExpiryRedirect.
+  const notice = useLocation().state?.notice || "";
   const [step, setStep] = useState("form"); // "form" | "otp" | "success"
   const [phone, setPhone] = useState("");
   const [fullName, setFullName] = useState("");
@@ -83,9 +89,10 @@ export default function LoginPage() {
   const [countdown, setCountdown] = useState(0);
   const otpRefs = useRef([]);
 
-  // Route guard: if already logged in, go to profile
+  // Route guard: if already logged in, go to profile. Needs the token too:
+  // ds_user alone (token gone) would bounce back here from /profile forever.
   useEffect(() => {
-    if (localStorage.getItem("ds_user")) {
+    if (localStorage.getItem("ds_user") && localStorage.getItem("ds_token")) {
       navigate("/profile", { replace: true });
     }
   }, [navigate]);
@@ -214,6 +221,10 @@ export default function LoginPage() {
 
           {/* Card */}
           <div className="login-card">
+
+            {notice && step !== "success" && (
+              <p className="session-notice" role="alert">{notice}</p>
+            )}
 
             {/* STEP: FORM */}
             {step === "form" && (

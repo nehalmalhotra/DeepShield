@@ -6,6 +6,7 @@ import Stepper from "../components/Stepper";
 import { CheckIcon, CloseIcon } from "../components/icons";
 import { promptLabel } from "../utils/promptLabels";
 import { getEnrollmentCaptureSize } from "../utils/enrollmentCapture";
+import { authFetch } from "../utils/session";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
@@ -218,10 +219,6 @@ export default function VerificationPage() {
   const streamRef = useRef(null);
   const capturingRef = useRef(false);
 
-  const authHeaders = () => ({
-    Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
-  });
-
   // Monitor capture streams one bounded frame at a time to the server.
   const monitorCanvasRef = useRef(null);
   const cameraReadyRef = useRef(false);
@@ -235,14 +232,11 @@ export default function VerificationPage() {
       return;
     }
 
-    fetch("/enroll/challenge", { headers: authHeaders() })
+    authFetch("/enroll/challenge")
       .then(async response => {
         const d = await response.json().catch(() => ({}));
         if (!response.ok) {
-          if (response.status === 401) {
-            navigate("/login", { replace: true });
-            return;
-          }
+          // 401 never gets here: authFetch ends the session and redirects.
           if (response.status === 404 && d.detail === "user_not_found") {
             setChallengeError("Your account profile was not found. Sign in again to restore your account before enrolling.");
             return;
@@ -377,12 +371,11 @@ export default function VerificationPage() {
         const requestId = createEnrollmentRequestId();
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 2500);
-        fetch("/enroll/monitor", {
+        authFetch("/enroll/monitor", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "X-Request-ID": requestId,
-            ...authHeaders(),
           },
           body: JSON.stringify({ session_id: sessionId, frame }),
           signal: controller.signal,
@@ -432,7 +425,7 @@ export default function VerificationPage() {
     // A reveal must never fire twice (an effect re-run, StrictMode's double invoke).
     if (revealInFlightRef.current) return;
     revealInFlightRef.current = true;
-    fetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
+    authFetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`)
       .then(r => r.json())
       .then(d => {
         revealInFlightRef.current = false;
@@ -510,12 +503,11 @@ export default function VerificationPage() {
       reveal_received_monotonic_ms: revealMonotonicRef.current,
     };
 
-    fetch("/enroll/verify-prompt", {
+    authFetch("/enroll/verify-prompt", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Request-ID": requestId,
-        ...authHeaders(),
       },
       body: JSON.stringify(body),
     })
@@ -644,9 +636,9 @@ export default function VerificationPage() {
   // Development only (the server refuses it otherwise): the step is
   // recorded as failed and this session can no longer complete enrollment.
   const handleSkip = () => {
-    fetch("/enroll/skip-prompt", {
+    authFetch("/enroll/skip-prompt", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, prompt_index: index }),
     })
       .catch(() => {})
@@ -686,9 +678,9 @@ export default function VerificationPage() {
     setConsentBusy(true);
     setConsentError(null);
     try {
-      const response = await fetch("/enroll/consent", {
+      const response = await authFetch("/enroll/consent", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, consent: true }),
       });
       const data = await response.json().catch(() => ({}));

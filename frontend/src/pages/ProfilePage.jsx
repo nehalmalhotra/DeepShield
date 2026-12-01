@@ -1,7 +1,7 @@
 import { useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useState } from "react";
 import NavBar from "../components/NavBar";
-import { jwtHeaders } from "../utils/callApi";
+import { authFetch, clearSession } from "../utils/session";
 import { ActivityIcon, CheckIcon, CloseIcon, EyeIcon, ScanFaceIcon } from "../components/icons";
 
 const styles = `
@@ -90,7 +90,7 @@ export default function ProfilePage() {
     let active = true;
     const loadProfile = async () => {
       try {
-        const response = await fetch("/profile", { headers: jwtHeaders() });
+        const response = await authFetch("/profile");
         const result = await response.json().catch(() => ({}));
         if (!response.ok) {
           throw new Error(result.detail || `Profile request failed (${response.status})`);
@@ -124,11 +124,7 @@ export default function ProfilePage() {
   }[baseline?.status] || "Unavailable";
 
   const handleLogout = () => {
-    localStorage.removeItem("ds_user");
-    localStorage.removeItem("ds_phone");
-    localStorage.removeItem("ds_name");
-    localStorage.removeItem("ds_token");
-    window.dispatchEvent(new Event("ds-auth-changed"));
+    clearSession();
     navigate("/");
   };
 

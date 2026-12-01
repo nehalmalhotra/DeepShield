@@ -10,11 +10,13 @@ import CallJoinPage from "./pages/CallJoinPage";
 import CallRoomPage from "./pages/CallRoomPage";
 import GazeCalibrationPage from "./pages/GazeCalibrationPage";
 import TestModeBanner from "./components/TestModeBanner";
+import SessionExpiryRedirect from "./components/SessionExpiryRedirect";
 
 function App() {
   return (
     <>
       <TestModeBanner />
+      <SessionExpiryRedirect />
       <Routes>
         <Route path="/" element={<Homepage />} />
         <Route path="/about" element={<AboutPage />} />

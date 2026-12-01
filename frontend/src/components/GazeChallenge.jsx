@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { CheckIcon, CloseIcon } from "./icons";
+import { authFetch } from "../utils/session";
 
 /*
  * Self-contained "follow the dot" gaze check.
@@ -149,10 +150,6 @@ function failureMessage(detail) {
   return FAILURE_MESSAGES[detail] || "Not tracked";
 }
 
-const authHeaders = () => ({
-  Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
-});
-
 export default function GazeChallenge({
   onPass,
   onFail,
@@ -225,7 +222,7 @@ export default function GazeChallenge({
     }
 
     const url = calibration ? "/enroll/gaze-calibration" : `/enroll/gaze-challenge?${query}`;
-    fetch(url, { headers: authHeaders() })
+    authFetch(url)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -348,9 +345,9 @@ export default function GazeChallenge({
 
     setPhase(PHASE.CHECK);
 
-    fetch("/enroll/gaze-verify", {
+    authFetch("/enroll/gaze-verify", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, index, frames, timestamps, ...timing }),
     })
       .then(r => r.json())
@@ -407,7 +404,7 @@ export default function GazeChallenge({
       setRevealing(false);
     };
     console.log(`[gaze] requesting gaze-reveal index=${index} (dot ${index + 1}/${totalDots})`);
-    fetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
+    authFetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`)
       .then(r => r.json())
       .then(d => {
         if (round !== roundRef.current) return;
