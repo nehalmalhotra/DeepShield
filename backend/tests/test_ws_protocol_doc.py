@@ -206,3 +206,18 @@ def test_check_in_progress_contract_is_documented():
         "challenge_id": "c", "prompt": "cover_mouth", "last_frame_sequence": None,
     })
 
+
+def test_attempts_and_no_revocation_are_documented():
+    text = _doc_text()
+
+    assert main.CHECK_MAX_ATTEMPTS == 2 and "| `CHECK_MAX_ATTEMPTS` | 2 |" in text
+    assert main.DEFAULT_CHALLENGE_DURATION_SECONDS == 4.0
+    assert "| `CHALLENGE_CAPTURE_SECONDS` | 4.0 |" in text
+    assert "A failed check never revokes the call token" in text
+    assert "No occlusion outcome revokes a call token" in text
+    for prompt in sorted(main.IN_CALL_EXCLUDED_PROMPTS):
+        assert f"`{prompt}`" in text and "never issued in calls" in text
+    # occlusion_result carries the attempt and whether another follows.
+    for field in ("attempt", "final"):
+        assert f'"{field}":' in text.split("### `occlusion_result`")[1].split("###")[0]
+    assert "| `liveness_reason` |" in text

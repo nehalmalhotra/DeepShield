@@ -70,6 +70,7 @@ from validators.behavioralProfile import (
     build_behavioral_profile,
 )
 from validators.occlusionChallenge import (
+    OCCLUSION_ACTION_GROUPS,
     OCCLUSION_PROMPTS,
     OcclusionChallengeEvaluator,
     EnrollmentOcclusionEvaluator,
@@ -284,12 +285,29 @@ DEFAULT_PROMPT_COUNT = 3
 ENROLLMENT_CONSENT_VERSION = "deepshield-enrollment-v1"
 DEFAULT_MAX_DURATION_MS = 6000
 
-# Seconds a client should record for a challenge prompt that the CV engine has
-# no explicit duration for. THRESHOLDS (validators/thresholds.py) carries a
-# "duration" in ms for the five time-based prompts only; every other prompt is
-# a short discrete action, and 5s is the capture window the enrollment client
-# already uses for those.
-DEFAULT_CHALLENGE_DURATION_SECONDS = 5.0
+# Seconds a client should record for an in-call challenge prompt that the CV
+# engine has no explicit duration for. THRESHOLDS (validators/thresholds.py)
+# carries a "duration" in ms for the five time-based prompts only; every
+# other prompt is a short discrete action. 4 s keeps the participant's video
+# held for as short a time as possible (the outgoing video is frozen while a
+# check runs); occlusion prompts keep their own OCCLUSION_CAPTURE_SECONDS.
+DEFAULT_CHALLENGE_DURATION_SECONDS = float(
+    os.getenv("CHALLENGE_CAPTURE_SECONDS", "4")
+)
+if not math.isfinite(DEFAULT_CHALLENGE_DURATION_SECONDS) or DEFAULT_CHALLENGE_DURATION_SECONDS <= 0:
+    raise RuntimeError("CHALLENGE_CAPTURE_SECONDS must be a positive number")
+
+# Facial prompts issued in calls: all of sessions.PROMPTS except those that
+# cannot be done inside the capture window (ten blinks, a 5 s approach).
+IN_CALL_EXCLUDED_PROMPTS = frozenset({"continuous_blink_5sec", "move_closer"})
+IN_CALL_FACIAL_PROMPTS = [
+    prompt for prompt in sessions.PROMPTS if prompt not in IN_CALL_EXCLUDED_PROMPTS
+]
+
+# A check gets this many attempts. A failed (or timed-out, or too poor to
+# judge) attempt is followed at once by another with a different prompt;
+# only the final attempt's outcome counts.
+CHECK_MAX_ATTEMPTS = 2
 
 
 def challenge_duration_seconds(prompt_key):
@@ -304,7 +322,7 @@ def challenge_duration_seconds(prompt_key):
     return DEFAULT_CHALLENGE_DURATION_SECONDS
 
 
-def challenge_message(prompt_key, started_at=None, check_id=None):
+def challenge_message(prompt_key, started_at=None, check_id=None, attempt=1):
     """The full `challenge` payload, deadline included.
 
     timeout_seconds is the server's own CHALLENGE_TIMEOUT_SECONDS: the socket
@@ -325,6 +343,8 @@ def challenge_message(prompt_key, started_at=None, check_id=None):
     return {
         "type": "challenge",
         "check_id": check_id,
+        "attempt": attempt,
+        "max_attempts": CHECK_MAX_ATTEMPTS,
         "prompt": prompt_key,
         "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
         "duration_seconds": challenge_duration_seconds(prompt_key),
@@ -340,7 +360,9 @@ def occlusion_challenge_message(challenge, started_at=None):
     )
     return {
         "type": "occlusion_challenge",
-        "check_id": challenge["challenge_id"],
+        "check_id": challenge.get("check_id", challenge["challenge_id"]),
+        "attempt": challenge.get("attempt", 1),
+        "max_attempts": CHECK_MAX_ATTEMPTS,
         "challenge_id": challenge["challenge_id"],
         "prompt": challenge["prompt"],
         "instruction": OCCLUSION_PROMPTS[challenge["prompt"]],
@@ -366,7 +388,7 @@ def _select_live_challenge_prompt(call_session):
     if opportunity % 3 == 0:
         selected = "occlusion"
     else:
-        selected = random.choice(sessions.PROMPTS)
+        selected = random.choice(IN_CALL_FACIAL_PROMPTS)
 
     if selected == "occlusion" or selected in OCCLUSION_PROMPTS:
         alternatives = [
@@ -383,14 +405,60 @@ def _select_live_challenge_prompt(call_session):
     return selected
 
 
+def _prompt_family(prompt):
+    """Prompts in one family ask for the same visible action: the occlusion
+    action group, or a facial prompt without its _left/_right side (labels
+    never name a side, so twins read the same)."""
+    if prompt in OCCLUSION_ACTION_GROUPS:
+        return f"occlusion:{OCCLUSION_ACTION_GROUPS[prompt]}"
+    return re.sub(r"_(left|right)$", "", prompt)
+
+
+def _select_retry_prompt(check):
+    """A prompt of the same kind as the check's, from a family none of its
+    attempts used, so a retry never repeats the action or its wording."""
+    used = {_prompt_family(prompt) for prompt in check["prompts"]}
+    pool = (
+        list(OCCLUSION_PROMPTS)
+        if check["kind"] == CHECK_KIND_OCCLUSION
+        else IN_CALL_FACIAL_PROMPTS
+    )
+    candidates = [prompt for prompt in pool if _prompt_family(prompt) not in used]
+    return random.choice(candidates or pool)
+
+
 def _issue_live_challenge(call_session):
+    """Issue the next attempt: the second attempt of the current check when
+    one is due (retry_due), else the first attempt of a new check."""
     now = time.time()
     call_session["last_liveness_challenge_at"] = now
     call_session["last_liveness_challenge_status"] = "pending"
-    prompt = _select_live_challenge_prompt(call_session)
+    check = call_session.get("check")
+    if call_session.get("retry_due") and check is not None:
+        prompt = _select_retry_prompt(check)
+    else:
+        prompt = _select_live_challenge_prompt(call_session)
+        check = {
+            "check_id": secrets.token_urlsafe(12),
+            "kind": (
+                CHECK_KIND_OCCLUSION if prompt in OCCLUSION_PROMPTS
+                else CHECK_KIND_LIVENESS
+            ),
+            "attempt": 0,
+            "prompts": [],
+        }
+        call_session["check"] = check
+    call_session["retry_due"] = False
+    check["attempt"] += 1
+    check["prompts"].append(prompt)
+    check["started_at"] = now
+    check["deadline_at"] = now + CHALLENGE_TIMEOUT_SECONDS
     if prompt in OCCLUSION_PROMPTS:
+        call_session["last_occlusion_prompt"] = prompt
         challenge = {
             "challenge_id": secrets.token_urlsafe(18),
+            "check_id": check["check_id"],
+            "attempt": check["attempt"],
             "prompt": prompt,
             "started_at": now,
             "evaluator": OcclusionChallengeEvaluator(
@@ -408,8 +476,9 @@ def _issue_live_challenge(call_session):
 
     call_session["challenge_prompt"] = prompt
     call_session["challenge_started_at"] = now
-    call_session["challenge_check_id"] = secrets.token_urlsafe(12)
-    return challenge_message(prompt, check_id=call_session["challenge_check_id"])
+    return challenge_message(
+        prompt, check_id=check["check_id"], attempt=check["attempt"],
+    )
 
 
 def _occlusion_frame_metadata(call_session, msg, frame):
@@ -460,23 +529,18 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
         return None
     result = challenge["evaluator"].finish(timed_out=timed_out)
     call_session["occlusion_challenge"] = None
-    call_session["last_check_outcome"] = (
-        challenge["challenge_id"],
+    completed = call_session.setdefault("completed_occlusion_challenge_ids", [])
+    completed.append(challenge["challenge_id"])
+    del completed[:-32]
+
+    attempt = (call_session.get("check") or {}).get("attempt", CHECK_MAX_ATTEMPTS)
+    resolution = _resolve_check_attempt(
+        call_session,
         "passed" if result["status"] == "passed"
         else "timed_out" if timed_out
         else "insufficient" if result["status"] == "insufficient_camera_quality"
         else "failed",
     )
-    completed = call_session.setdefault("completed_occlusion_challenge_ids", [])
-    completed.append(challenge["challenge_id"])
-    del completed[:-32]
-
-    call_session["last_liveness_challenge_status"] = (
-        "passed" if result["status"] == "passed" else "insufficient"
-    )
-    if result["status"] in {"passed", "failed"}:
-        _record_liveness_outcome(call_session, result["status"] == "passed")
-    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
 
     return {
         "type": "occlusion_result",
@@ -487,6 +551,9 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
             else result["status"]
         ),
         "reason_code": result["reason_code"],
+        "attempt": attempt,
+        # false: another attempt, with a different action, follows at once.
+        "final": resolution != CHECK_RETRY,
         "state": _call_tracker(call_session).state,
     }
 
@@ -3942,8 +4009,7 @@ def _join_room(call_session, room_id):
 
 
 def _reset_liveness_schedule(call_session):
-    _clear_challenge(call_session)
-    call_session["occlusion_challenge"] = None
+    _cancel_check(call_session)
     call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
     call_session["last_liveness_challenge_status"] = "passed"
 
@@ -4013,8 +4079,7 @@ async def leave_call_room(room_id: str, call_session: dict = Depends(require_cal
     if call_session.get("room_id") == room_id:
         # A check in progress is cancelled, and the room told, while this
         # member is still in it.
-        _clear_challenge(call_session)
-        call_session["occlusion_challenge"] = None
+        _cancel_check(call_session)
         await _sync_check_state(call_session)
     try:
         rooms.leave_room(room_id, _member_id(call_session))
@@ -4027,8 +4092,7 @@ async def leave_call_room(room_id: str, call_session: dict = Depends(require_cal
     await _cleanup_empty_room_monitor(room_id)
     if call_session.get("room_id") == room_id:
         call_session["room_id"] = None
-        _clear_challenge(call_session)
-        call_session["occlusion_challenge"] = None
+        _cancel_check(call_session)
         call_session["next_challenge_at"] = None
     return {"ok": True}
 
@@ -4207,43 +4271,48 @@ def _call_tracker(call_session):
 
 
 def _clear_challenge(call_session):
+    """Clear the facial prompt in progress (the check itself is separate)."""
     call_session["challenge_prompt"] = None
     call_session["challenge_started_at"] = None
-    call_session["challenge_check_id"] = None
+
+
+def _cancel_check(call_session):
+    """Abandon the check in progress (left the room, moved rooms): no outcome
+    is recorded and the room hears "cancelled"."""
+    _clear_challenge(call_session)
+    call_session["occlusion_challenge"] = None
+    call_session["check"] = None
+    call_session["retry_due"] = False
 
 
 # ── Checks in progress (docs/ws-protocol.md, "Checks in progress") ─────────
-# A check is one liveness prompt: a facial `challenge` or an
-# `occlusion_challenge`. The call session's challenge fields are the only
-# source of truth; _sync_check_state() mirrors them onto the room member
-# (rooms.start_check / end_check), where the LiveKit monitor reads them,
-# and tells the OTHER members with check_started / check_ended. The
-# participant being checked already has the challenge message (which
-# carries check_id) and its result. The prompt is never shared.
+# A check is one liveness check of up to CHECK_MAX_ATTEMPTS attempts, each a
+# facial `challenge` or an `occlusion_challenge` (one kind per check). It
+# lives in call_session["check"] from the first attempt's issue until the
+# final outcome; _sync_check_state() mirrors it onto the room member
+# (rooms.start_check / end_check), where the LiveKit monitor reads it, and
+# tells the OTHER members with check_started / check_ended. The participant
+# being checked has the challenge messages (which carry check_id and
+# attempt) and the results. The prompt is never shared.
 CHECK_KIND_LIVENESS = "liveness"
 CHECK_KIND_OCCLUSION = "occlusion"
 CHECK_OUTCOMES = ("passed", "failed", "insufficient", "timed_out", "cancelled")
+CHECK_RETRY = "retry"
 
 
 def _active_check(call_session):
-    """The check this call session has in progress, or None."""
-    occlusion = call_session.get("occlusion_challenge")
-    if occlusion is not None:
-        return {
-            "check_id": occlusion["challenge_id"],
-            "kind": CHECK_KIND_OCCLUSION,
-            "started_at": occlusion["started_at"],
-            "deadline_at": occlusion["started_at"] + CHALLENGE_TIMEOUT_SECONDS,
-        }
-    started_at = call_session.get("challenge_started_at")
-    if call_session.get("challenge_prompt") is not None and started_at is not None:
-        return {
-            "check_id": call_session.get("challenge_check_id"),
-            "kind": CHECK_KIND_LIVENESS,
-            "started_at": started_at,
-            "deadline_at": started_at + CHALLENGE_TIMEOUT_SECONDS,
-        }
-    return None
+    """The check this call session has in progress, or None. Between two
+    attempts it is still in progress (the second is issued at once)."""
+    check = call_session.get("check")
+    if not isinstance(check, dict) or not check.get("attempt"):
+        return None
+    return {
+        "check_id": check["check_id"],
+        "kind": check["kind"],
+        "attempt": check["attempt"],
+        "started_at": check["started_at"],
+        "deadline_at": check["deadline_at"],
+    }
 
 
 def check_started_message(member_id, check):
@@ -4252,6 +4321,7 @@ def check_started_message(member_id, check):
         "member_id": member_id,
         "check_id": check["check_id"],
         "kind": check["kind"],
+        "attempt": check.get("attempt", 1),
         "started_at": check["started_at"],
         "deadline_at": check["deadline_at"],
     }
@@ -4267,18 +4337,57 @@ def check_ended_message(member_id, check_id, kind, outcome):
     }
 
 
+def _resolve_check_attempt(call_session, outcome):
+    """Settle the attempt that just ended ("passed", "failed",
+    "insufficient" or "timed_out").
+
+    A pass ends the check. Anything else before the last attempt returns
+    CHECK_RETRY and marks the next attempt due (the monitor loop issues it
+    at once, with a different prompt); nothing is recorded. On the last
+    attempt the outcome is final: a failure or timeout records a failed
+    liveness outcome (badge red until a later check passes), "insufficient"
+    records nothing. A session without a check record (built directly) is
+    treated as being on its last attempt. Returns the final outcome or
+    CHECK_RETRY. Never revokes the call."""
+    check = call_session.get("check")
+    attempt = check["attempt"] if isinstance(check, dict) else CHECK_MAX_ATTEMPTS
+    if outcome != "passed" and attempt < CHECK_MAX_ATTEMPTS:
+        call_session["retry_due"] = True
+        call_session["last_liveness_challenge_status"] = "pending"
+        return CHECK_RETRY
+    if outcome == "passed":
+        _record_liveness_outcome(call_session, True)
+        call_session["last_liveness_challenge_status"] = "passed"
+    elif outcome in ("failed", "timed_out"):
+        _record_liveness_outcome(call_session, False)
+        call_session["last_liveness_challenge_status"] = "failed"
+    else:
+        call_session["last_liveness_challenge_status"] = "insufficient"
+    call_session["last_check_outcome"] = (
+        check["check_id"] if isinstance(check, dict) else None, outcome,
+    )
+    call_session["check"] = None
+    call_session["retry_due"] = False
+    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
+    return outcome
+
+
 async def _sync_check_state(call_session):
     """Mirror the call session's check onto its room member and tell the
-    rest of the room about any start or end. Idempotent."""
+    rest of the room about a start, a second attempt or an end. Idempotent."""
     room_id, room, member = _own_member(call_session)
     if member is None:
         return
     active = _active_check(call_session)
     current = member.get("check_id") if member.get("check_in_progress") else None
-    if active is not None and current == active["check_id"]:
+    if (
+        active is not None
+        and current == active["check_id"]
+        and member.get("check_attempt") == active["attempt"]
+    ):
         return
     messages = []
-    if current is not None:
+    if current is not None and (active is None or current != active["check_id"]):
         ended = rooms.end_check(member)
         outcome_id, outcome = call_session.get("last_check_outcome") or (None, None)
         messages.append(check_ended_message(
@@ -4288,7 +4397,7 @@ async def _sync_check_state(call_session):
     if active is not None:
         rooms.start_check(
             member, active["check_id"], active["kind"],
-            active["started_at"], active["deadline_at"],
+            active["started_at"], active["deadline_at"], attempt=active["attempt"],
         )
         messages.append(check_started_message(member["member_id"], active))
     for message in messages:
@@ -4298,22 +4407,19 @@ async def _sync_check_state(call_session):
 
 
 def _expire_stale_challenge(call_session):
-    """Resolve, as failed, a challenge whose deadline passed while the
-    monitor socket was disconnected. Returns True if one was resolved."""
+    """Settle, as timed out, a facial attempt whose deadline has passed (also
+    one that lapsed while the monitor socket was away). Returns None when
+    nothing expired, else _resolve_check_attempt()'s result."""
     started_at = call_session.get("challenge_started_at")
     if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
-        return False
-    call_session["last_liveness_challenge_status"] = "failed"
-    _record_liveness_outcome(call_session, False)
-    call_session["last_check_outcome"] = (
-        call_session.get("challenge_check_id"), "timed_out",
-    )
+        return None
     _clear_challenge(call_session)
-    return True
+    return _resolve_check_attempt(call_session, "timed_out")
 
 
 def _challenge_due(call_session):
-    """Challenges run on a valid room session, independently of detector state."""
+    """Challenges run on a valid room session, independently of detector
+    state. A second attempt is due at once."""
     if (
         call_session.get("revoked")
         or call_session.get("challenge_prompt") is not None
@@ -4323,6 +4429,8 @@ def _challenge_due(call_session):
     room_id, room, member = _own_member(call_session)
     if room_id is None or room is None or member is None:
         return False
+    if call_session.get("retry_due") and call_session.get("check") is not None:
+        return True
     next_challenge_at = call_session.get("next_challenge_at")
     if next_challenge_at is None:
         next_challenge_at = time.time() + _next_challenge_delay()
@@ -4330,37 +4438,18 @@ def _challenge_due(call_session):
     return time.time() >= next_challenge_at
 
 
-async def _broadcast_member_state(call_session, state):
-    """Set this member's room state and tell the room, without requiring an
-    owning socket (used when the call token is revoked and its socket dies)."""
-    room_id, room, member = _own_member(call_session)
-    if member is None:
-        return
-    member["state"] = state
-    member["ws"] = None
-    member["last_seen"] = time.time()
-    room["last_activity"] = member["last_seen"]
-    await rooms.broadcast(room_id, _member_update_message(member),
-                          exclude_member_id=member["member_id"])
-
-
-async def _revoke_call_session(call_session, websocket, reason):
-    """A failed liveness challenge revokes this call token, not detector state."""
-    # The challenge is already resolved: tell the room the check ended.
-    await _sync_check_state(call_session)
-    await websocket.send_json({
+def _liveness_status_message(call_session, liveness_status, reason=None):
+    message = {
         "type": "status",
         "state": _call_tracker(call_session).state,
         "score": None,
         "signals": None,
-        "liveness_status": "failed",
-        "liveness_reason": reason,
+        "liveness_status": liveness_status,
         "visual_deepfake_detection_status": "not_implemented",
-    })
-    await _broadcast_member_state(call_session, _call_tracker(call_session).state)
-    call_session["revoked"] = True
-    await _refresh_trust_dashboard(call_session)
-    await websocket.close(code=4403)
+    }
+    if reason is not None:
+        message["liveness_reason"] = reason
+    return message
 
 
 @app.websocket("/call/monitor")
@@ -4403,28 +4492,24 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             await rooms.broadcast(room_id, _member_update_message(member),
                                   exclude_member_id=member["member_id"])
 
-    if expired_liveness_challenge:
-        await _revoke_call_session(
-            call_session,
-            websocket,
-            "challenge_timeout",
-        )
-        return
-    await websocket.send_json({
-        "type": "status",
-        "state": tracker.state,
-        "score": None,
-        "signals": None,
-        "liveness_status": call_session.get(
-            "last_liveness_challenge_status", "passed"
+    # A facial attempt that lapsed while away was settled above: a second
+    # attempt (if any) is issued by the loop below; a final failure is in
+    # this status. Nothing revokes the call.
+    await websocket.send_json(_liveness_status_message(
+        call_session,
+        call_session.get("last_liveness_challenge_status", "passed"),
+        reason=(
+            "challenge_timeout"
+            if expired_liveness_challenge == "timed_out" else None
         ),
-        "visual_deepfake_detection_status": "not_implemented",
-    })
+    ))
     if call_session.get("challenge_prompt"):
+        check = call_session.get("check") or {}
         await websocket.send_json(challenge_message(
             call_session["challenge_prompt"],
             started_at=call_session.get("challenge_started_at"),
-            check_id=call_session.get("challenge_check_id"),
+            check_id=check.get("check_id"),
+            attempt=check.get("attempt", 1),
         ))
     elif call_session.get("occlusion_challenge") is not None:
         challenge = call_session["occlusion_challenge"]
@@ -4495,13 +4580,13 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     await websocket.send_json(result)
                     await _refresh_trust_dashboard(call_session)
                 elif call_session.get("challenge_started_at") is not None:
-                    _expire_stale_challenge(call_session)
-                    await _revoke_call_session(
-                        call_session,
-                        websocket,
-                        "challenge_timeout",
-                    )
-                    return
+                    resolution = _expire_stale_challenge(call_session)
+                    if resolution not in (None, CHECK_RETRY):
+                        await _update_room_member(call_session, websocket, tracker.state)
+                        await websocket.send_json(_liveness_status_message(
+                            call_session, "failed", reason="challenge_timeout",
+                        ))
+                        await _refresh_trust_dashboard(call_session)
                 continue
 
             if msg is None:
@@ -4652,36 +4737,22 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                         active_challenge_prompt, landmarks_seq
                     )
 
-                call_session["last_liveness_challenge_status"] = (
-                    "passed" if passed else "failed"
-                )
-                _record_liveness_outcome(call_session, passed)
-                call_session["last_check_outcome"] = (
-                    call_session.get("challenge_check_id"),
-                    "passed" if passed else "failed",
-                )
                 _clear_challenge(call_session)
-                if not passed:
-                    await _revoke_call_session(
-                        call_session,
-                        websocket,
-                        "challenge_failed",
-                    )
-                    return
-
-                call_session["next_challenge_at"] = (
-                    time.time() + _next_challenge_delay()
+                resolution = _resolve_check_attempt(
+                    call_session, "passed" if passed else "failed",
                 )
+                if resolution == CHECK_RETRY:
+                    # The loop issues the second attempt (another prompt) now.
+                    continue
+                # Final: passed, or failed (badge red until a later check
+                # passes). The call goes on either way.
                 await _update_room_member(call_session, websocket, tracker.state)
                 await _refresh_trust_dashboard(call_session)
-                await websocket.send_json({
-                    "type": "status",
-                    "state": tracker.state,
-                    "score": None,
-                    "signals": None,
-                    "liveness_status": "passed",
-                    "visual_deepfake_detection_status": "not_implemented",
-                })
+                await websocket.send_json(_liveness_status_message(
+                    call_session,
+                    "passed" if passed else "failed",
+                    reason=None if passed else "challenge_failed",
+                ))
 
             else:
                 await websocket.send_json({"type": "error", "detail": "unknown_message_type"})

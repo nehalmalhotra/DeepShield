@@ -28,17 +28,20 @@ _NO_CHECK = {
     "check_kind": None,
     "check_started_at": None,
     "check_deadline_at": None,
+    "check_attempt": None,
 }
 
 
-def start_check(member, check_id, kind, started_at, deadline_at):
-    """Mark a member's check as in progress (unix seconds)."""
+def start_check(member, check_id, kind, started_at, deadline_at, attempt=1):
+    """Mark a member's check (or its next attempt) as in progress. Times are
+    unix seconds for the current attempt; its deadline caps the check."""
     member.update({
         "check_in_progress": True,
         "check_id": check_id,
         "check_kind": kind,
         "check_started_at": float(started_at),
         "check_deadline_at": float(deadline_at),
+        "check_attempt": attempt,
     })
 
 

@@ -1,11 +1,14 @@
-"""A failed liveness challenge is terminal for a call token.
+"""A failed liveness check never revokes the call; revoked tokens still die.
 
-Liveness failure sends a failure status, tells the room, revokes the token and
-closes the monitor socket with 4403 without changing detector state. The revoked token is then dead for the
-monitor socket (4403 rather than 4401) and for the room REST routes (401).
-Recovery is a fresh /call/join-verify: a new gaze gate and token with detector
-state unknown -- and re-joining the room the old token was in replaces
-that member's entry instead of adding a second one.
+A check gets two attempts; when both fail the participant gets a "failed"
+status and a red badge (liveness_challenge_failed) until a later check
+passes, but the call token stays valid and the monitor socket stays open.
+
+Revocation itself is still enforced for any token flagged revoked: it is
+dead for the monitor socket (4403 rather than 4401) and for the room REST
+routes (401). Recovery is a fresh /call/join-verify, and re-joining the room
+the old token was in replaces that member's entry instead of adding a
+second one.
 """
 from datetime import datetime, timezone
 
@@ -90,50 +93,82 @@ def _call_token(token="red-test-token", phone=PHONE, name="Alice"):
     return token
 
 
-def _drive_to_liveness_failure(client, token):
+def _join_a_room(token):
     call_session = main.CALL_TOKENS[token]
     if call_session.get("room_id") is None:
         room_id = rooms.create_room()
         rooms.join_room(room_id, call_session["member_id"], PHONE, call_session["name"])
         call_session["room_id"] = room_id
+    return call_session
+
+
+def _revoke(token):
+    """No liveness outcome revokes a token any more; flag it directly to
+    test that a revoked token is still refused everywhere."""
+    main.CALL_TOKENS[token]["revoked"] = True
+
+
+def test_two_failed_attempts_never_revoke_the_call(client):
+    token = _call_token()
+    call_session = _join_a_room(token)
     call_session["next_challenge_at"] = main.time.time()
 
-    websocket = client.websocket_connect(f"/call/monitor?token={token}")
-    websocket.__enter__()
-    try:
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         assert websocket.receive_json()["type"] == "room_snapshot"
         assert websocket.receive_json()["type"] == "monitoring_snapshot"
         assert websocket.receive_json()["state"] == "unknown"
-        assert websocket.receive_json()["type"] == "challenge"
+        first = websocket.receive_json()
+        assert (first["type"], first["attempt"], first["max_attempts"]) == ("challenge", 1, 2)
         websocket.send_json({"type": "challenge_response", "frames": []})
+
+        # No status in between: the second attempt follows at once, with
+        # a prompt from another family and the same check id.
+        second = websocket.receive_json()
+        assert (second["type"], second["attempt"]) == ("challenge", 2)
+        assert second["check_id"] == first["check_id"]
+        assert main._prompt_family(second["prompt"]) != main._prompt_family(first["prompt"])
+        websocket.send_json({"type": "challenge_response", "frames": []})
+
         failed = websocket.receive_json()
-        assert failed["state"] == "unknown"
+        assert failed["type"] == "status"
         assert failed["liveness_status"] == "failed"
+        assert failed["liveness_reason"] == "challenge_failed"
+        assert failed["state"] == "unknown"
 
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            websocket.receive_json()
-        assert exc_info.value.code == 4403
-    finally:
-        try:
-            websocket.__exit__(None, None, None)
-        except Exception:
-            pass
+        # The socket is still open and serving.
+        websocket.send_json({"type": "no_such_message"})
+        assert websocket.receive_json()["detail"] == "unknown_message_type"
+
+    assert main.CALL_TOKENS[token]["revoked"] is False
+    assert main.get_call_session(token) is call_session
+    # Only the final failure counts: one 0.0 (this hand-built token has no
+    # join gaze outcome before it).
+    assert call_session["trust_evidence"]["liveness_outcomes"] == [0.0]
+    assert call_session["check"] is None
 
 
-def test_red_closes_the_socket_with_4403_and_revokes_the_token(client):
+def test_a_failed_first_attempt_then_a_pass_counts_as_a_pass(client, monkeypatch):
+    monkeypatch.setenv("DEBUG_METRICS", "1")
     token = _call_token()
+    call_session = _join_a_room(token)
+    call_session["next_challenge_at"] = main.time.time()
 
-    _drive_to_liveness_failure(client, token)
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        for _ in range(3):
+            websocket.receive_json()
+        assert websocket.receive_json()["attempt"] == 1
+        websocket.send_json({"type": "challenge_response", "passed": False})
+        assert websocket.receive_json()["attempt"] == 2
+        websocket.send_json({"type": "challenge_response", "passed": True})
+        assert websocket.receive_json()["liveness_status"] == "passed"
 
-    # The record is kept, flagged revoked, and no longer resolves.
-    assert main.CALL_TOKENS[token]["revoked"] is True
-    assert main.get_call_session(token) is None
-    assert main.get_call_session(token, include_revoked=True) is not None
+    assert call_session["trust_evidence"]["liveness_outcomes"] == [1.0]
+    assert call_session["revoked"] is False
 
 
 def test_reconnecting_with_a_revoked_token_is_also_4403(client):
     token = _call_token()
-    _drive_to_liveness_failure(client, token)
+    _revoke(token)
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect(f"/call/monitor?token={token}"):
@@ -148,7 +183,7 @@ def test_room_routes_treat_a_revoked_token_as_unauthorized(client):
         "/call/rooms", headers={"Authorization": f"Bearer {token}"},
     ).json()["room_id"]
 
-    _drive_to_liveness_failure(client, token)
+    _revoke(token)
 
     headers = {"Authorization": f"Bearer {token}"}
     assert client.get(f"/call/rooms/{room_id}", headers=headers).status_code == 401
@@ -164,7 +199,7 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, m
         "/call/rooms", headers={"Authorization": f"Bearer {token}"},
     ).json()["room_id"]
 
-    _drive_to_liveness_failure(client, token)
+    _revoke(token)
 
     # Recovery: a brand-new gaze gate + join-verify mints a fresh token.
     gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=2)

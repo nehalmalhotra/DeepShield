@@ -82,7 +82,7 @@ def test_a_check_start_is_mirrored_on_the_member_and_sent_to_the_others_only(mon
 
     member_a = rooms.get_room(room_id)["members"]["member-a"]
     assert member_a["check_in_progress"] is True
-    assert member_a["check_id"] == challenge["check_id"] == a["challenge_check_id"]
+    assert member_a["check_id"] == challenge["check_id"] == a["check"]["check_id"]
     assert member_a["check_kind"] == "liveness"
     assert member_a["check_deadline_at"] == pytest.approx(
         a["challenge_started_at"] + main.CHALLENGE_TIMEOUT_SECONDS
@@ -90,7 +90,7 @@ def test_a_check_start_is_mirrored_on_the_member_and_sent_to_the_others_only(mon
     (started,) = socket_b.sent
     assert started == {
         "type": "check_started", "member_id": "member-a",
-        "check_id": challenge["check_id"], "kind": "liveness",
+        "check_id": challenge["check_id"], "kind": "liveness", "attempt": 1,
         "started_at": a["challenge_started_at"],
         "deadline_at": member_a["check_deadline_at"],
     }
@@ -127,13 +127,15 @@ def test_occlusion_outcomes_reach_the_room(monkeypatch, status, timed_out, outco
     monkeypatch.setattr(main, "OcclusionChallengeEvaluator", Evaluator)
     room_id, a, _b, socket_b = _room_of_two()
     challenge = main._issue_live_challenge(a)
+    a["check"]["attempt"] = main.CHECK_MAX_ATTEMPTS  # the outcome is final
     _sync(a)
-    main._finish_occlusion_challenge(a, timed_out=timed_out)
+    result = main._finish_occlusion_challenge(a, timed_out=timed_out)
+    assert result["final"] is True
     _sync(a)
 
     started, ended = socket_b.sent
     assert started["kind"] == "occlusion"
-    assert started["check_id"] == challenge["check_id"] == challenge["challenge_id"]
+    assert started["check_id"] == challenge["check_id"] != challenge["challenge_id"]
     assert ended == {
         "type": "check_ended", "member_id": "member-a",
         "check_id": challenge["check_id"], "kind": "occlusion", "outcome": outcome,
@@ -145,11 +147,43 @@ def test_an_expired_facial_check_ends_as_timed_out(monkeypatch):
     monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "blink_smile")
     _room_id, a, _b, socket_b = _room_of_two()
     main._issue_live_challenge(a)
+    a["check"]["attempt"] = main.CHECK_MAX_ATTEMPTS
     _sync(a)
     a["challenge_started_at"] -= main.CHALLENGE_TIMEOUT_SECONDS + 1
-    assert main._expire_stale_challenge(a) is True
+    assert main._expire_stale_challenge(a) == "timed_out"
     _sync(a)
     assert socket_b.sent[-1]["outcome"] == "timed_out"
+
+
+def test_a_failed_first_attempt_keeps_the_check_and_restarts_it_as_attempt_two(monkeypatch):
+    monkeypatch.setattr(main, "_select_live_challenge_prompt", lambda _s: "cover_left_eye")
+    room_id, a, _b, socket_b = _room_of_two()
+    first = main._issue_live_challenge(a)
+    _sync(a)
+    result = main._finish_occlusion_challenge(a)  # no frames: insufficient
+    assert (result["final"], result["attempt"]) == (False, 1)
+    _sync(a)
+    assert _types(socket_b) == ["check_started"]  # still in progress
+    assert main._challenge_due(a) is True          # attempt 2 at once
+
+    second = main._issue_live_challenge(a)
+    _sync(a)
+    assert (second["check_id"], second["attempt"]) == (first["check_id"], 2)
+    assert second["challenge_id"] != first["challenge_id"]
+    # Another action and other words: never the other eye.
+    assert main.OCCLUSION_ACTION_GROUPS[second["prompt"]] != "eye"
+    assert second["instruction"] != first["instruction"]
+    restarted = socket_b.sent[-1]
+    assert (restarted["type"], restarted["check_id"], restarted["attempt"]) == (
+        "check_started", first["check_id"], 2,
+    )
+    member = rooms.get_room(room_id)["members"]["member-a"]
+    assert member["check_attempt"] == 2
+    assert member["check_deadline_at"] == pytest.approx(
+        a["occlusion_challenge"]["started_at"] + main.CHALLENGE_TIMEOUT_SECONDS
+    )
+    # Nothing was recorded for the first attempt.
+    assert a["trust_evidence"]["liveness_outcomes"] == [1.0]
 
 
 def test_leaving_mid_check_cancels_it_and_tells_the_room(monkeypatch):
@@ -213,7 +247,9 @@ def test_documented_check_messages_match_the_builders():
         "m", {"check_id": "c", "kind": "liveness", "started_at": 1.0, "deadline_at": 21.0},
     )
     ended = main.check_ended_message("m", "c", "liveness", "nonsense")
-    assert set(started) == {"type", "member_id", "check_id", "kind", "started_at", "deadline_at"}
+    assert set(started) == {
+        "type", "member_id", "check_id", "kind", "attempt", "started_at", "deadline_at",
+    }
     assert set(ended) == {"type", "member_id", "check_id", "kind", "outcome"}
     assert ended["outcome"] == "cancelled"  # unknown outcomes never leak
 
@@ -397,3 +433,35 @@ def test_sanitized_events_carry_only_a_boolean_check_flag():
     clean = monitoring._sanitize_summary(event, room_id, "member-a")
     assert clean["check_in_progress"] is True
     assert clean["trust_dashboard"]["check_in_progress"] is True
+
+
+# ── retry prompt rules (step 4) ─────────────────────────────────────────────
+
+def test_every_occlusion_instruction_is_distinct_and_names_no_side():
+    texts = list(main.OCCLUSION_PROMPTS.values())
+    assert len(set(texts)) == len(texts)
+    assert set(main.OCCLUSION_ACTION_GROUPS) == set(main.OCCLUSION_PROMPTS)
+
+
+def test_a_retry_never_repeats_the_action_family_or_its_wording():
+    for first in [*main.IN_CALL_FACIAL_PROMPTS, *main.OCCLUSION_PROMPTS]:
+        kind = (
+            main.CHECK_KIND_OCCLUSION if first in main.OCCLUSION_PROMPTS
+            else main.CHECK_KIND_LIVENESS
+        )
+        for _ in range(25):
+            retry = main._select_retry_prompt({"kind": kind, "prompts": [first]})
+            assert main._prompt_family(retry) != main._prompt_family(first), (first, retry)
+            assert (retry in main.OCCLUSION_PROMPTS) == (kind == main.CHECK_KIND_OCCLUSION)
+            if kind == main.CHECK_KIND_OCCLUSION:
+                assert main.OCCLUSION_PROMPTS[retry] != main.OCCLUSION_PROMPTS[first]
+
+
+def test_prompts_that_do_not_fit_the_capture_window_are_never_issued_in_calls(monkeypatch):
+    assert main.DEFAULT_CHALLENGE_DURATION_SECONDS == 4.0
+    for prompt in main.IN_CALL_EXCLUDED_PROMPTS:
+        assert prompt in main.sessions.PROMPTS
+        assert prompt not in main.IN_CALL_FACIAL_PROMPTS
+    monkeypatch.setattr(main.random, "choice", lambda pool: pool[-1])
+    issued = {main._select_live_challenge_prompt({"challenge_opportunities": 0})}
+    assert not issued & main.IN_CALL_EXCLUDED_PROMPTS

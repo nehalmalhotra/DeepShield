@@ -94,26 +94,8 @@ def test_call_me_answers_200_with_revoked_true_for_a_revoked_token(client, monke
     )
     token = _call_token()
     client.post("/call/rooms", headers=auth(token))
-    main.CALL_TOKENS[token]["next_challenge_at"] = main.time.time()
-
-    websocket = client.websocket_connect(f"/call/monitor?token={token}")
-    websocket.__enter__()
-    try:
-        websocket.receive_json()  # room_snapshot
-        websocket.receive_json()  # monitoring_snapshot
-        assert websocket.receive_json()["state"] == "unknown"
-        websocket.receive_json()  # challenge
-        websocket.send_json({"type": "challenge_response", "frames": []})
-        failed = websocket.receive_json()
-        assert failed["state"] == "unknown"
-        assert failed["liveness_status"] == "failed"
-        with pytest.raises(WebSocketDisconnect):
-            websocket.receive_json()
-    finally:
-        try:
-            websocket.__exit__(None, None, None)
-        except Exception:
-            pass
+    # No liveness outcome revokes a call any more; flag the token directly.
+    main.CALL_TOKENS[token]["revoked"] = True
 
     response = client.get("/call/me", headers=auth(token))
 

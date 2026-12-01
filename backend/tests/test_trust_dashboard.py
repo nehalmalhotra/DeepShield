@@ -514,7 +514,7 @@ def test_room_member_shares_the_session_evidence_but_never_serializes_it(clean_s
 def test_a_timed_out_challenge_records_a_failed_outcome(clean_state):
     session = _session(challenge_prompt="blink_smile",
                        challenge_started_at=main.time.time() - 10_000)
-    assert main._expire_stale_challenge(session) is True
+    assert main._expire_stale_challenge(session) == "timed_out"
     assert session["trust_evidence"]["liveness_outcomes"] == [1.0, 0.0]
     assert fusion.evidence_inputs(session["trust_evidence"])[1]["liveness_failed"] is True
 

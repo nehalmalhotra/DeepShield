@@ -13,7 +13,7 @@ Contract for the browser call client. The in-call behavioral analysis source is 
 
 JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
 
-A call token is bound to one authenticated room member. Visual deepfake detection is currently unavailable and does not produce a GREEN/YELLOW/RED result. A failed or timed-out facial liveness challenge revokes the call token; recovery requires a new `POST /call/join-verify`.
+A call token is bound to one authenticated room member. Visual deepfake detection is currently unavailable and does not produce a GREEN/YELLOW/RED result. A liveness check gets two attempts; when both fail, the participant's badge is red until a later check passes. A failed check never revokes the call token or ends the call.
 WebSocket payloads are subject to `MAX_WS_MESSAGE_BYTES`, per-token message
 limits, and per-token frame limits. Only explicit liveness-challenge images are
 accepted from the browser; ordinary browser monitoring frames are rejected.
@@ -42,18 +42,18 @@ On accept, the server sends, in order:
 3. `status` — always. Detector state starts and remains `unknown` until validated detector evidence exists.
 4. `challenge` or `occlusion_challenge` — if one was outstanding when the socket dropped.
 
-A facial challenge whose `timeout_seconds` elapsed while disconnected revokes the call token and sends a failed liveness status. An occlusion challenge times out to a separate `occlusion_result`; it does not independently revoke the call token.
+An attempt whose `timeout_seconds` elapsed while disconnected counts as a timed-out attempt: after a first attempt, the second attempt (item 4) is issued on connect; after the last one, the `status` carries `liveness_status: "failed"` with `liveness_reason: "challenge_timeout"` (an occlusion attempt reports through a separate `occlusion_result`). Nothing revokes the call token.
 
 ### Close codes
 
 | Code | Meaning | Client action |
 |---|---|---|
 | 4401 | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
-| 4403 | Call token revoked by failed or timed-out facial liveness | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
+| 4403 | Call token revoked (no liveness outcome revokes a token; the code remains for tokens revoked by the server) | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
 | 1000 | Normal closure (client-initiated) | None |
 | other / abnormal | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
 
-4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when liveness fails.
+4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time.
 
 ---
 
@@ -102,9 +102,7 @@ Join gaze sessions must contain at least `GAZE_JOIN_DOT_COUNT` dots (currently
 gaze analysis. The join gate consumes a valid session once. A client-supplied
 `passed` field is not part of the gaze verification request and is rejected.
 
-A facial challenge response is accepted only while a server-issued challenge is pending. Failure revokes the call token and closes the socket 4403; success updates liveness status only and does not set detector state to GREEN.
-
-Produces exactly one `status` reply.
+A facial challenge response is accepted only while a server-issued challenge is pending. Success updates liveness status only and does not set detector state to GREEN. A failed first attempt is answered with the second attempt's `challenge` (a different prompt, same `check_id`); a pass, or a failed last attempt, is answered with exactly one `status` reply. The socket stays open either way.
 
 ### `occlusion_frame`
 
@@ -127,7 +125,7 @@ An `occlusion_frame` is accepted only for the currently pending server-issued ch
 {"type": "occlusion_finish", "challenge_id": "server-issued-id"}
 ```
 
-`occlusion_finish` closes the active capture window for that challenge. A missing, stale, already completed, or mismatched challenge ID is rejected. Occlusion outcomes are informational and do not alone revoke a call token.
+`occlusion_finish` closes the active capture window for that challenge. A missing, stale, already completed, or mismatched challenge ID is rejected. No occlusion outcome revokes a call token.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
@@ -165,9 +163,10 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 | `score` | number | yes | Always `null` until a validated visual detector exists. |
 | `signals` | object | yes | Always `null` until genuine detector signals exist. |
 | `liveness_status` | string | no | `"passed"` \| `"pending"` \| `"failed"` \| `"insufficient"`. Separate from visual detection. |
+| `liveness_reason` | string | — | Present only with a final `"failed"`: `"challenge_failed"` or `"challenge_timeout"`. |
 | `visual_deepfake_detection_status` | string | no | `"not_implemented"`. |
 
-Sent on connect and after liveness challenge responses. Liveness failure sends the final status before closing with 4403; it does not change `state` to red.
+Sent on connect and after a check's final facial attempt. A failed check does not change `state` and does not close the socket.
 
 ### `challenge`
 
@@ -175,9 +174,11 @@ Sent on connect and after liveness challenge responses. Liveness failure sends t
 {
   "type": "challenge",
   "check_id": "server-issued-id",
+  "attempt": 1,
+  "max_attempts": 2,
   "prompt": "blink_smile",
   "timeout_seconds": 20.0,
-  "duration_seconds": 5.0,
+  "duration_seconds": 4.0,
   "remaining_seconds": 20.0
 }
 ```
@@ -185,10 +186,12 @@ Sent on connect and after liveness challenge responses. Liveness failure sends t
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"challenge"` |
-| `check_id` | string | no | Server-issued ID of this check, the same in `check_started` / `check_ended` sent to the rest of the room. Unchanged on a reconnect re-issue. |
+| `check_id` | string | no | Server-issued ID of this check, the same in `check_started` / `check_ended` sent to the rest of the room. The same for both attempts and unchanged on a reconnect re-issue. |
+| `attempt` | integer | no | 1, or 2 for the second attempt after a failed, timed-out or unjudgeable first one. |
+| `max_attempts` | integer | no | Attempts per check (2). |
 | `prompt` | string | no | Prompt key, one of §7. |
 | `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
-| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
+| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else `CHALLENGE_CAPTURE_SECONDS` (default 4.0). |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
 Issued to an authenticated member of a call room when `CHALLENGE_INTERVAL_SECONDS` (default 120 seconds, jittered by ±25%) have elapsed since room join or the previous challenge resolution. Scheduling is independent of detector state and behavioral risk. No second challenge is issued while either challenge type is pending.
@@ -200,7 +203,9 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 ```json
 {
   "type": "occlusion_challenge",
-  "check_id": "server-issued-id",
+  "check_id": "server-issued-check-id",
+  "attempt": 1,
+  "max_attempts": 2,
   "challenge_id": "server-issued-id",
   "prompt": "cover_left_eye",
   "instruction": "Cover your LEFT eye with your hand.",
@@ -214,8 +219,10 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"occlusion_challenge"` |
-| `check_id` | string | no | Equal to `challenge_id`; the ID used in `check_started` / `check_ended`. |
-| `challenge_id` | string | no | Unique server-issued ID, reused only when re-issuing this pending challenge after reconnect. |
+| `check_id` | string | no | The check's ID, the same for both attempts; the ID used in `check_started` / `check_ended`. |
+| `attempt` | integer | no | 1, or 2 for the second attempt. |
+| `max_attempts` | integer | no | Attempts per check (2). |
+| `challenge_id` | string | no | Unique server-issued ID of this attempt, reused only when re-issuing it after reconnect. Frames and `occlusion_finish` carry this ID. |
 | `prompt` | string | no | One of the six occlusion action keys. |
 | `instruction` | string | no | Human-readable instruction for the selected action. |
 | `timeout_seconds` | number | no | Server deadline from initial issue. |
@@ -240,7 +247,7 @@ During frame capture the server sends `occlusion_progress` with status `waiting_
 
 ### `occlusion_result`
 
-The final status is `occlusion_verified`, `failed`, or `insufficient_camera_quality`, with a non-sensitive `reason_code` and the current call `state`.
+The attempt's status is `occlusion_verified`, `failed`, or `insufficient_camera_quality`, with a non-sensitive `reason_code`, the `attempt` number, whether it is `final`, and the current call `state`. When `final` is `false`, the second attempt's `occlusion_challenge` (a different action, with different wording) follows at once.
 
 ```json
 {
@@ -248,20 +255,23 @@ The final status is `occlusion_verified`, `failed`, or `insufficient_camera_qual
   "challenge_id": "server-issued-id",
   "status": "occlusion_verified",
   "reason_code": "challenge_passed",
+  "attempt": 1,
+  "final": true,
   "state": "unknown"
 }
 ```
 
 Neither message contains face or hand landmarks, raw frames, biometric baselines, or internal thresholds.
 
-Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious and one failed occlusion challenge does not disconnect the participant.
+Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious, and no occlusion outcome disconnects the participant.
 
 ### `check_started`
 
 Sent to the **other** members of the room when a participant's liveness check
 (a `challenge` or an `occlusion_challenge`) starts. The participant being
 checked does not receive it: they have the challenge itself, with the same
-`check_id`. The prompt is never shared.
+`check_id`. The prompt is never shared. Sent again, with the same `check_id`
+and `attempt: 2`, when the check moves on to its second attempt.
 
 ```json
 {
@@ -269,6 +279,7 @@ checked does not receive it: they have the challenge itself, with the same
   "member_id": "0123456789ab",
   "check_id": "server-issued-id",
   "kind": "occlusion",
+  "attempt": 1,
   "started_at": 1764590000.0,
   "deadline_at": 1764590020.0
 }
@@ -280,12 +291,14 @@ checked does not receive it: they have the challenge itself, with the same
 | `member_id` | string | no | The participant being checked. |
 | `check_id` | string | no | Server-issued ID of the check. |
 | `kind` | string | no | `"liveness"` (a `challenge`) or `"occlusion"` (an `occlusion_challenge`). |
-| `started_at` | number | no | Unix seconds (server clock) when the check was issued. |
+| `attempt` | integer | no | 1, or 2 when the check moved on to its second attempt. |
+| `started_at` | number | no | Unix seconds (server clock) when this attempt was issued. |
 | `deadline_at` | number | no | `started_at` + `CHALLENGE_TIMEOUT_SECONDS`. The check never counts as running past this. |
 
 ### `check_ended`
 
-Sent to the other members of the room when that check ends, for any reason.
+Sent to the other members of the room when that check ends, for any reason
+(after its last attempt, or a pass). `outcome` is the final one.
 
 ```json
 {
@@ -325,6 +338,20 @@ passes, whichever is first):
   not ended (for example, this socket dropped), the hold stops and the check
   counts as a failed liveness attempt (`liveness_challenge_failed`, badge
   `red`) until the server resolves it.
+- A check has up to two attempts. A failed, timed-out or unjudgeable first
+  attempt is followed at once by a second with a prompt from a different
+  action family and different wording; the hold continues across both. Only
+  the final outcome counts: a pass records a passed liveness outcome, a
+  failed or timed-out last attempt a failed one (badge `red` until a later
+  check passes), an unjudgeable last attempt nothing. No outcome revokes the
+  call token.
+- The checked participant's client holds its **published** camera video on
+  the last frame from before the check (the LiveKit track's source is
+  replaced in place, so the publication and the monitor's window are kept)
+  and restores the live camera when the check ends, on its deadline, on any
+  error, on disconnect, and when the tab is hidden. It answers the check
+  from frames of its own raw camera, sent on this socket: the deliberate
+  exception to analysing the received track.
 - When it ends, `check_ended` goes to the room and the participant's result is
   recomputed and published at once.
 
@@ -337,7 +364,7 @@ passes, whichever is first):
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"error"` |
-| `detail` | string | no | Includes `"unknown_message_type"`, `"client_frames_not_authoritative"`, and challenge validation errors. Non-fatal unless a liveness challenge fails. |
+| `detail` | string | no | Includes `"unknown_message_type"`, `"client_frames_not_authoritative"`, and challenge validation errors. Non-fatal. |
 
 ### `monitoring_snapshot`
 
@@ -590,11 +617,10 @@ The only combined result is `monitoring_update.verification_result` with its
 counted as passing.
 
 Facial liveness challenges are scheduled independently of detector state and
-behavioral measurements. A failed/timed-out facial challenge revokes its call
-token; an occlusion challenge outcome does not alone revoke it. Both feed the
-dashboard's liveness score (a failed or timed-out one also makes the badge
-red until a later challenge passes); an occlusion result of
-`insufficient_camera_quality` counts as no evidence.
+behavioral measurements. No check outcome revokes a call token. Each check's
+final outcome feeds the dashboard's liveness score (a failed or timed-out
+one also makes the badge red until a later check passes); a final occlusion
+result of `insufficient_camera_quality` counts as no evidence.
 
 | Constant | Value | Source |
 |---|---|---|
@@ -602,6 +628,8 @@ red until a later challenge passes); an occlusion result of
 | `LOW_THRESHOLD` | 0.60 | `escalation.py` |
 | `CHALLENGE_INTERVAL_SECONDS` | 120.0 | env, default in `api/main.py` |
 | `CHALLENGE_TIMEOUT_SECONDS` | 20.0 | env, default in `api/main.py` |
+| `CHALLENGE_CAPTURE_SECONDS` | 4.0 | env, default in `api/main.py` |
+| `CHECK_MAX_ATTEMPTS` | 2 | `api/main.py` |
 | `CALL_TOKEN_TTL_SECONDS` | 3600 | `api/main.py` |
 | `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
 | `ROOM_TTL_SECONDS` | 7200.0 | env, default in `rooms.py` |
@@ -630,7 +658,9 @@ Behavioral risk remains a separate signal.
 
 ## 7. Prompt keys
 
-`duration_seconds` per prompt: the value below.
+`duration_seconds` per prompt: the value below. `move_closer` and
+`continuous_blink_5sec` are never issued in calls (they cannot be done inside
+the capture window); they remain enrollment prompts.
 
 | Prompt key | `duration_seconds` |
 |---|---|
@@ -639,17 +669,17 @@ Behavioral risk remains a separate signal.
 | `move_closer` | 5.0 |
 | `continuous_blink_5sec` | 5.0 |
 | `slow_smile` | 4.0 |
-| `blink_smile`, `blink_turn_left`, `blink_turn_right`, `blink_nod` | 5.0 |
-| `smile_turn_left`, `smile_turn_right`, `smile_nod` | 5.0 |
-| `nod_turn_left`, `nod_turn_right` | 5.0 |
-| `raise_eyebrows_left`, `raise_eyebrows_right` | 5.0 |
-| `raise_eyebrows_smile`, `raise_eyebrows_nod`, `raise_eyebrows_blink` | 5.0 |
-| `open_mouth_blink`, `open_mouth_smile` | 5.0 |
-| `open_mouth_turn_left`, `open_mouth_turn_right`, `open_mouth_nod` | 5.0 |
-| `nod_smile_together`, `blink_smile_together` | 5.0 |
-| `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 5.0 |
-| `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 5.0 |
-| `blink_raise_eyebrows_together` | 5.0 |
+| `blink_smile`, `blink_turn_left`, `blink_turn_right`, `blink_nod` | 4.0 |
+| `smile_turn_left`, `smile_turn_right`, `smile_nod` | 4.0 |
+| `nod_turn_left`, `nod_turn_right` | 4.0 |
+| `raise_eyebrows_left`, `raise_eyebrows_right` | 4.0 |
+| `raise_eyebrows_smile`, `raise_eyebrows_nod`, `raise_eyebrows_blink` | 4.0 |
+| `open_mouth_blink`, `open_mouth_smile` | 4.0 |
+| `open_mouth_turn_left`, `open_mouth_turn_right`, `open_mouth_nod` | 4.0 |
+| `nod_smile_together`, `blink_smile_together` | 4.0 |
+| `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 4.0 |
+| `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 4.0 |
+| `blink_raise_eyebrows_together` | 4.0 |
 
 Clients must not hardcode this table: use `duration_seconds` from the `challenge` message.
 
@@ -669,7 +699,7 @@ Peers are grouped by the call session's **`room_id`**, not by call token. The pe
 | Code | Meaning |
 |---|---|
 | 4401 | Call token unknown, expired, or missing |
-| 4403 | Call token revoked by a `red` escalation (same meaning as on `/call/monitor`) |
+| 4403 | Call token revoked (same meaning as on `/call/monitor`) |
 | 4409 | Call token is valid but is not in a room — join one first |
 
 All three are sent before the handshake is accepted.
