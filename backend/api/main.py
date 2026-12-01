@@ -49,7 +49,11 @@ import sessions
 import rooms
 import livekit_monitoring
 from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
-from api.face_utils import FaceEncodingError, validate_face_encoding
+from api.face_utils import (
+    FACE_TEMPLATE_PROVENANCE,
+    FaceEncodingError,
+    validate_face_encoding,
+)
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import (
     PyMongoError,
@@ -2486,6 +2490,7 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
     }
     if store_face_encoding:
         update_fields["face_encoding"] = face_encoding
+        update_fields["face_encoding_provenance"] = _new_template_provenance()
 
     try:
         with _enrollment_stage("enrollment_commit.partial_user_update"):
@@ -2636,6 +2641,7 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                         "name": None,
                         "member_id": session.get("participant_id") or _new_member_id(),
                         "face_encoding": face_encoding,
+                        "face_encoding_provenance": _new_template_provenance(now),
                         "behavioral_profile": behavioral_profile,
                         "identity_verification": identity_verification,
                         "enrollment_consent": {
@@ -2661,6 +2667,7 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                         update_filter,
                         {"$set": {
                             "face_encoding": face_encoding,
+                            "face_encoding_provenance": _new_template_provenance(now),
                             "behavioral_profile": behavioral_profile,
                             "identity_verification": identity_verification,
                             "enrollment_consent": {
@@ -3175,31 +3182,72 @@ GAZE_IDENTITY_WAIT_SECONDS = 60.0
 MEDIAPIPE_BOX_ENCODER_SINCE = datetime(2026, 11, 29, 9, 25, 30, tzinfo=timezone.utc)
 
 
+def _new_template_provenance(recorded_at=None):
+    """The face_encoding_provenance stored with a new face template."""
+    return {
+        **FACE_TEMPLATE_PROVENANCE,
+        "recorded_at": recorded_at or datetime.now(timezone.utc),
+    }
+
+
+def _stored_template_marker(user):
+    """The user's face_encoding_provenance if it is a well-formed marker."""
+    marker = user.get("face_encoding_provenance")
+    if (
+        isinstance(marker, dict)
+        and type(marker.get("version")) is int
+        and isinstance(marker.get("encoder"), str)
+        and isinstance(marker.get("box_source"), str)
+    ):
+        return marker
+    return None
+
+
 def _template_provenance(user):
-    """Which encoder most likely wrote the stored face template, for logs:
-    "predates_mediapipe_box" (fully verified before e6029c1),
-    "mediapipe_box" (verified after it), or "unknown" (no verification date,
-    e.g. a development partial enrollment)."""
+    """How the stored face template was made, for logs.
+
+    A template with a face_encoding_provenance marker (enrolled since the
+    marker was added) is described by it: "mediapipe_box" for the current
+    MediaPipe-box dlib encoder, else the marker's box_source. Older
+    templates keep the date inference: "predates_mediapipe_box" (fully
+    verified before e6029c1), "mediapipe_box" (verified after it), or
+    "unknown" (no verification date, e.g. a development partial
+    enrollment). "source" says which of the two it was."""
     if not isinstance(user, dict):
-        return {"encoder": "unknown", "verified_at": None}
+        return {"encoder": "unknown", "verified_at": None, "source": "inferred"}
     identity = user.get("identity_verification")
     verified_at = identity.get("verified_at") if isinstance(identity, dict) else None
-    if not isinstance(verified_at, datetime):
-        return {"encoder": "unknown", "verified_at": None}
-    if verified_at.tzinfo is None:
+    if isinstance(verified_at, datetime) and verified_at.tzinfo is None:
         verified_at = verified_at.replace(tzinfo=timezone.utc)  # pymongo: naive UTC
+    marker = _stored_template_marker(user)
+    if marker is not None:
+        encoder = (
+            "mediapipe_box"
+            if marker["encoder"] == FACE_TEMPLATE_PROVENANCE["encoder"]
+            and marker["box_source"] == FACE_TEMPLATE_PROVENANCE["box_source"]
+            else marker["box_source"]
+        )
+        return {
+            "encoder": encoder,
+            "verified_at": verified_at if isinstance(verified_at, datetime) else None,
+            "source": "marker",
+            "marker_version": marker["version"],
+        }
+    if not isinstance(verified_at, datetime):
+        return {"encoder": "unknown", "verified_at": None, "source": "inferred"}
     encoder = (
         "predates_mediapipe_box" if verified_at < MEDIAPIPE_BOX_ENCODER_SINCE
         else "mediapipe_box"
     )
-    return {"encoder": encoder, "verified_at": verified_at}
+    return {"encoder": encoder, "verified_at": verified_at, "source": "inferred"}
 
 
 def _log_template_provenance(provenance):
     verified_at = provenance.get("verified_at")
     return (
         f"template_encoder={provenance.get('encoder', 'unknown')} "
-        f"template_verified_at={verified_at.isoformat() if verified_at else '-'}"
+        f"template_verified_at={verified_at.isoformat() if verified_at else '-'} "
+        f"template_provenance={provenance.get('source', 'inferred')}"
     )
 
 

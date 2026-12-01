@@ -52,6 +52,19 @@ class _MemoryCollection:
         return type("UpdateResult", (), {"matched_count": 1})()
 
 
+def _assert_current_template_marker(document):
+    """A new template records how it was made (finding G)."""
+    from api.face_utils import FACE_TEMPLATE_PROVENANCE
+
+    marker = document["face_encoding_provenance"]
+    assert {k: v for k, v in marker.items() if k != "recorded_at"} == FACE_TEMPLATE_PROVENANCE
+    assert marker["encoder"] == "dlib_resnet_128d"
+    assert marker["box_source"] == "mediapipe_face_mesh"
+    assert marker["landmark_model"] == "dlib_5_point_small"
+    assert marker["num_jitters"] == 1
+    assert isinstance(marker["recorded_at"], datetime)
+
+
 def _landmarks(eye_opening=0.04):
     points = [Point(0.5, 0.5, 0.0) for _ in range(478)]
     for index, x, y in (
@@ -278,6 +291,7 @@ def test_development_one_of_three_saves_face_only_and_keeps_identity_incomplete(
     assert result["ok"] is True
     assert result["detail"] == "Development-only partial face enrollment saved"
     assert collection.document["face_encoding"] == pytest.approx([0.0] * 128)
+    _assert_current_template_marker(collection.document)
     assert collection.document["identity_verification"] == {
         "status": "incomplete",
         "checks_passed": 1,
@@ -471,6 +485,7 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     assert final["ok"] is True
     assert replay["detail"] == "enrollment_already_completed"
     assert collection.document["face_encoding"] == pytest.approx([0.005] * 128)
+    _assert_current_template_marker(collection.document)
     assert "baseline" not in collection.document
     profile = collection.document["behavioral_profile"]
     assert profile["version"] == 1
@@ -504,6 +519,7 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     )
     assert set(profile_update["$set"]) == {
         "face_encoding",
+        "face_encoding_provenance",
         "behavioral_profile",
         "identity_verification",
         "enrollment_consent",
@@ -567,6 +583,8 @@ def test_failed_reenrollment_preserves_existing_face_and_baseline(monkeypatch):
     assert first["ok"] is True
     assert final["ok"] is False
     assert collection.document["face_encoding"] == existing_encoding
+    # The kept (legacy) template gains no marker it was not made with.
+    assert "face_encoding_provenance" not in collection.document
     assert collection.document["baseline"] == existing_baseline
 
 
