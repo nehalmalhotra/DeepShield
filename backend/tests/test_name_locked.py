@@ -71,8 +71,8 @@ def _otp_login(client, phone, name):
 
 
 def _call_token(client, jwt, phone):
-    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
-    for i in range(2):
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=sessions.GAZE_JOIN_DOT_COUNT)
+    for i in range(sessions.GAZE_JOIN_DOT_COUNT):
         sessions.reveal_gaze(session_id, i)
         sessions.record_gaze_result(session, i, True, step_encoding=[0.1] * 128)
     response = client.post(

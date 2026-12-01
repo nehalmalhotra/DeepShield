@@ -53,8 +53,9 @@ def join_setup(monkeypatch):
 
 
 def _passed_gaze_session(phone):
-    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
-    for index in range(2):
+    dots = sessions.GAZE_JOIN_DOT_COUNT
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=dots)
+    for index in range(dots):
         sessions.reveal_gaze(session_id, index)
         sessions.record_gaze_result(session, index, True, step_encoding=[0.0] * 128)
     return session_id

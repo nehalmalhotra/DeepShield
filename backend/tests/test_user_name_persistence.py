@@ -46,7 +46,7 @@ def _verify_otp(client, phone, name):
     return client.post("/auth/verify-otp", json={"phone": phone, "otp": otp})
 
 
-def _passed_gaze_session(phone, dot_count=2):
+def _passed_gaze_session(phone, dot_count=sessions.GAZE_JOIN_DOT_COUNT):
     session_id, session = sessions.create_gaze_session(phone=phone, dot_count=dot_count)
     for i in range(dot_count):
         sessions.reveal_gaze(session_id, i)

@@ -2973,8 +2973,8 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     """Verify fresh caller frames against their enrolled face baseline, then
     issue a short-lived call_token for /call/monitor and /call/signal.
 
-    Gated FIRST on a 2-dot gaze-following check: gaze_session_id must name
-    a gaze session (created via /enroll/gaze-challenge?dot_count=2, then
+    Gated FIRST on a 3-dot gaze-following check: gaze_session_id must name
+    a gaze session (created via /enroll/gaze-challenge?dot_count=3, then
     fully revealed + verified via /enroll/gaze-reveal + /enroll/gaze-verify)
     that has already passed every dot. Join fails outright if that's
     missing/expired/incomplete/failed; face identity is then checked using
@@ -3486,11 +3486,13 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
     # thresholds, never face matching. The MediaPipe face rules decide this
     # attempt now; the dlib identity check finishes in the background.
+    counted = True
     if check["status"] in ("pending", "not_applicable") and gaze_detail.get("counted") is False:
         # The face was turned too far to judge the eyes: not a failed
-        # attempt. The attempt is given back and the user asked to face
-        # the camera (the identity check below still runs).
-        sessions.refund_gaze_attempt(session, index)
+        # attempt. The sequence goes on, the same dot is shown again with a
+        # new target and the user is asked to face the camera (the identity
+        # check below still runs).
+        counted = False
         passed = False
         detail = "face_the_camera"
     elif check["status"] in ("pending", "not_applicable"):
@@ -3505,6 +3507,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
         gaze_detail=gaze_detail,
         identity=check,
         target=(target_x, target_y),
+        counted=counted,
     )
     if check["samples"]:
         # Every attempt's samples are identity-checked, passed or not, so a
@@ -3996,9 +3999,12 @@ def _start_gaze_identity_job(session_id, session, index, attempt, passed, check)
 
 def _run_gaze_identity_job(session_id, session, index, attempt, passed,
                            enrolled, samples, face_jumps, template=None):
+    """`attempt` is the sequence the step belonged to."""
     started = time.perf_counter()
     try:
-        outcome = _gaze_identity_outcome(session, index, passed, enrolled, samples)
+        outcome = _gaze_identity_outcome(
+            session, index, passed, enrolled, samples, sequence=attempt,
+        )
     except Exception:
         logger.exception(
             "Gaze identity check failed session=%s index=%d.",
@@ -4007,13 +4013,13 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
         sessions.kill_gaze_session(session, "gaze_identity_unverified")
         outcome = {"status": "identity_check_error"}
     sessions.GAZE_LOGGER.info(
-        "GAZE_IDENTITY session=%s index=%d attempt=%s/%s attempt_passed=%s "
+        "GAZE_IDENTITY session=%s index=%d sequence=%s/%s attempt_passed=%s "
         "status=%s sampled=%d face_jumps=%d max_enrolled_distance=%s "
         "max_step_distance=%s threshold=%.2f %s duration_ms=%.0f dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt,
-        sessions.gaze_attempt_limit(session) or "unlimited",
+        sessions.gaze_sequence_limit(session) or "unlimited",
         passed,
         outcome["status"],
         len(samples),
@@ -4028,7 +4034,7 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
     return outcome
 
 
-def _gaze_identity_outcome(session, index, passed, enrolled, samples):
+def _gaze_identity_outcome(session, index, passed, enrolled, samples, sequence=None):
     """dlib on the sampled frames at their MediaPipe boxes (no detector).
 
     A sampled face beyond JOIN_FACE_MATCH_THRESHOLD of the enrolled one, or
@@ -4065,6 +4071,7 @@ def _gaze_identity_outcome(session, index, passed, enrolled, samples):
 
     consistent, worst = sessions.store_gaze_step_encoding(
         session, index, _mean_encoding(encodings), JOIN_FACE_MATCH_THRESHOLD, passed,
+        sequence=sequence,
     )
     outcome["max_step_distance"] = worst
     if not consistent:
@@ -4082,35 +4089,54 @@ def _await_gaze_identity(session, timeout=GAZE_IDENTITY_WAIT_SECONDS):
     return not pending
 
 
-def _gaze_verify_response(session, index, passed, detail):
-    attempts = session.get("gaze_attempts") or []
-    used = attempts[index] if 0 <= index < len(attempts) else 0
+def _gaze_verify_response(session, index, passed, detail, sequence=None,
+                          sequence_failed=False):
+    """The verify answer. `sequence` is the sequence this attempt belonged
+    to; sequences_remaining counts the one the client continues with (the
+    fresh one after a failure). next_index is the dot to reveal next: 0
+    after a failed sequence, the same dot after an uncounted try or a
+    refusal, the next dot after a pass."""
     dead_reason = sessions.gaze_session_dead_reason(session)
     response = {
         "ok": passed,
         "detail": detail,
-        "attempt": used,
+        **sessions.gaze_sequence_fields(session),
+        "sequence_failed": bool(sequence_failed),
         "session_dead": dead_reason is not None,
         "dead_reason": dead_reason,
     }
-    attempt_limit = sessions.gaze_attempt_limit(session)
-    if attempt_limit is not None:
-        response["max_attempts"] = attempt_limit
-        response["attempts_remaining"] = (
-            0 if dead_reason else max(0, attempt_limit - used)
-        )
+    if sequence is not None:
+        response["sequence"] = sequence
+    if dead_reason is None:
+        response["next_index"] = 0 if sequence_failed else index + 1 if passed else index
     return response
 
 
 def _finish_gaze_attempt(session_id, session, index, attempt, passed, detail,
                          frame_count, gaze_detail=None, identity=None,
-                         step_encoding=None, target=None):
-    sessions.record_gaze_result(session, index, passed, step_encoding=step_encoding)
+                         step_encoding=None, target=None, counted=True):
+    """Record one judged attempt. `attempt` is its sequence number. A counted
+    failure ends the sequence (a fresh one starts at dot 0, or the session
+    dies when it was the last); an uncounted one leaves the sequence going."""
+    reason = (gaze_detail or {}).get("reason") or detail
+    sequence_failed = (
+        not passed and counted and not sessions.is_gaze_calibration(session)
+    )
+    tries = session.get("gaze_dot_tries") or []
+    dot_try = tries[index] if 0 <= index < len(tries) else None  # before any reset
+    sessions.record_gaze_result(
+        session, index, passed, step_encoding=step_encoding, counted=counted,
+        reason=str(reason).replace(" ", "_"),
+    )
     _log_gaze_attempt(
         session_id, session, index, attempt, passed, detail, frame_count,
         gaze_detail=gaze_detail, identity=identity, target=target,
+        counted=counted, sequence_failed=sequence_failed, dot_try=dot_try,
     )
-    return _gaze_verify_response(session, index, passed, detail)
+    return _gaze_verify_response(
+        session, index, passed, detail, sequence=attempt,
+        sequence_failed=sequence_failed,
+    )
 
 
 def _log_number(value):
@@ -4124,8 +4150,15 @@ def _log_target(target):
 
 
 def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
-                      frame_count, gaze_detail=None, identity=None, target=None):
+                      frame_count, gaze_detail=None, identity=None, target=None,
+                      counted=True, sequence_failed=False, dot_try=None):
     """One line per gaze-verify call, always on (not DEBUG_METRICS-gated).
+
+    sequence= is the sequence this attempt belonged to (out of the
+    session's limit) and dot_try= how often this dot was revealed in it.
+    sequence_result= is FAILED_RESTARTED / FAILED_EXHAUSTED when this
+    attempt ended its sequence, CONTINUES otherwise; next_sequence= is the
+    session's sequence afterwards.
 
     dx/dy are cv_engine.gaze_check_detail()'s peak baseline-relative
     displacement, the same numbers the GAZE[i] debug line prints, so
@@ -4138,26 +4171,33 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
     gaze_detail = gaze_detail or {}
     identity = identity or {}
     target = target or gaze_detail.get("target")
-    attempt_limit = sessions.gaze_attempt_limit(session)
-    attempt_label = (
-        f"{attempt}/{attempt_limit}" if attempt_limit is not None
-        else f"{attempt}/unlimited"
-    )
+    sequence_limit = sessions.gaze_sequence_limit(session)
+    attempt_label = f"{attempt}/{sequence_limit or 'unlimited'}"
+    if not sequence_failed:
+        sequence_outcome = "CONTINUES"
+    elif sessions.gaze_session_dead_reason(session) == "attempts_exhausted":
+        sequence_outcome = "FAILED_EXHAUSTED"
+    elif sessions.gaze_session_dead_reason(session):
+        sequence_outcome = "FAILED_DEAD"
+    else:
+        sequence_outcome = "FAILED_RESTARTED"
     sessions.GAZE_LOGGER.info(
-        "GAZE_ATTEMPT session=%s index=%d attempt=%s result=%s detail=%s "
+        "GAZE_ATTEMPT session=%s index=%d sequence=%s dot_try=%s result=%s detail=%s "
         "target=%s gaze_passed=%s gaze_reason=%s dx=%s dy=%s dy_signed=%s "
         "dy_peak_up=%s dy_peak_down=%s x_required=%s y_required=%s "
-        "reaction_ms=%s reaction_axis=%s min_reaction_ms=%s "
+        "reaction_ms=%s reaction_axis=%s min_reaction_ms=%s max_reaction_ms=%s "
         "frames=%d baseline_frame_count=%s target_frame_count=%s "
         "single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
         "test_mode=%s x_min=%s y_min=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
         "eye_openness_min=%s eye_openness_median=%s eye_openness_max=%s "
         "closed_eye_ratio=%s outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
-        "median_abs_yaw=%s counted=%s calibration=%s dead_reason=%s",
+        "median_abs_yaw=%s counted=%s sequence_result=%s next_sequence=%s "
+        "calibration=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
+        dot_try if attempt is not None and dot_try is not None else "-",
         "PASS" if passed else "FAIL",
         str(detail).replace(" ", "_"),
         _log_target(target),
@@ -4177,6 +4217,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         ),
         gaze_detail.get("reaction_axis") or "N/A",
         f"{gaze_detail.get('min_reaction_ms', cv_engine.GAZE_MIN_REACTION_MS):.0f}",
+        f"{gaze_detail.get('max_reaction_ms', cv_engine.GAZE_MAX_REACTION_MS):.0f}",
         frame_count,
         gaze_detail.get("baseline_frame_count") if gaze_detail.get("baseline_frame_count") is not None else "N/A",
         gaze_detail.get("target_frame_count") if gaze_detail.get("target_frame_count") is not None else "N/A",
@@ -4212,7 +4253,9 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         gaze_detail.get("baseline_source", "N/A"),
         gaze_detail.get("vertical_mode", cv_engine.GAZE_VERTICAL_MODE),
         _log_number(gaze_detail.get("median_abs_yaw")),
-        gaze_detail.get("counted", "N/A"),
+        counted,
+        sequence_outcome,
+        sessions.gaze_sequence_label(session),
         sessions.gaze_log_calibration(session),
         sessions.gaze_session_dead_reason(session) or "-",
     )

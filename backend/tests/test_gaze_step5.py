@@ -571,9 +571,11 @@ def test_implausible_timing_fails_the_attempt_and_logs_why(
     assert response.status_code == 200, response.json()
     body = response.json()
     assert (body["ok"], body["detail"]) == (False, "invalid_timing")
-    assert body["attempt"] == 1                       # a failed, counted attempt
+    # A failed, counted attempt: sequence 1 ended, the next starts at dot 0.
+    assert (body["sequence"], body["sequence_failed"], body["next_index"]) == (1, True, 0)
     session = sessions.SESSIONS[session_id]
-    assert session["gaze_results"][0] is False
+    assert session["gaze_results"] == [None, None]
+    assert sessions.gaze_sequence_number(session) == 2
     messages = [r.getMessage() for r in caplog.records]
     timing = [m for m in messages if m.startswith("GAZE_TIMING")]
     assert len(timing) == 1 and f"result=REJECTED reason={reason} " in timing[0]
@@ -629,7 +631,7 @@ def test_the_timing_rules_directly():
     ) == "capture_too_long"
 
 
-def test_a_turned_face_gives_the_attempt_back_and_asks_to_face_the_camera(
+def test_a_turned_face_does_not_use_up_a_sequence_and_asks_to_face_the_camera(
     gaze_env, monkeypatch,  # noqa: F811
 ):
     driver, _ = gaze_env
@@ -643,9 +645,14 @@ def test_a_turned_face_gives_the_attempt_back_and_asks_to_face_the_camera(
     session_id = driver.challenge(phone, dot_count=2)
     first = driver.step(phone, session_id, 0, "A")
     assert (first["ok"], first["detail"]) == (False, "face_the_camera")
-    assert sessions.SESSIONS[session_id]["gaze_attempts"][0] == 0
-    # Again and again: never exhausts the attempts.
+    assert (first["sequence"], first["sequence_failed"], first["next_index"]) == (1, False, 0)
+    assert first["sequences_remaining"] == sessions.GAZE_JOIN_MAX_SEQUENCES
+    # Again and again, more often than there are sequences: never exhausts them.
     for _ in range(6):
         result = driver.step(phone, session_id, 0, "A")
         assert result["detail"] == "face_the_camera"
         assert result["session_dead"] is False
+        assert (result["sequence"], result["sequences_remaining"]) == (1, 2)
+    session = sessions.SESSIONS[session_id]
+    assert sessions.gaze_sequence_number(session) == 1
+    assert session["gaze_dot_tries"][0] == 7       # each try showed a new target

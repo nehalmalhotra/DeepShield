@@ -202,8 +202,8 @@ def test_fresh_join_verify_replaces_the_revoked_entry_in_the_same_room(client, m
     _revoke(token)
 
     # Recovery: a brand-new gaze gate + join-verify mints a fresh token.
-    gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=2)
-    for i in range(2):
+    gaze_session_id, gaze_session = sessions.create_gaze_session(phone=PHONE, dot_count=sessions.GAZE_JOIN_DOT_COUNT)
+    for i in range(sessions.GAZE_JOIN_DOT_COUNT):
         sessions.reveal_gaze(gaze_session_id, i)
         sessions.record_gaze_result(gaze_session, i, True, step_encoding=[0.1] * 128)
     monkeypatch.setattr(

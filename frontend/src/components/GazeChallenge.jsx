@@ -141,7 +141,10 @@ const FAILURE_MESSAGES = {
   face_the_camera: "Face the camera straight on — move only your eyes. That try did not count.",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
-  attempts_exhausted: "This gaze check ran out of attempts",
+  attempts_exhausted: "This gaze check ran out of tries",
+  // The previous dot was shown but never answered (a network drop, a tab
+  // switch): it counts as a failed dot.
+  reveal_abandoned: "That dot was not answered in time",
   gaze_identity_unverified: "The face check could not be completed",
   invalid_timing: "That try could not be timed — check your device clock and try again",
 };
@@ -354,18 +357,22 @@ export default function GazeChallenge({
       .then(data => {
         if (round !== roundRef.current) return;
         const ok = !!data.ok;
-        const attemptLabel = Number.isFinite(data.max_attempts)
-          ? `${data.attempt}/${data.max_attempts}`
-          : `${data.attempt}`;
+        const sequenceLabel = Number.isFinite(data.max_sequences)
+          ? `${data.sequence}/${data.max_sequences}`
+          : `${data.sequence}`;
         console.log(
           `[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""} ` +
-          `attempt=${attemptLabel} session_dead=${!!data.session_dead}`
+          `sequence=${sequenceLabel} sequence_failed=${!!data.sequence_failed} ` +
+          `session_dead=${!!data.session_dead}`
         );
         setResult({
           ok,
           detail: (data.session_dead && data.dead_reason) || data.detail || "",
           dead: !!data.session_dead || DEAD_SESSION_ERRORS.has(data.detail),
-          attemptsRemaining: data.attempts_remaining,
+          // A counted miss ends the sequence: the retry starts again at dot 1
+          // with new targets. An uncounted try (face_the_camera) retries this dot.
+          restart: !!data.sequence_failed,
+          sequencesRemaining: data.sequences_remaining,
         });
         setPhase(PHASE.RESULT);
         if (ok || calibration) {
@@ -413,7 +420,18 @@ export default function GazeChallenge({
           console.warn(`[gaze] session dead at index=${index}: ${d.error} (${d.dead_reason || ""})`);
           // A background face check may have ended the session while this
           // dot was being prepared; its reason is more useful than "dead".
-          setResult({ ok: false, detail: d.dead_reason || d.error, dead: true, attemptsRemaining: 0 });
+          setResult({ ok: false, detail: d.dead_reason || d.error, dead: true, sequencesRemaining: 0 });
+          setPhase(PHASE.RESULT);
+          return;
+        }
+        if (d.error === "gaze_sequence_failed") {
+          // The last reveal was never answered: that sequence failed.
+          settle();
+          console.warn(`[gaze] sequence failed at index=${index}: ${d.reason || ""}`);
+          setResult({
+            ok: false, detail: d.reason || d.error, dead: false,
+            restart: true, sequencesRemaining: d.sequences_remaining,
+          });
           setPhase(PHASE.RESULT);
           return;
         }
@@ -467,10 +485,17 @@ export default function GazeChallenge({
   }, [calibration, phase, index, sessionId, handleReady]);
 
   // Explicit retry only: the user must press the button, so a failed dot
-  // never auto-reposts. Re-enters READY at the SAME index (no increment).
+  // never auto-reposts. After a failed sequence the retry is a fresh
+  // sequence from dot 1 (the server reset every dot); after an uncounted
+  // try it is the SAME dot again.
   const handleRetry = () => {
     if (attemptBusyRef.current) return;
-    console.log(`[gaze] explicit retry requested for index=${index}`);
+    const restart = !!result?.restart;
+    console.log(`[gaze] explicit retry requested: ${restart ? "new sequence from index=0" : `index=${index}`}`);
+    if (restart) {
+      setIndex(0);
+      setDot(null);
+    }
     setResult(null);
     setPhase(PHASE.READY);
   };
@@ -575,17 +600,24 @@ export default function GazeChallenge({
                     ? `${failureMessage(result.detail)} — logged, moving on`
                     : result.dead
                     ? `${failureMessage(result.detail)} — this check has ended`
-                    : Number.isFinite(result.attemptsRemaining)
-                      ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
-                        `${result.attemptsRemaining === 1 ? "" : "s"} left`
-                      : `${failureMessage(result.detail)} — you can retry`}
+                    : result.restart && Number.isFinite(result.sequencesRemaining)
+                      ? `${failureMessage(result.detail)} — ${result.sequencesRemaining} ` +
+                        `${result.sequencesRemaining === 1 ? "try" : "tries"} left. ` +
+                        "The next try starts again from dot 1 with new dots."
+                      : result.restart
+                        ? `${failureMessage(result.detail)} — the next try starts again from dot 1`
+                        : result.detail === "face_the_camera"
+                          ? failureMessage(result.detail)
+                          : `${failureMessage(result.detail)} — you can retry`}
               </div>
             </div>
             {!result.ok && !calibration && (
               <div className="gz-actions">
                 {result.dead
                   ? <button className="gz-retry" onClick={handleRestart}>Start a new check</button>
-                  : <button className="gz-retry" onClick={handleRetry}>Retry</button>}
+                  : <button className="gz-retry" onClick={handleRetry}>
+                      {result.restart ? "Start again from dot 1" : "Retry"}
+                    </button>}
               </div>
             )}
           </>
