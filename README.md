@@ -143,7 +143,7 @@ deepshield/
 │   ├── scripts/             # Smoke test, latency benches, gaze log analysis
 │   └── tests/               # pytest suite
 ├── frontend/                # React 19 + Vite 8 SPA (login, enrollment, profile, call join, call room)
-├── certs/                   # mkcert development certificate for the Vite HTTPS dev server
+├── certs/                   # your local mkcert dev certificate for Vite HTTPS (generated, not committed)
 ├── cv/extractors/           # Early prototypes (blink, head pose, rPPG); NOT used by the backend
 ├── ml/inference/            # Early baseline-builder prototype; NOT used by the backend
 └── docs/                    # ws-protocol.md, audit and diagnosis notes
@@ -295,21 +295,35 @@ npm run dev
 
 The same commands work in bash. Open **https://localhost:5173**.
 
-- **HTTPS is required.** Browsers allow camera access (getUserMedia) only on a
-  secure origin. `frontend/vite.config.js` serves the dev server over HTTPS
-  with the certificate in `certs/` (`deepshield.pem`, `deepshield-key.pem`).
-  That certificate was generated with [mkcert](https://github.com/FiloSottile/mkcert)
-  on one team laptop and covers `localhost`, `127.0.0.1` and `192.168.137.1`.
-  On any other machine the browser warns that the certificate authority is not
-  trusted. Either accept the warning, or generate your own trusted
-  certificate:
+- **HTTPS is required, and you generate the certificate yourself.** Browsers
+  allow camera access (getUserMedia) only on a secure origin.
+  `frontend/vite.config.js` serves the dev server over HTTPS with
+  `certs/deepshield.pem` and `certs/deepshield-key.pem`, and refuses to start
+  without them. The private key is **not in the repository** (`.gitignore`
+  excludes `certs/*.pem` and other key files), so every machine creates its
+  own pair once, from the repository root, with
+  [mkcert](https://github.com/FiloSottile/mkcert)
+  (`winget install FiloSottile.mkcert`, `choco install mkcert`,
+  `brew install mkcert`, or a release binary):
 
   ```powershell
+  New-Item -ItemType Directory -Force certs
   mkcert -install
   mkcert -key-file certs/deepshield-key.pem -cert-file certs/deepshield.pem localhost 127.0.0.1 <your-LAN-IP>
   ```
 
-  These files are development-only. Never reuse them anywhere else.
+  ```bash
+  mkdir -p certs
+  mkcert -install
+  mkcert -key-file certs/deepshield-key.pem -cert-file certs/deepshield.pem localhost 127.0.0.1 <your-LAN-IP>
+  ```
+
+  `mkcert -install` adds a local root CA to this machine's trust store, so the
+  browser here trusts the certificate without a warning. Include every
+  address other devices will use (for Windows Mobile Hotspot, usually
+  `192.168.137.1`). These files are development-only: never commit them and
+  never reuse them anywhere else. A dev key was committed in the past and is
+  still in Git history, so do not trust or reuse that old certificate.
 - **The Vite proxy reaches the backend over plain HTTP.** The frontend calls
   relative paths (`/auth`, `/config`, `/profile`, `/enroll`, `/call`). Vite
   proxies them to `http://localhost:8000`, and the `/call/monitor` and
@@ -336,8 +350,8 @@ browser.
    prints the network URL.
 3. Find laptop A's LAN IP (`ipconfig` in PowerShell, `ip addr` or `ifconfig`
    in bash). If laptop A shares its connection through Windows Mobile Hotspot,
-   the address is usually `192.168.137.1`, which the committed certificate
-   already covers.
+   the address is usually `192.168.137.1`. Make sure the certificate you
+   generated in step 4 of the one-machine setup includes it.
 4. Allow inbound TCP 5173 on laptop A (PowerShell as Administrator):
 
    ```powershell
