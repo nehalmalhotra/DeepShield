@@ -110,7 +110,12 @@ ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS = _positive_float_env(
 CONTINUITY_STEP_DETAIL = "continuity_lost"
 # dead_reason of an enrollment session whose continuity broke for good.
 CONTINUITY_DEAD_REASON = "continuity_broken"
-IDENTITY_MAX_DISTANCE = 0.6
+# Euclidean distance between 128-D dlib face encodings below which two faces
+# count as the same person (enrollment steps, gaze steps, monitor samples).
+# 0.6 is face_recognition's default, kept until calibration says otherwise
+# (docs/metrics/face_threshold_calibration.md). JOIN_FACE_MATCH_THRESHOLD
+# (api/main.py) defaults to this value.
+IDENTITY_MAX_DISTANCE = _positive_float_env("FACE_MATCH_THRESHOLD", 0.6)
 # A face mismatch fails the step; this many mismatched steps in a row
 # (no matched step in between) end the session.
 ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES = 3
