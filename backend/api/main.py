@@ -3205,16 +3205,19 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
             if landmarks is None:
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) landmarks=None")
             else:
-                gx, gy = cv_engine.estimate_gaze(landmarks)
-                closed = cv_engine.is_closed_eye_gaze(landmarks, (gx, gy))
+                aspect = w / h
+                gx, gy = cv_engine.estimate_gaze(landmarks, aspect)
+                closed = cv_engine.is_closed_eye_gaze(landmarks, (gx, gy), aspect)
                 lid = (
                     cv_engine.eye_lid_gap(landmarks)
                     if len(landmarks) >= 478 else float("nan")
                 )
+                ratio = cv_engine.eye_openness(landmarks, aspect)
+                ratio = float("nan") if ratio is None else ratio
                 pose = cv_engine.head_pose_proxies(landmarks) or (float("nan"),) * 2
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) "
                       f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f}) "
-                      f"lid_gap={lid:.4f} closed_eye={closed} "
+                      f"lid_gap={lid:.4f} eye_openness={ratio:.4f} closed_eye={closed} "
                       f"yaw={pose[0]:.3f} pitch={pose[1]:.3f}")
     decoded_count = len(decoded_frames)
     height, width = decoded_frames[0].shape[:2]
@@ -3706,7 +3709,8 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         "single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
         "test_mode=%s x_min=%s y_min=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
-        "outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
+        "eye_openness_min=%s eye_openness_median=%s eye_openness_max=%s "
+        "closed_eye_ratio=%s outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
         "median_abs_yaw=%s counted=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
@@ -3753,6 +3757,10 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         gaze_detail.get("baseline_frames", cv_engine.GAZE_BASELINE_FRAMES),
         gaze_detail.get("minimum_frames", cv_engine.MIN_FRAMES_FOR_GAZE_CHECK),
         gaze_detail.get("closed_eye_frames", "N/A"),
+        _log_number(gaze_detail.get("eye_openness_min")),
+        _log_number(gaze_detail.get("eye_openness_median")),
+        _log_number(gaze_detail.get("eye_openness_max")),
+        _log_number(gaze_detail.get("closed_eye_ratio", cv_engine.GAZE_CLOSED_EYE_RATIO)),
         gaze_detail.get("outlier_frames", "N/A"),
         (
             "({:.4f},{:.4f})".format(*gaze_detail["baseline"])

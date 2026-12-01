@@ -561,6 +561,7 @@ def test_every_attempt_and_identity_check_is_logged(gaze_env, caplog):
     revealed = reveals[0].split("target=")[1].split()[0]
     assert f"target={revealed} " in attempts[0]
     assert "baseline_frames=3 min_frames=3" in attempts[0]
+    assert "eye_openness_min=N/A" in attempts[0] and "closed_eye_ratio=0.1400" in attempts[0]
     assert "dead_reason=face_mismatch" in identities[2]
     assert phone not in " ".join(messages)
 

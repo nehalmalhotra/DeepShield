@@ -149,6 +149,19 @@ def test_open_eyes_the_old_rule_called_closed_are_open(raw_gap):
     assert cv_engine.is_closed_eye_gaze(eye, frame_aspect=ASPECT) is False
 
 
+def test_eye_openness_is_reported_for_every_landmarked_frame():
+    scale = 0.75
+    open_eye = face(lid_gap=0.03 / scale, scale=scale)
+    blink = face(lid_gap=0.006 / scale, scale=scale)
+    detail = cv_engine.gaze_check_detail([open_eye] * 4 + [blink], 1.0, 0.0, frame_aspect=ASPECT)
+    expected_open = cv_engine.eye_openness(open_eye, ASPECT)
+    assert detail["eye_openness_min"] == pytest.approx(cv_engine.eye_openness(blink, ASPECT))
+    assert detail["eye_openness_median"] == pytest.approx(expected_open)
+    assert detail["eye_openness_max"] == pytest.approx(expected_open)
+    assert detail["eye_openness_min"] < detail["closed_eye_ratio"] < expected_open
+    assert detail["closed_eye_frames"] == 1
+
+
 def test_a_blink_is_still_closed():
     scale = 0.75
     blink = face(lid_gap=0.006 / scale, scale=scale)   # lids ~3 px apart

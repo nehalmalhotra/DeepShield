@@ -670,9 +670,13 @@ def gaze_check_detail(
     )
     gazes, phases, elapsed = [], [], []
     closed_eye_frames = 0
+    openness = []
     for position, landmarks in enumerate(landmarks_sequence):
         if landmarks is None:
             continue
+        ratio = eye_openness(landmarks, aspect)
+        if ratio is not None:
+            openness.append(ratio)
         gaze = estimate_gaze(landmarks, aspect)
         if is_closed_eye_gaze(landmarks, gaze, aspect):
             closed_eye_frames += 1
@@ -702,6 +706,11 @@ def gaze_check_detail(
     detail["target"] = (target_x, target_y)
     detail["closed_eye_frames"] = closed_eye_frames
     detail["closed_eye_ratio"] = GAZE_CLOSED_EYE_RATIO
+    # Lid gap / eye width over every landmarked frame (closed ones too), so
+    # logs show where real open and closed eyes sit against the threshold.
+    detail["eye_openness_min"] = min(openness) if openness else None
+    detail["eye_openness_median"] = _median(openness) if openness else None
+    detail["eye_openness_max"] = max(openness) if openness else None
     detail["median_abs_yaw"] = median_yaw
     detail["max_abs_yaw"] = GAZE_MAX_ABS_YAW
     detail["frame_aspect"] = aspect
