@@ -28,8 +28,13 @@ Reported:
   5. reaction latency (reaction_ms) and reaction_too_fast rejections
   6. a verdict on whether "on" is justified
 
+--calibration-only uses only the attempts of development calibration runs
+(/dev/gaze-calibration: 8 each straight up, down, left, right per run,
+logged with calibration=true); otherwise every attempt is used.
+
 Usage:
   python scripts/analyze_gaze_vertical.py [logs/server.log] [--all-judged]
+      [--calibration-only]
       [--min-samples 20] [--min-correct-sign 0.95] [--min-genuine-pass 0.90]
       [--max-noise-pass 0.05]
 """
@@ -45,7 +50,7 @@ DEFAULT_LOG = Path(__file__).resolve().parents[1] / "logs" / "server.log"
 ATTEMPT = re.compile(r"GAZE_ATTEMPT .*?session=(\S+) index=(\d+) attempt=(\S+)")
 FIELD = re.compile(
     r"\b(target|gaze_reason|dy_signed|dy_peak_up|dy_peak_down|vertical_mode"
-    r"|frames|target_frame_count|reaction_ms)=(\S+)"
+    r"|frames|target_frame_count|reaction_ms|calibration)=(\S+)"
 )
 TARGET = re.compile(r"\((-?[0-9.]+),(-?[0-9.]+)\)")
 # The horizontal part did not pass: the user may not have been following.
@@ -89,6 +94,7 @@ def parse(lines):
             "frames": _float(fields.get("frames")),
             "target_frames": _float(fields.get("target_frame_count")),
             "reaction_ms": _float(fields.get("reaction_ms")),
+            "calibration": fields.get("calibration") == "true",
         })
     return rows, legacy
 
@@ -225,6 +231,10 @@ def _print_separation(label, sep, sign_note, out):
 def report(rows, legacy, min_y, args, out=sys.stdout):
     print(f"attempts with the vertical fields: {len(rows)} "
           f"(skipped {legacy} logged before dy_signed existed)", file=out)
+    if getattr(args, "calibration_only", False):
+        rows = [r for r in rows if r["calibration"]]
+        runs = len({r["session"] for r in rows})
+        print(f"calibration runs only: {len(rows)} attempts from {runs} run(s)", file=out)
     if not args.all_judged:
         dropped = [r for r in rows if r["reason"] in NOT_FOLLOWED]
         rows = [r for r in rows if r["reason"] not in NOT_FOLLOWED]
@@ -299,6 +309,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("log", nargs="?", default=str(DEFAULT_LOG))
     parser.add_argument("--all-judged", action="store_true")
+    parser.add_argument("--calibration-only", action="store_true",
+                        help="only attempts logged with calibration=true")
     parser.add_argument("--min-samples", type=int, default=20)
     parser.add_argument("--min-correct-sign", type=float, default=0.95)
     parser.add_argument("--min-genuine-pass", type=float, default=0.90)

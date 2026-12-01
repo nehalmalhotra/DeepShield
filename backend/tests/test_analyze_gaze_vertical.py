@@ -7,7 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import analyze_gaze_vertical as vertical  # noqa: E402
 
 
-def line(target, dy, reason="pass", peak_up=None, peak_down=None, reaction="250"):
+def line(target, dy, reason="pass", peak_up=None, peak_down=None, reaction="250",
+         calibration=None):
     peak_up = max(0.0, -dy) if peak_up is None else peak_up
     peak_down = max(0.0, dy) if peak_down is None else peak_down
     return (
@@ -17,7 +18,9 @@ def line(target, dy, reason="pass", peak_up=None, peak_down=None, reaction="250"
         f"dy_signed={dy:.4f} dy_peak_up={peak_up:.4f} dy_peak_down={peak_down:.4f} "
         f"x_required=True y_required=False reaction_ms={reaction} reaction_axis=x "
         "min_reaction_ms=120 frames=27 baseline_frame_count=5 target_frame_count=21 "
-        "vertical_mode=shadow dead_reason=-"
+        "vertical_mode=shadow "
+        + ("" if calibration is None else f"calibration={calibration} ")
+        + "dead_reason=-"
     )
 
 
@@ -29,7 +32,7 @@ LEGACY = (
 
 
 def args(**overrides):
-    values = dict(all_judged=False, min_samples=3, min_correct_sign=0.95,
+    values = dict(all_judged=False, calibration_only=False, min_samples=3, min_correct_sign=0.95,
                   min_genuine_pass=0.9, max_noise_pass=0.05)
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -96,3 +99,18 @@ def test_attempts_whose_horizontal_part_failed_are_dropped_by_default():
 def test_separating_threshold_without_a_clean_split_minimises_errors():
     threshold, errors, perfect = vertical.separating_threshold([0.05, 0.06, 0.01], [0.0, 0.02])
     assert (threshold, errors, perfect) == (0.01, 1, False)   # smallest of the ties
+
+
+def test_calibration_only_keeps_only_calibration_runs():
+    calibration = [line(t, dy, calibration="true") for t, dy in (
+        ("(0.0,-1.0)", -0.06), ("(0.0,1.0)", 0.05), ("(-1.0,0.0)", 0.0), ("(1.0,0.0)", 0.01),
+    )]
+    normal = [line("(1.0,1.0)", -0.3, calibration="false"), line("(0.0,1.0)", -0.2)]
+    rows, _ = vertical.parse(calibration + normal)
+    assert [r["calibration"] for r in rows] == [True] * 4 + [False, False]
+    out = io.StringIO()
+    vertical.report(rows, 0, 0.03, args(calibration_only=True, min_samples=1), out=out)
+    text = out.getvalue()
+    assert "calibration runs only: 4 attempts from 1 run(s)" in text
+    assert "up    100.0% of 1" in text and "down  100.0% of 1" in text
+

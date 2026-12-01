@@ -3196,7 +3196,7 @@ def _log_gaze_timing(session_id, index, attempt, reason, timestamps, target_show
     sessions.GAZE_LOGGER.info(
         "GAZE_TIMING session=%s index=%d attempt=%s result=%s reason=%s frames=%d "
         "shown_after_reveal_ms=%s capture_start_after_reveal_ms=%s "
-        "upload_lag_ms=%s capture_ms=%s skew_ms=%.0f",
+        "upload_lag_ms=%s capture_ms=%s skew_ms=%.0f calibration=%s",
         sessions.gaze_session_tag(session_id), index, attempt,
         "REJECTED" if reason else "OK", reason or "-", len(timestamps),
         offset(target_shown_at, revealed_at_ms),
@@ -3204,6 +3204,7 @@ def _log_gaze_timing(session_id, index, attempt, reason, timestamps, target_show
         offset(now_ms, timestamps[-1] if timestamps else None),
         offset(timestamps[-1] if timestamps else None, timestamps[0] if timestamps else None),
         GAZE_CLOCK_SKEW_MS,
+        sessions.gaze_log_calibration(sessions.SESSIONS.get(session_id)),
     )
 
 
@@ -3243,11 +3244,13 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
                   f"target=? result=FAIL(invalid_index)")
         return {"ok": False, "detail": "invalid_index"}
 
+    calibration = sessions.is_gaze_calibration(session)
     expected_index = next(
         (
             position
             for position, result in enumerate(session["gaze_results"])
-            if result is not True
+            # A calibration run moves on after every dot, passed or not.
+            if (result is None if calibration else result is not True)
         ),
         None,
     )
@@ -3362,8 +3365,12 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_a
             target_x, target_y, gaze_detail,
         )
 
-    check = _gaze_step_face_check(
-        session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
+    check = (
+        {"status": "not_applicable", "samples": [], "frames": len(decoded_frames)}
+        if calibration
+        else _gaze_step_face_check(
+            session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
+        )
     )
 
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
@@ -3832,7 +3839,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
         "eye_openness_min=%s eye_openness_median=%s eye_openness_max=%s "
         "closed_eye_ratio=%s outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
-        "median_abs_yaw=%s counted=%s dead_reason=%s",
+        "median_abs_yaw=%s counted=%s calibration=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
@@ -3891,6 +3898,7 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         gaze_detail.get("vertical_mode", cv_engine.GAZE_VERTICAL_MODE),
         _log_number(gaze_detail.get("median_abs_yaw")),
         gaze_detail.get("counted", "N/A"),
+        sessions.gaze_log_calibration(session),
         sessions.gaze_session_dead_reason(session) or "-",
     )
 
@@ -4105,6 +4113,44 @@ def enroll_gaze_challenge(
         if gaze_session is not None:
             gaze_session["enrollment_session_id"] = enrollment_session_id
     return gaze_challenge
+
+
+def gaze_calibration_available():
+    """The calibration run exists only in development with vertical gaze in
+    shadow mode (straight up/down pass unjudged there)."""
+    return (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+        and cv_engine.GAZE_VERTICAL_MODE == "shadow"
+    )
+
+
+@app.get("/enroll/gaze-calibration")
+def enroll_gaze_calibration(payload: dict = Depends(require_auth)):
+    """Development only: a 32-dot calibration run (8 each of straight up,
+    down, left and right, shuffled), revealed and verified with the normal
+    /enroll/gaze-reveal and /enroll/gaze-verify. Every dot is shown once,
+    passed or not, logged like a normal attempt with calibration=true, and
+    the session can never be used to join a call."""
+    if not gaze_calibration_available():
+        raise HTTPException(status_code=404, detail="calibration_unavailable")
+    session_id, session = sessions.create_gaze_session(
+        phone=payload["phone"],
+        calibration_targets=sessions.gaze_calibration_targets(),
+    )
+    counts = {}
+    for target in session["calibration_targets"]:
+        counts[target] = counts.get(target, 0) + 1
+    sessions.GAZE_LOGGER.info(
+        "GAZE_CALIBRATION_START session=%s dots=%d up=%d down=%d left=%d right=%d "
+        "vertical_mode=%s calibration=true",
+        sessions.gaze_session_tag(session_id), session["dot_count"],
+        counts.get((0.0, -1.0), 0), counts.get((0.0, 1.0), 0),
+        counts.get((-1.0, 0.0), 0), counts.get((1.0, 0.0), 0),
+        cv_engine.GAZE_VERTICAL_MODE,
+    )
+    return {"session_id": session_id, "dot_count": session["dot_count"],
+            "calibration": True}
 
 
 @app.get("/enroll/gaze-reveal")

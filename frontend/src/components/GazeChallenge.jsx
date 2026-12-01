@@ -158,6 +158,10 @@ export default function GazeChallenge({
   onFail,
   dotCount = 3,
   enrollmentSessionId = null,
+  // Development calibration run (/enroll/gaze-calibration): every dot is
+  // shown once and the run moves on whether it passed or not; after the
+  // first Ready, each next dot starts by itself.
+  calibration = false,
 }) {
   const [phase, setPhase] = useState(PHASE.LOADING);
   const [sessionId, setSessionId] = useState(null);
@@ -220,7 +224,8 @@ export default function GazeChallenge({
       query.set("enrollment_session_id", enrollmentSessionId);
     }
 
-    fetch(`/enroll/gaze-challenge?${query}`, { headers: authHeaders() })
+    const url = calibration ? "/enroll/gaze-calibration" : `/enroll/gaze-challenge?${query}`;
+    fetch(url, { headers: authHeaders() })
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -235,7 +240,7 @@ export default function GazeChallenge({
       .catch(() => { if (!cancelled) onFailRef.current?.("network"); });
 
     return () => { cancelled = true; };
-  }, [dotCount, enrollmentSessionId, challengeRound]);
+  }, [dotCount, enrollmentSessionId, challengeRound, calibration]);
 
   /* ── Camera + canvas loop ── */
   useEffect(() => {
@@ -366,14 +371,14 @@ export default function GazeChallenge({
           attemptsRemaining: data.attempts_remaining,
         });
         setPhase(PHASE.RESULT);
-        if (ok) {
+        if (ok || calibration) {
           // Still busy until the next dot is READY, so Retry/Ready can't race it.
           advanceTimerRef.current = setTimeout(() => {
             advanceTimerRef.current = null;
             if (round !== roundRef.current) return;
             attemptBusyRef.current = false;
             advanceOrFinish();
-          }, 1200);
+          }, calibration ? 700 : 1200);
         } else {
           attemptBusyRef.current = false;
         }
@@ -384,7 +389,7 @@ export default function GazeChallenge({
         setResult({ ok: false, detail: "Network error" });
         setPhase(PHASE.RESULT);
       });
-  }, [sessionId, index, advanceOrFinish]);
+  }, [sessionId, index, advanceOrFinish, calibration]);
 
   // The dot's visibility window ends in a setTimeout, which would otherwise
   // capture whichever submitFrames existed when Ready was pressed.
@@ -456,6 +461,13 @@ export default function GazeChallenge({
         onFailRef.current?.("network");
       });
   }, [sessionId, index, totalDots]);
+
+  // Calibration: after the first Ready, each next dot starts by itself.
+  useEffect(() => {
+    if (!calibration || phase !== PHASE.READY || index === 0 || !sessionId) return undefined;
+    const timer = setTimeout(() => handleReady(), 600);
+    return () => clearTimeout(timer);
+  }, [calibration, phase, index, sessionId, handleReady]);
 
   // Explicit retry only: the user must press the button, so a failed dot
   // never auto-reposts. Re-enters READY at the SAME index (no increment).
@@ -562,7 +574,9 @@ export default function GazeChallenge({
               <div className={`gz-msg ${result.ok ? "ok" : "bad"}`}>
                 {result.ok
                   ? "Tracked!"
-                  : result.dead
+                  : calibration
+                    ? `${failureMessage(result.detail)} — logged, moving on`
+                    : result.dead
                     ? `${failureMessage(result.detail)} — this check has ended`
                     : Number.isFinite(result.attemptsRemaining)
                       ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
@@ -570,7 +584,7 @@ export default function GazeChallenge({
                       : `${failureMessage(result.detail)} — you can retry`}
               </div>
             </div>
-            {!result.ok && (
+            {!result.ok && !calibration && (
               <div className="gz-actions">
                 {result.dead
                   ? <button className="gz-retry" onClick={handleRestart}>Start a new check</button>

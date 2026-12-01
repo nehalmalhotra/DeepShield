@@ -168,3 +168,31 @@ describe("GazeChallenge capture timing", () => {
     expect(after).toBeGreaterThanOrEqual(15);   // ~2 s on the target
   });
 });
+
+describe("GazeChallenge calibration run", () => {
+  it("opens a calibration session, moves on after a failed dot and starts the next by itself", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      if (url === "/enroll/gaze-calibration") return jsonResponse({ session_id: "cal", dot_count: 2, calibration: true });
+      if (url.startsWith("/enroll/gaze-reveal?")) {
+        const index = Number(new URL(url, "http://x").searchParams.get("index"));
+        return jsonResponse({ x: 0, y: index === 0 ? -1 : 1, revealed_at: Date.now(), attempt: 1 });
+      }
+      if (url === "/enroll/gaze-verify") return jsonResponse({ ok: false, detail: "Gaze did not track to target", attempt: 1 });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onPass = vi.fn();
+    render(<GazeChallenge onPass={onPass} calibration dotCount={32} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Ready" }));
+    // Dot 1 fails, dot 2 starts without another click, then the run ends.
+    await waitFor(() => expect(onPass).toHaveBeenCalledWith("cal", expect.any(Array)), { timeout: 12000 });
+    expect(calls(fetchMock, "/enroll/gaze-challenge")).toHaveLength(0);
+    expect(calls(fetchMock, "/enroll/gaze-reveal?").map(([url]) => url)).toEqual([
+      "/enroll/gaze-reveal?session_id=cal&index=0",
+      "/enroll/gaze-reveal?session_id=cal&index=1",
+    ]);
+    expect(calls(fetchMock, "/enroll/gaze-verify")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  }, 20000);
+});

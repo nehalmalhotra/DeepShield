@@ -1091,6 +1091,32 @@ GAZE_TARGET_POOL = GAZE_HORIZONTAL_TARGETS + (
 GAZE_ENROLL_DOT_COUNT = 3
 GAZE_JOIN_DOT_COUNT = 2
 
+# Development calibration run (GAZE_VERTICAL_MODE=shadow, APP_ENV=development
+# only; api/main.py /enroll/gaze-calibration): this many dots in each of the
+# four straight directions, in a shuffled order. Every dot is shown once,
+# passed or not, and judged and logged like a normal attempt (calibration=true).
+GAZE_CALIBRATION_DIRECTIONS = [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)]
+GAZE_CALIBRATION_DOTS_PER_DIRECTION = 8
+
+
+def gaze_calibration_targets(rng=None):
+    """32 targets, 8 each of up, down, left, right, shuffled."""
+    targets = [
+        target for target in GAZE_CALIBRATION_DIRECTIONS
+        for _ in range(GAZE_CALIBRATION_DOTS_PER_DIRECTION)
+    ]
+    (rng or random).shuffle(targets)
+    return targets
+
+
+def is_gaze_calibration(session):
+    return bool(session) and session.get("calibration") is True
+
+
+def gaze_log_calibration(session):
+    """The calibration= value on GAZE_* log lines."""
+    return "true" if is_gaze_calibration(session) else "false"
+
 # A reveal repeated this soon while its verify is still outstanding returns
 # the same target for free (the client shows a dot for 1.5 s, then uploads).
 # Later than this the old reveal is abandoned: a new target, a new attempt.
@@ -1105,9 +1131,10 @@ GAZE_JOIN_MAX_ATTEMPTS_PER_STEP = _positive_int_env(
 
 
 def gaze_attempt_limit(session):
-    """Enrollment gaze is unlimited; join gaze has a configurable per-dot cap."""
+    """Enrollment and calibration gaze are unlimited; join gaze has a
+    configurable per-dot cap."""
     return (
-        None if session.get("enrollment_session_id")
+        None if session.get("enrollment_session_id") or is_gaze_calibration(session)
         else GAZE_JOIN_MAX_ATTEMPTS_PER_STEP
     )
 
@@ -1141,7 +1168,8 @@ def kill_gaze_session(session, reason):
         return session["dead_reason"]
 
 
-def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
+def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT,
+                        calibration_targets=None):
     """Create a dedicated gaze-challenge session. Returns (session_id, session).
 
     Targets are NOT pre-sampled up front (that let a failed retry always
@@ -1154,9 +1182,13 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
     returned to the client up front.
     """
     evict_expired_sessions()
+    if calibration_targets is not None:
+        # A calibration run: one planned target per dot, in this order.
+        dot_count = len(calibration_targets)
     if type(dot_count) is not int or dot_count < 1:
         raise ValueError("dot_count must be a positive integer")
-    dot_count = min(dot_count, len(GAZE_TARGET_POOL))
+    if calibration_targets is None:
+        dot_count = min(dot_count, len(GAZE_TARGET_POOL))
 
     session_id = uuid4().hex
     session = {
@@ -1177,6 +1209,11 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
         "gaze_step_encodings": [None] * dot_count,
         "dead_reason": None,
     }
+    if calibration_targets is not None:
+        session["calibration"] = True
+        session["calibration_targets"] = [
+            (float(x), float(y)) for x, y in calibration_targets
+        ]
     with _GAZE_SESSION_CLAIM_LOCK:
         SESSIONS[session_id] = session
     return session_id, session
@@ -1231,7 +1268,15 @@ def reveal_gaze(session_id, index):
             }
 
         results = session["gaze_results"]
-        if any(result is not True for result in results[:index]):
+        calibration = is_gaze_calibration(session)
+        if calibration and results[index] is not None:
+            # A calibration dot is shown once; it is never retried.
+            return {"x": None, "y": None, "revealed_at": None,
+                    "error": "calibration_dot_done"}
+        if (
+            any(result is None for result in results[:index]) if calibration
+            else any(result is not True for result in results[:index])
+        ):
             return {
                 "x": None,
                 "y": None,
@@ -1293,8 +1338,11 @@ def reveal_gaze(session_id, index):
             attempts[index] += 1
             awaiting[index] = True
             previous = last_targets[index]
-            choices = [t for t in GAZE_TARGET_POOL if t != previous] or list(GAZE_TARGET_POOL)
-            target_x, target_y = random.choice(choices)
+            if calibration:
+                target_x, target_y = session["calibration_targets"][index]
+            else:
+                choices = [t for t in GAZE_TARGET_POOL if t != previous] or list(GAZE_TARGET_POOL)
+                target_x, target_y = random.choice(choices)
             last_targets[index] = (target_x, target_y)
 
         revealed_at = now_ms
@@ -1302,9 +1350,10 @@ def reveal_gaze(session_id, index):
         attempt = attempts[index]
 
     GAZE_LOGGER.info(
-        "GAZE_REVEAL session=%s index=%d attempt=%d/%s target=(%.1f,%.1f)",
+        "GAZE_REVEAL session=%s index=%d attempt=%d/%s target=(%.1f,%.1f) "
+        "calibration=%s",
         tag, index, attempt, gaze_attempt_limit(session) or "unlimited",
-        target_x, target_y,
+        target_x, target_y, gaze_log_calibration(session),
     )
     return {
         "x": target_x,
@@ -1444,6 +1493,8 @@ def gaze_session_passed_for_join(session):
         return False
     if session.get("dead_reason") is not None:
         return False
+    if is_gaze_calibration(session):
+        return False                  # a development calibration run, never a join
     dot_count = session.get("dot_count")
     if (
         type(dot_count) is not int
