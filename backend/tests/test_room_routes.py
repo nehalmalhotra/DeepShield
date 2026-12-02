@@ -81,3 +81,48 @@ def test_missing_or_invalid_call_token_is_unauthorized():
 
     assert missing.status_code == 401
     assert invalid.status_code == 401
+
+
+# ── Room lifecycle logging (finding H) ──────────────────────────────────────
+
+def _room_events(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("ROOM_EVENT")]
+
+
+def test_room_create_join_and_not_found_are_logged_with_the_process(caplog):
+    import logging
+    import os
+
+    caplog.set_level(logging.INFO, logger="deepshield.rooms")
+    add_call_token("token-a", "9876543210", "Alice", member_id="aaaaaaaaaaaa")
+    add_call_token("token-b", "9123456780", "Bob", member_id="bbbbbbbbbbbb")
+    client = TestClient(main.app)
+
+    room_id = client.post("/call/rooms", headers=auth("token-a")).json()["room_id"]
+    client.post(f"/call/rooms/{room_id}/join", headers=auth("token-b"))
+    missing = client.post("/call/rooms/ZZZZZZ/join", headers=auth("token-b"))
+
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "room_not_found"
+    create, join, not_found = _room_events(caplog)
+    started = main.PROCESS_STARTED_AT.isoformat(timespec="seconds")
+    assert create.startswith(f"ROOM_EVENT event=create room={room_id} member=aaaaaaaaaaaa ")
+    assert join.startswith(f"ROOM_EVENT event=join room={room_id} member=bbbbbbbbbbbb ")
+    assert not_found.startswith("ROOM_EVENT event=join_not_found room=ZZZZZZ member=bbbbbbbbbbbb ")
+    for line in (create, join, not_found):
+        assert f"process_started={started} pid={os.getpid()}" in line
+    assert "rooms_in_process=1" in not_found
+
+
+def test_a_room_id_from_the_url_cannot_forge_log_lines(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="deepshield.rooms")
+    add_call_token("token-b", "9123456780", "Bob")
+    client = TestClient(main.app)
+
+    client.post("/call/rooms/AB%0AROOM_EVENT%20x/join", headers=auth("token-b"))
+
+    (line,) = _room_events(caplog)
+    assert "\n" not in line
+    assert "room=AB?ROOM?EVENT?x" in line

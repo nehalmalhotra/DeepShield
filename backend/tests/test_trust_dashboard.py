@@ -19,7 +19,8 @@ import verification_fusion as fusion
 from tests.test_livekit_monitoring import _room_monitor_in_loop, _room_with_members
 
 
-WEIGHTS = {"face_match": 0.30, "behavioral": 0.35, "genconvit": 0.15, "liveness": 0.20}
+WEIGHTS = {"face_match": 0.30, "behavioral": 0.35, "genconvit": 0.15, "liveness": 0.20,
+           "appearance": 0.0}  # appearance: off until a check is enabled
 ALL = {"face_match": 0.9, "behavioral": 0.9, "genconvit": 0.9, "liveness": 1.0}
 
 
@@ -193,7 +194,9 @@ def test_liveness_score_sequence(outcomes, expected, failed):
 def test_evidence_inputs_without_evidence_are_unavailable():
     signals, overrides = fusion.evidence_inputs(None)
     assert signals == {"face_match": None, "liveness": None}
-    assert overrides == {"join_face_mismatch": False, "liveness_failed": False}
+    assert overrides == {
+        "join_face_mismatch": False, "liveness_failed": False, "liveness_inconclusive": False,
+    }
 
 
 def test_join_evidence_from_the_session():
@@ -220,7 +223,9 @@ def test_public_dashboard_shape_and_rounding():
     fused = _fuse({"face_match": 0.876543, "behavioral": 0.912345, "genconvit": None, "liveness": 1.0})
     dashboard = fusion.public_dashboard(fused, fusion.badge_for(fused), "2026-11-29T12:00:00+00:00")
 
-    assert set(dashboard) == {"overall", "badge", "label", "reason", "signals", "updated_at"}
+    assert set(dashboard) == {
+        "overall", "badge", "label", "reason", "signals", "updated_at",
+    }
     assert dashboard["badge"] == "green" and dashboard["label"] == "Verified"
     assert dashboard["overall"] == round(fused["score"], 2)
     assert set(dashboard["signals"]) == {"face_match", "behavioral", "deepfake", "liveness"}
@@ -511,7 +516,7 @@ def test_room_member_shares_the_session_evidence_but_never_serializes_it(clean_s
 def test_a_timed_out_challenge_records_a_failed_outcome(clean_state):
     session = _session(challenge_prompt="blink_smile",
                        challenge_started_at=main.time.time() - 10_000)
-    assert main._expire_stale_challenge(session) is True
+    assert main._expire_stale_challenge(session) == "timed_out"
     assert session["trust_evidence"]["liveness_outcomes"] == [1.0, 0.0]
     assert fusion.evidence_inputs(session["trust_evidence"])[1]["liveness_failed"] is True
 
@@ -554,3 +559,89 @@ def test_a_passed_in_call_challenge_is_recorded(clean_state, monkeypatch):
         assert ws.receive_json()["liveness_status"] == "passed"
 
     assert session["trust_evidence"]["liveness_outcomes"] == [1.0, 1.0]
+
+
+def _recheck_logs(monkeypatch, caplog, frontal):
+    room_id = _room_with_members(("member-a", "Alice"))
+    member = rooms.get_room(room_id)["members"]["member-a"]
+    member["trust_evidence"] = _evidence(distance=0.1)
+    monkeypatch.setattr(monitoring, "FACE_ENCODER", lambda _f, _b: [0.0] * 127 + [0.42])
+    monkeypatch.setattr(monitoring.cv_engine, "is_identity_frontal", lambda _l: frontal)
+    monkeypatch.setattr(monitoring.cv_engine, "face_box", lambda *_a: (10, 50, 50, 10))
+    monkeypatch.setattr(monitoring.cv_engine, "head_pose_proxies", lambda _l: (0.031, 0.142))
+    service = monitoring.LiveKitMonitoringService()
+
+    async def run():
+        pipeline = _fresh_pipeline(_room_monitor_in_loop(service, room_id), "member-a")
+        pipeline.enrolled_encoding = [0.0] * 128
+        frame = monitoring.np.zeros((48, 64, 3), dtype=monitoring.np.uint8)
+        with caplog.at_level("INFO", logger=monitoring.logger.name):
+            await pipeline.recheck_face(frame, [object()])
+        await service.close()
+
+    asyncio.run(run())
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("FACE_RECHECK")]
+
+
+def test_every_in_call_face_sample_is_logged_with_its_distance(monkeypatch, caplog):
+    (line,) = _recheck_logs(monkeypatch, caplog, frontal=True)
+    assert "participant=member-a status=measured distance=0.4200 threshold=0.60" in line
+    assert "face_match_score=0.30" in line                 # 1 - 0.42 / 0.6, the dashboard's %
+    assert "frame=64x48 face_box=40x40 yaw=0.031 pitch=0.142" in line
+
+
+def test_an_unusable_in_call_face_sample_is_logged_too(monkeypatch, caplog):
+    (line,) = _recheck_logs(monkeypatch, caplog, frontal=False)
+    assert "status=not_frontal distance=N/A" in line and "face_match_score=N/A" in line
+    assert "frame=64x48 face_box=N/A" in line
+
+
+def test_the_received_resolution_is_logged_on_the_first_frame_and_on_changes(
+    monkeypatch, caplog,
+):
+    from types import SimpleNamespace
+
+    room_id = _room_with_members(("member-a", "Alice"))
+    service = monitoring.LiveKitMonitoringService()
+    sizes = [(640, 480), (640, 480), (1280, 720), (1280, 720)]
+
+    class FakeVideoStream:
+        def __init__(self, _track, **_kwargs):
+            self.events = [
+                SimpleNamespace(timestamp_us=100 * (i + 1),
+                                frame=SimpleNamespace(data=bytes([i]), width=w, height=h))
+                for i, (w, h) in enumerate(sizes)
+            ]
+
+        async def __anext__(self):
+            if self.events:
+                return self.events.pop(0)
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(monitoring.rtc, "VideoStream", FakeVideoStream)
+    monkeypatch.setattr(monitoring, "ANALYSIS_INTERVAL_SECONDS", 3600.0)   # analyse nothing
+
+    async def run():
+        room_monitor = _room_monitor_in_loop(service, room_id)
+        pipeline = _fresh_pipeline(room_monitor, "member-a")
+        track = SimpleNamespace(sid="TR_cam", kind=None)
+        pipeline.track, pipeline.track_sid = track, track.sid
+        pipeline.last_analysis_monotonic = monitoring.time.monotonic()
+        with caplog.at_level("INFO", logger=monitoring.logger.name):
+            pipeline.stream_task = room_monitor.spawn(pipeline._consume_track(track))
+            for _ in range(20):
+                await asyncio.sleep(0)
+        await pipeline.stop_track()
+        await service.close()
+
+    asyncio.run(run())
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TRACK_RESOLUTION")]
+    assert lines == [
+        "TRACK_RESOLUTION room=%s participant=member-a track=TR_cam width=640 height=480 "
+        "previous=N/A" % room_id,
+        "TRACK_RESOLUTION room=%s participant=member-a track=TR_cam width=1280 height=720 "
+        "previous=640x480" % room_id,
+    ]

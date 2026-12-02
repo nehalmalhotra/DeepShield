@@ -179,3 +179,39 @@ def test_trust_dashboard_contract_is_documented():
         f"face match {weights['face_match']:.2f}, behavioral {weights['behavioral']:.2f},\n"
         f"GenConViT {weights['genconvit']:.2f}, liveness {weights['liveness']:.2f}"
     ) in text
+
+
+def test_check_in_progress_contract_is_documented():
+    """Checks are invisible to the other members; the hold rules stand."""
+    text = _doc_text()
+    for message_type in ("check_started", "check_ended"):
+        assert f"### `{message_type}`" not in text, message_type
+    for outcome in main.CHECK_OUTCOMES:
+        assert f'`"{outcome}"`' in text, outcome
+    for kind in (main.CHECK_KIND_LIVENESS, main.CHECK_KIND_OCCLUSION):
+        assert f'`"{kind}"`' in text, kind
+    assert "### Checks in progress" in text
+    assert "skips their frames" in text
+    assert "Nothing reveals the check to the other members" in text
+    assert "check_in_progress" not in text
+    # The checked participant gets the id in its own challenge messages.
+    assert "check_id" in main.challenge_message("blink_smile", check_id="c")
+    assert "check_id" in main.occlusion_challenge_message({
+        "challenge_id": "c", "prompt": "cover_mouth", "last_frame_sequence": None,
+    })
+
+
+def test_attempts_and_no_revocation_are_documented():
+    text = _doc_text()
+
+    assert main.CHECK_MAX_ATTEMPTS == 2 and "| `CHECK_MAX_ATTEMPTS` | 2 |" in text
+    assert main.DEFAULT_CHALLENGE_DURATION_SECONDS == 4.0
+    assert "| `CHALLENGE_CAPTURE_SECONDS` | 4.0 |" in text
+    assert "A failed check never revokes the call token" in text
+    assert "No occlusion outcome revokes a call token" in text
+    for prompt in sorted(main.IN_CALL_EXCLUDED_PROMPTS):
+        assert f"`{prompt}`" in text and "never issued in calls" in text
+    # occlusion_result carries the attempt and whether another follows.
+    for field in ("attempt", "final"):
+        assert f'"{field}":' in text.split("### `occlusion_result`")[1].split("###")[0]
+    assert "| `liveness_reason` |" in text

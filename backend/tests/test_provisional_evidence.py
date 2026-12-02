@@ -74,8 +74,8 @@ def test_expired_evidence_is_removed_and_not_returned():
 def test_evidence_endpoint_is_authenticated_and_scoped_to_server_identity(monkeypatch):
     users = mongo._InMemoryCollection()
     evidence = mongo._InMemoryCollection()
-    users.insert_one({"phone": "9000000001", "member_id": "member-a"})
-    users.insert_one({"phone": "9000000002", "member_id": "member-b"})
+    users.insert_one({"phone": "+919000000001", "member_id": "member-a"})
+    users.insert_one({"phone": "+919000000002", "member_id": "member-b"})
     now = datetime.now(timezone.utc)
     _record(evidence, "member-a", "session-a", now)
     _record(evidence, "member-b", "session-b", now)
@@ -85,7 +85,7 @@ def test_evidence_endpoint_is_authenticated_and_scoped_to_server_identity(monkey
     client = TestClient(main.app)
     response = client.get(
         "/enroll/provisional-evidence?participant_id=member-b",
-        headers={"Authorization": f"Bearer {issue_token('9000000001')}"},
+        headers={"Authorization": f"Bearer {issue_token('+919000000001')}"},
     )
     unauthorized = client.get("/enroll/provisional-evidence")
 
@@ -98,17 +98,17 @@ def test_evidence_endpoint_is_authenticated_and_scoped_to_server_identity(monkey
 
 def test_consent_is_server_timestamped_and_owner_scoped():
     session_id, session = sessions.create_session(
-        phone="9000000001", prompt_count=1
+        phone="+919000000001", prompt_count=1
     )
     client = TestClient(main.app)
     denied = client.post(
         "/enroll/consent",
-        headers={"Authorization": f"Bearer {issue_token('9000000002')}"},
+        headers={"Authorization": f"Bearer {issue_token('+919000000002')}"},
         json={"session_id": session_id, "consent": True},
     )
     accepted_with_client_timestamp = client.post(
         "/enroll/consent",
-        headers={"Authorization": f"Bearer {issue_token('9000000001')}"},
+        headers={"Authorization": f"Bearer {issue_token('+919000000001')}"},
         json={
             "session_id": session_id,
             "consent": True,
@@ -117,7 +117,7 @@ def test_consent_is_server_timestamped_and_owner_scoped():
     )
     accepted = client.post(
         "/enroll/consent",
-        headers={"Authorization": f"Bearer {issue_token('9000000001')}"},
+        headers={"Authorization": f"Bearer {issue_token('+919000000001')}"},
         json={"session_id": session_id, "consent": True},
     )
 
@@ -131,10 +131,10 @@ def test_consent_is_server_timestamped_and_owner_scoped():
 
 def test_linked_enrollment_gaze_session_requires_recorded_consent():
     session_id, session = sessions.create_session(
-        phone="9000000001", prompt_count=1
+        phone="+919000000001", prompt_count=1
     )
     client = TestClient(main.app)
-    headers = {"Authorization": f"Bearer {issue_token('9000000001')}"}
+    headers = {"Authorization": f"Bearer {issue_token('+919000000001')}"}
 
     rejected = client.get(
         "/enroll/gaze-challenge",

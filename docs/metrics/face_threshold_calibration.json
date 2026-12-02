@@ -1,0 +1,117 @@
+{
+  "generated_at": "2026-12-01T11:31:26+00:00",
+  "current_threshold": 0.6,
+  "verdict": "too small to trust",
+  "verdict_problems": [
+    "only 12 genuine samples (want 100+ from many people)",
+    "only 3 enrolled users, i.e. 3 independent faces behind the impostor pairs (want 20+)",
+    "the genuine samples come from only 2 enrolled template(s), i.e. that many people (want 10+)"
+  ],
+  "counts": {
+    "genuine": 12,
+    "genuine_censored": 0,
+    "genuine_by_source": {
+      "log:GAZE_IDENTITY": 10,
+      "log:JOIN_VERIFY": 2
+    },
+    "genuine_templates": 2,
+    "genuine_template_unknown": 0,
+    "genuine_legacy": 0,
+    "impostor": 3,
+    "impostor_live": 0,
+    "impostor_pairs": 3,
+    "impostor_pairs_excluded": 12,
+    "users_current": 3,
+    "templates_by_status": {
+      "unknown": 3,
+      "current": 3
+    }
+  },
+  "notes": [
+    "verification_results.csv: no face_match_value column (older layout); skipped",
+    "server-2026-11-30.log: 12 identity distance lines",
+    "server.log: 0 identity distance lines"
+  ],
+  "rates": [
+    {
+      "threshold": 0.4,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 0.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 0,
+      "far_upper_95": 1.0
+    },
+    {
+      "threshold": 0.45,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 0.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 0,
+      "far_upper_95": 1.0
+    },
+    {
+      "threshold": 0.5,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 0.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 0,
+      "far_upper_95": 1.0
+    },
+    {
+      "threshold": 0.55,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 0.3333333333333333,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 1,
+      "far_upper_95": 0.7464900338957624
+    },
+    {
+      "threshold": 0.6,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 1.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 3,
+      "far_upper_95": 1.0
+    },
+    {
+      "threshold": 0.65,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 1.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 3,
+      "far_upper_95": 1.0
+    },
+    {
+      "threshold": 0.7,
+      "frr": 0.0,
+      "frr_max": 0.0,
+      "far": 1.0,
+      "false_rejects": 0,
+      "censored_unknown": 0,
+      "false_accepts": 3,
+      "far_upper_95": 1.0
+    }
+  ],
+  "eer": {
+    "threshold": 0.376,
+    "eer": 0.0
+  },
+  "zero_false_accept": {
+    "threshold": 0.5113,
+    "frr": 0.0,
+    "frr_max": 0.0,
+    "false_rejects": 0
+  }
+}

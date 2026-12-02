@@ -9,6 +9,8 @@ import { promptDuration, promptLabel } from "../utils/promptLabels";
 import { membersWithStableIds, upsertMemberById } from "../utils/memberRoster";
 import { trustBadge } from "../utils/verificationStatus";
 import { initials } from "../utils/callDisplay";
+import { createCheckFreeze } from "../utils/checkFreeze";
+import { Track } from "livekit-client";
 import {
   AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, CopyIcon, PhoneOffIcon,
   ShieldIcon, UsersIcon, XCircleIcon,
@@ -32,6 +34,8 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000];
 
 const MSG_EXPIRED = "Session expired, re-verify";
 const MSG_REVOKED = "Verification failed — you must re-verify to rejoin";
+// A failed check never ends the call (docs/ws-protocol.md, "Checks in progress").
+const MSG_CHECK_FAILED = "This check did not pass. You stay in the call; your badge shows High risk until the next check passes.";
 
 const roomStyles = `
   .call-shell { flex: 1; min-height: 0; display: flex; flex-direction: column;
@@ -164,6 +168,8 @@ const roomStyles = `
               border: 1px solid var(--ds-border); border-radius: var(--r-lg);
               background: var(--ds-surface); box-shadow: var(--shadow); }
   .cr-modal h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-20); font-weight: 600; color: var(--ds-text); }
+  .cr-check-preview { display: block; width: 100%; max-width: 240px; aspect-ratio: 4 / 3; margin: var(--sp-3) auto;
+                      object-fit: cover; transform: scaleX(-1); border-radius: var(--r-md); background: #000; }
   .cr-modal p { margin: 0; font-size: 15px; color: var(--ds-muted); line-height: 1.6; }
   .cr-modal .cr-modal-kicker { margin-bottom: var(--sp-3); font-size: var(--fs-14); font-weight: 500; color: var(--ds-muted); }
   .cr-prompt { font-size: var(--fs-24); font-weight: 600; line-height: 1.3; color: var(--ds-text); }
@@ -215,6 +221,32 @@ function CallTimer() {
 }
 
 /** Countdown number inside a ring that empties as the value falls. */
+/* Live self-view during a check: the call tiles show the held frame, this
+   shows the raw camera the check is answered from. */
+function CheckPreview({ stream }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return undefined;
+    video.srcObject = stream;
+    try {
+      Promise.resolve(video.play?.()).catch(() => {});
+    } catch { /* autoplay will start it */ }
+    return () => { video.srcObject = null; };
+  }, [stream]);
+  return (
+    <video
+      ref={ref}
+      className="cr-check-preview"
+      data-testid="check-preview"
+      aria-label="Your camera"
+      autoPlay
+      muted
+      playsInline
+    />
+  );
+}
+
 function CountdownRing({ value }) {
   const [total, setTotal] = useState(value);
   if (value > total) setTotal(value);
@@ -280,8 +312,27 @@ export default function CallRoomPage() {
     if (!callToken) navigate("/call/join", { replace: true });
   }, [callToken, navigate]);
 
+  /* ── Held camera during a liveness check (utils/checkFreeze.js) ── */
+  const freezeRef = useRef(null);
+  const [checkPreviewStream, setCheckPreviewStream] = useState(null);
+  useEffect(() => {
+    const freeze = createCheckFreeze({
+      onChange: setCheckPreviewStream,
+      getLocalVideoTrack: () => liveKitRoomRef.current?.localParticipant
+        ?.getTrackPublication(Track.Source.Camera)?.track ?? null,
+      getPreviewVideo: () => videoRef.current,
+    });
+    freezeRef.current = freeze;
+    return () => {
+      freezeRef.current = null;
+      freeze.dispose();
+    };
+  }, []);
+
   const handleRoomReady = useCallback((room) => {
     liveKitRoomRef.current = room;
+    // Media gone (disconnected, left): never leave the camera held.
+    if (!room) freezeRef.current?.end("media_disconnected");
   }, []);
 
   const handleMediaError = useCallback((error) => {
@@ -304,7 +355,8 @@ export default function CallRoomPage() {
 
   /* ── One JPEG data URL from the current video frame, 320px wide ── */
   const grabFrame = useCallback(() => {
-    const video = videoRef.current;
+    // While a check holds the published video, answer it from the raw camera.
+    const video = freezeRef.current?.frameSource() || videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < 2) return null;
 
@@ -372,6 +424,7 @@ export default function CallRoomPage() {
       setChallenge({
         kind: isOcclusion ? "occlusion" : "facial",
         challengeId: msg.challenge_id || null,
+        attempt: Number(msg.attempt) || 1,
         prompt,
         label: isOcclusion ? msg.instruction : promptLabel(prompt),
         remaining: Math.ceil(countdownSec),
@@ -379,6 +432,12 @@ export default function CallRoomPage() {
         progress: "waiting_for_action",
         result: null,
       });
+      // The others see the last frame from before the check until it ends
+      // (both attempts); this attempt's deadline caps the hold.
+      freezeRef.current?.begin(
+        msg.check_id || msg.challenge_id || `${msg.type}:${prompt}`,
+        deadlineRemainingSec * 1000,
+      );
 
       const capture = setInterval(() => {
         const frame = grabFrame();
@@ -495,8 +554,10 @@ export default function CallRoomPage() {
           if (awaitingChallengeResultRef.current) {
             showChallengeResult(msg.liveness_status === "passed" ? "passed" : "failed");
           }
-          if (msg.liveness_status === "failed") {
-            setFatal({ title: "Verification failed", message: MSG_REVOKED });
+          // A final result ends the check: back to the live camera. A
+          // failed check is not fatal; the call goes on.
+          if (msg.liveness_status === "passed" || msg.liveness_status === "failed") {
+            freezeRef.current?.end("result");
           }
           break;
 
@@ -515,6 +576,8 @@ export default function CallRoomPage() {
 
         case "occlusion_result":
           showOcclusionResult(msg.status);
+          // final === false: a second attempt follows at once, still held.
+          if (msg.final !== false) freezeRef.current?.end("result");
           break;
 
         case "error":
@@ -593,6 +656,8 @@ export default function CallRoomPage() {
       ws.onerror = () => { /* the close handler below decides what to do */ };
 
       ws.onclose = (event) => {
+        // No socket, no check result: never leave the camera held.
+        freezeRef.current?.end("disconnected");
         if (disposed || leavingRef.current) return;
         clearChallengeTimers();
         setChallenge(null);
@@ -625,6 +690,7 @@ export default function CallRoomPage() {
     return () => {
       disposed = true;
       clearChallengeTimers();
+      freezeRef.current?.end("unmounted");
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       const ws = wsRef.current;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -852,6 +918,8 @@ export default function CallRoomPage() {
                   {challenge.kind === "occlusion" ? "Occlusion liveness check" : "Liveness check"}
                 </h2>
                 <div className="cr-prompt">{challenge.label}</div>
+                {challenge.attempt > 1 && <p>Second try, with a different action.</p>}
+                {checkPreviewStream && <CheckPreview stream={checkPreviewStream} />}
                 <CountdownRing
                   key={`${challenge.kind}-${challenge.challengeId || challenge.prompt}`}
                   value={challenge.remaining}
@@ -909,8 +977,8 @@ export default function CallRoomPage() {
                   <div className={`cr-result-icon ${challenge.result === "failed" ? "bad" : "ok"}`}>
                     {challenge.result === "failed" ? <XCircleIcon size={28} /> : <CheckCircleIcon size={28} />}
                   </div>
-                  <h2>{challenge.result === "failed" ? "Verification failed" : "Verified"}</h2>
-                  <p>{challenge.result === "failed" ? MSG_REVOKED : "Liveness check passed — back to the call."}</p>
+                  <h2>{challenge.result === "failed" ? "Check not passed" : "Verified"}</h2>
+                  <p>{challenge.result === "failed" ? MSG_CHECK_FAILED : "Liveness check passed — back to the call."}</p>
                 </>
               )
             )}

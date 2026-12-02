@@ -125,10 +125,12 @@ def _closed_eye_landmarks(iris_offset_y=0.0, lid_gap=0.002):
     return lm
 
 
-def test_a_blink_frame_in_the_baseline_does_not_cause_opposite_y_movement():
+def test_a_blink_frame_in_the_baseline_is_excluded():
+    """Live session e47dd265: a blink in the first frame dragged the old
+    lid-based baseline. A closed-eye frame is now dropped before the
+    baseline whatever it reads."""
     blink = _closed_eye_landmarks(iris_offset_y=-0.01)
-    assert cv_engine.estimate_gaze(blink)[1] == -1.0
-    # A normal look toward the up-left corner (raw x -1): x moves, y stays.
+    assert cv_engine.is_closed_eye_gaze(blink) is True
     open_rest = _make_landmarks(iris_offset_y=-0.003)
     looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
     sequence = [blink, open_rest, open_rest, open_rest] + [looking] * 6
@@ -136,7 +138,9 @@ def test_a_blink_frame_in_the_baseline_does_not_cause_opposite_y_movement():
     detail = cv_engine.gaze_check_detail(sequence, target_x=-1.0, target_y=-1.0)
 
     assert detail["closed_eye_frames"] == 1
-    assert detail["baseline"][1] == pytest.approx(-0.15)
+    assert detail["baseline"][1] == pytest.approx(
+        cv_engine.estimate_gaze(open_rest)[1]
+    )
     assert detail["reason"] == "pass", detail
     assert detail["passed"] is True
 
@@ -148,7 +152,7 @@ def test_a_counted_blink_would_have_read_as_opposite_movement():
     looking = _make_landmarks(iris_offset_x=-0.003, iris_offset_y=-0.003)
     polluted_baseline_y = (-1.0 + -0.15 + -0.15) / 3
     peak_down = -0.15 - polluted_baseline_y
-    assert peak_down > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y
+    assert peak_down > 0.03          # the old up-target opposite-movement cap
     assert cv_engine.gaze_check_detail(
         [open_rest] * 3 + [looking] * 6, target_x=-1.0, target_y=-1.0,
     )["passed"] is True
@@ -204,36 +208,172 @@ def test_create_gaze_session_has_n_dot_slots():
     assert session["last_revealed_target"] == [None, None, None]  # nothing revealed yet
 
 
-def test_enrollment_gaze_retries_are_unlimited():
-    session_id, session = sessions.create_gaze_session(dot_count=1)
+def _fail_dot(session_id, session, index):
+    """Reveal `index`, consume its verify and record a counted miss."""
+    revealed = sessions.reveal_gaze(session_id, index)
+    assert "error" not in revealed, revealed
+    sequence, error = sessions.begin_gaze_verify(session, index)
+    assert error is None
+    return revealed, sequence, sessions.record_gaze_result(session, index, False)
+
+
+def _pass_dot(session_id, session, index):
+    revealed = sessions.reveal_gaze(session_id, index)
+    assert "error" not in revealed, revealed
+    assert sessions.begin_gaze_verify(session, index)[1] is None
+    sessions.record_gaze_result(session, index, True)
+    return revealed
+
+
+def test_enrollment_gaze_allows_three_sequences_then_dies():
+    """Enrollment retries were unlimited; now 3 sequences, then dead."""
+    session_id, session = sessions.create_gaze_session(dot_count=3)
     session["enrollment_session_id"] = "enrollment-session"
     try:
-        for attempt in range(1, 8):
-            revealed = sessions.reveal_gaze(session_id, 0)
-            assert revealed["attempt"] == attempt
-            attempt_number, error = sessions.begin_gaze_verify(session, 0)
-            assert error is None
-            assert attempt_number == attempt
-            assert sessions.record_gaze_result(session, 0, False) is None
-        assert session["dead_reason"] is None
-    finally:
-        sessions.SESSIONS.pop(session_id, None)
-
-
-def test_join_gaze_allows_five_attempts_per_dot():
-    session_id, session = sessions.create_gaze_session(dot_count=1)
-    try:
-        for attempt in range(1, 6):
-            revealed = sessions.reveal_gaze(session_id, 0)
-            assert revealed["attempt"] == attempt
-            assert revealed["max_attempts"] == 5
-            attempt_number, error = sessions.begin_gaze_verify(session, 0)
-            assert (attempt_number, error) == (attempt, None)
-            dead_reason = sessions.record_gaze_result(session, 0, False)
+        for sequence in range(1, sessions.GAZE_ENROLL_MAX_SEQUENCES + 1):
+            revealed, used, dead_reason = _fail_dot(session_id, session, 0)
+            assert (revealed["sequence"], used) == (sequence, sequence)
+            assert revealed["max_sequences"] == sessions.GAZE_ENROLL_MAX_SEQUENCES == 3
+            assert revealed["sequences_remaining"] == 4 - sequence
         assert dead_reason == "attempts_exhausted"
         assert sessions.reveal_gaze(session_id, 0)["error"] == "gaze_session_dead"
     finally:
         sessions.SESSIONS.pop(session_id, None)
+
+
+def test_join_gaze_allows_two_sequences_then_dies():
+    session_id, session = sessions.create_gaze_session(dot_count=3)
+    try:
+        _, used, dead_reason = _fail_dot(session_id, session, 0)
+        assert (used, dead_reason) == (1, None)
+        assert sessions.gaze_sequences_remaining(session) == 1
+        _, used, dead_reason = _fail_dot(session_id, session, 0)
+        assert (used, dead_reason) == (2, "attempts_exhausted")
+        assert sessions.gaze_sequences_remaining(session) == 0
+        assert sessions.reveal_gaze(session_id, 0)["error"] == "gaze_session_dead"
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_a_failed_later_dot_restarts_the_whole_sequence_with_new_targets():
+    session_id, session = sessions.create_gaze_session(dot_count=3)
+    try:
+        first = _pass_dot(session_id, session, 0)
+        _pass_dot(session_id, session, 1)
+        _, used, dead_reason = _fail_dot(session_id, session, 2)
+        assert (used, dead_reason) == (1, None)
+
+        # Nothing of sequence 1 survives: dots 0 and 1 must be passed again.
+        assert session["gaze_results"] == [None, None, None]
+        assert session["gaze_step_encodings"] == [None, None, None]
+        assert sessions.gaze_sequence_number(session) == 2
+        assert sessions.reveal_gaze(session_id, 1)["error"] == "challenge_order_required"
+        again = sessions.reveal_gaze(session_id, 0)
+        assert again["sequence"] == 2
+        assert (again["x"], again["y"]) != (first["x"], first["y"])
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_an_uncounted_attempt_keeps_the_sequence_and_rerolls_the_same_dot():
+    session_id, session = sessions.create_gaze_session(dot_count=3)
+    try:
+        _pass_dot(session_id, session, 0)
+        for _ in range(5):              # any number of "face the camera" tries
+            revealed = sessions.reveal_gaze(session_id, 1)
+            assert revealed["sequence"] == 1
+            assert sessions.begin_gaze_verify(session, 1) == (1, None)
+            assert sessions.record_gaze_result(session, 1, False, counted=False) is None
+            assert session["gaze_results"] == [True, None, None]
+            assert sessions.gaze_sequences_remaining(session) == 2
+            retry = sessions.reveal_gaze(session_id, 1)
+            assert "error" not in retry
+            assert (retry["x"], retry["y"]) != (revealed["x"], revealed["y"])
+            sessions.record_gaze_result(session, 1, False, counted=False)
+        assert session["gaze_dot_tries"][1] == 10
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+def test_calibration_runs_are_not_sequence_limited():
+    targets = [(1.0, 0.0)] * 6
+    session_id, session = sessions.create_gaze_session(calibration_targets=targets)
+    try:
+        assert sessions.gaze_sequence_limit(session) is None
+        for index in range(6):
+            sessions.reveal_gaze(session_id, index)
+            sessions.begin_gaze_verify(session, index)
+            assert sessions.record_gaze_result(session, index, False) is None
+        assert session["gaze_results"] == [False] * 6   # each dot shown once, kept
+        assert sessions.gaze_sequence_number(session) == 1
+    finally:
+        sessions.SESSIONS.pop(session_id, None)
+
+
+@pytest.mark.parametrize("target, direction", [
+    ((-1.0, -1.0), (-1, 0)), ((-1.0, 0.0), (-1, 0)), ((-1.0, 1.0), (-1, 0)),
+    ((1.0, -1.0), (1, 0)), ((1.0, 0.0), (1, 0)), ((1.0, 1.0), (1, 0)),
+])
+def test_off_mode_judges_corners_by_their_horizontal_side(target, direction):
+    assert sessions.GAZE_VERTICAL_MODE == "off"
+    assert sessions.gaze_judged_direction(target) == direction
+
+
+@pytest.mark.parametrize("earlier", [
+    [(-1.0, -1.0), (-1.0, 1.0)],    # left, left (corners judged on x alone)
+    [(1.0, 0.0), (1.0, -1.0)],      # right, right
+])
+def test_the_last_dot_is_never_judged_the_same_way_as_all_earlier_ones(earlier):
+    for _ in range(50):
+        session_id, session = sessions.create_gaze_session(dot_count=3)
+        try:
+            for index, target in enumerate(earlier):
+                sessions.reveal_gaze(session_id, index)
+                session["last_revealed_target"][index] = target
+                sessions.record_gaze_result(session, index, True)
+            last = sessions.reveal_gaze(session_id, 2)
+            assert (
+                sessions.gaze_judged_direction((last["x"], last["y"]))
+                != sessions.gaze_judged_direction(earlier[0])
+            )
+        finally:
+            sessions.SESSIONS.pop(session_id, None)
+
+
+def test_no_full_sequence_is_judged_in_one_direction():
+    seen = set()
+    for _ in range(200):
+        session_id, session = sessions.create_gaze_session(dot_count=3)
+        try:
+            directions = [
+                sessions.gaze_judged_direction(
+                    (lambda r: (r["x"], r["y"]))(_pass_dot(session_id, session, index))
+                )
+                for index in range(3)
+            ]
+        finally:
+            sessions.SESSIONS.pop(session_id, None)
+        assert len(set(directions)) > 1, directions
+        seen.add(tuple(directions))
+    # Still random: every allowed left/right pattern turns up.
+    assert len(seen) == 6
+
+
+def test_the_old_per_dot_limit_setting_is_refused():
+    # A fresh interpreter, so this process's sessions module is untouched.
+    import os
+    import subprocess
+    import sys
+
+    backend = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    result = subprocess.run(
+        [sys.executable, "-c", "import sessions"],
+        cwd=backend,
+        env={**os.environ, "GAZE_JOIN_MAX_ATTEMPTS_PER_STEP": "5"},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode != 0
+    assert "GAZE_JOIN_MAX_SEQUENCES" in result.stderr
 
 
 def test_create_gaze_session_default_is_enroll_count():
@@ -242,8 +382,9 @@ def test_create_gaze_session_default_is_enroll_count():
 
 
 def test_create_gaze_session_join_count():
+    # Raised from 2 to 3: the join client always shows 3 dots.
     _, session = sessions.create_gaze_session(phone="9876543210", dot_count=sessions.GAZE_JOIN_DOT_COUNT)
-    assert session["dot_count"] == 2
+    assert session["dot_count"] == 3
 
 
 def test_full_sequence_never_exposed_at_once():
@@ -281,20 +422,20 @@ def test_reveal_gaze_rerolls_on_retry_never_repeating_the_failed_position():
     """Replay-resistance fix: a failed dot's retry must land on a
     DIFFERENT position — never the one just shown — closing the hole where
     an attacker who fails once could learn/replay a fixed spot for that
-    index. Retries themselves are capped (GAZE_MAX_ATTEMPTS_PER_STEP)."""
+    index. The retry is the next sequence (GAZE_JOIN_MAX_SEQUENCES)."""
     for _ in range(20):
         session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
         first = sessions.reveal_gaze(session_id, 0)
-        assert first["attempt"] == 1
-        sessions.record_gaze_result(session, 0, False)  # failed — one retry left
+        assert first["sequence"] == 1
+        sessions.record_gaze_result(session, 0, False)  # failed — one sequence left
         again = sessions.reveal_gaze(session_id, 0)
-        assert again["attempt"] == 2
+        assert again["sequence"] == 2
         assert (again["x"], again["y"]) != (first["x"], first["y"])
 
 
 def test_a_repeated_reveal_before_its_verify_is_free_and_identical(monkeypatch):
     """A double-clicked Ready (or a client retry of the reveal request) must
-    not roll a second target or burn one of the join's 5 attempts."""
+    not roll a second target or end the sequence."""
     clock = [1000.0]
     monkeypatch.setattr(sessions.time, "time", lambda: clock[0])
     session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
@@ -302,9 +443,9 @@ def test_a_repeated_reveal_before_its_verify_is_free_and_identical(monkeypatch):
         first = sessions.reveal_gaze(session_id, 0)
         clock[0] += 0.3
         again = sessions.reveal_gaze(session_id, 0)
-        assert (again["x"], again["y"], again["attempt"]) == (first["x"], first["y"], 1)
+        assert (again["x"], again["y"], again["sequence"]) == (first["x"], first["y"], 1)
         assert again["repeated"] is True
-        assert session["gaze_attempts"][0] == 1
+        assert session["gaze_dot_tries"][0] == 1
         # Still exactly one verify for that reveal.
         assert sessions.begin_gaze_verify(session, 0) == (1, None)
         assert sessions.begin_gaze_verify(session, 0) == (None, "not_revealed")
@@ -312,29 +453,45 @@ def test_a_repeated_reveal_before_its_verify_is_free_and_identical(monkeypatch):
         sessions.SESSIONS.pop(session_id, None)
 
 
-def test_an_abandoned_reveal_is_rerolled_and_charged(monkeypatch):
+def test_an_abandoned_reveal_fails_the_sequence(monkeypatch):
+    """A target shown and never answered is a failed dot (it used to cost
+    one per-dot attempt): asking again must not be a free look."""
     clock = [1000.0]
     monkeypatch.setattr(sessions.time, "time", lambda: clock[0])
-    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
+    session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=3)
     try:
-        first = sessions.reveal_gaze(session_id, 0)
+        _pass_dot(session_id, session, 0)
+        first = sessions.reveal_gaze(session_id, 1)
         clock[0] += sessions.GAZE_REVEAL_REPEAT_MS / 1000 + 0.1
-        later = sessions.reveal_gaze(session_id, 0)
-        assert later["attempt"] == 2
-        assert "repeated" not in later
-        assert (later["x"], later["y"]) != (first["x"], first["y"])
+        later = sessions.reveal_gaze(session_id, 1)
+        assert later["error"] == "gaze_sequence_failed"
+        assert (later["reason"], later["next_index"], later["sequence"]) == (
+            "reveal_abandoned", 0, 2,
+        )
+        assert later["x"] is None
+        assert session["gaze_results"] == [None, None, None]
+
+        restarted = sessions.reveal_gaze(session_id, 0)
+        assert restarted["sequence"] == 2
+        clock[0] += sessions.GAZE_REVEAL_REPEAT_MS / 1000 + 0.1
+        last = sessions.reveal_gaze(session_id, 0)
+        assert last == {
+            "x": None, "y": None, "revealed_at": None,
+            "error": "gaze_session_dead", "dead_reason": "attempts_exhausted",
+        }
+        assert first["x"] is not None
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
 
-def test_reveal_after_a_recorded_failure_is_a_new_attempt():
+def test_reveal_after_a_recorded_failure_is_a_new_sequence():
     session_id, session = sessions.create_gaze_session(phone="9876543210", dot_count=1)
     try:
         first = sessions.reveal_gaze(session_id, 0)
         assert sessions.begin_gaze_verify(session, 0) == (1, None)
         sessions.record_gaze_result(session, 0, False)
         retry = sessions.reveal_gaze(session_id, 0)
-        assert retry["attempt"] == 2
+        assert retry["sequence"] == 2
         assert (retry["x"], retry["y"]) != (first["x"], first["y"])
     finally:
         sessions.SESSIONS.pop(session_id, None)
@@ -397,7 +554,7 @@ def test_two_outlier_frames_no_longer_skew_the_baseline():
         + [(0.15, -0.05)] * 5
     )
     mean_y = sum(y for _x, y in gazes[:3]) / 3
-    assert 0.02 - mean_y > cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y    # old: fail
+    assert 0.02 - mean_y > 0.03    # old opposite-movement cap: fail
 
     detail = cv_engine._gaze_check_from_gazes(
         gazes, 1.0, -1.0, cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,

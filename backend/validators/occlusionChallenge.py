@@ -3,13 +3,29 @@
 import math
 
 
+# Instruction shown for each prompt. Every text is distinct, so a second
+# attempt never repeats the wording of the first. None names a side: the
+# evaluators accept either eye and either sweep direction (a mirrored
+# self-view makes "left"/"right" ambiguous), so the words promise nothing
+# the check does not verify.
 OCCLUSION_PROMPTS = {
     "cover_left_eye": "Cover one of your eyes with your hand.",
-    "cover_right_eye": "Cover one of your eyes with your hand.",
+    "cover_right_eye": "Place your palm over one eye, then lower it.",
     "cover_mouth": "Cover your mouth with your hand.",
     "cover_nose_mouth": "Cover your nose and mouth with your hand.",
     "move_hand_left_to_right": "Move your hand slowly across your face.",
-    "move_hand_right_to_left": "Move your hand slowly across your face.",
+    "move_hand_right_to_left": "Sweep your open hand past your face, then lower it.",
+}
+
+# Prompts that ask for the same action (they differ only in a side the
+# evaluator does not check). A retry always moves to another group.
+OCCLUSION_ACTION_GROUPS = {
+    "cover_left_eye": "eye",
+    "cover_right_eye": "eye",
+    "cover_mouth": "mouth",
+    "cover_nose_mouth": "nose_mouth",
+    "move_hand_left_to_right": "hand_sweep",
+    "move_hand_right_to_left": "hand_sweep",
 }
 
 _REGION_LANDMARKS = {

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { CheckIcon, CloseIcon } from "./icons";
+import { authFetch } from "../utils/session";
 
 /*
  * Self-contained "follow the dot" gaze check.
@@ -119,7 +120,13 @@ const gazeStyles = `
 `;
 
 const PHASE = { LOADING: "loading", READY: "ready", SHOW: "show", CHECK: "check", RESULT: "result" };
-const GAZE_DOT_VISIBLE_MS = 1500;
+// Per attempt: a centre fixation dot, then the target dot. Frames from the
+// fixation phase are the server's gaze baseline (captured before the eyes
+// can move toward the target); target_shown_at tells it where the target
+// phase starts. ~90 ms between frames gives ~27 frames per attempt.
+const GAZE_FIXATION_MS = 500;
+const GAZE_DOT_VISIBLE_MS = 2000;
+const GAZE_CAPTURE_INTERVAL_MS = 90;
 
 // A dead join-gaze session is replaced locally with a new challenge; a face
 // mismatch still kills that session immediately.
@@ -130,25 +137,31 @@ const FAILURE_MESSAGES = {
   face_inconsistent_across_steps: "A different face appeared between dots",
   no_face_detected: "Your face left the frame — keep it in view",
   no_frontal_face: "Face the camera straight on — move only your eyes",
+  // Not counted as an attempt: the head was turned too far to judge the eyes.
+  face_the_camera: "Face the camera straight on — move only your eyes. That try did not count.",
   multiple_faces_detected: "More than one face in view",
   not_enrolled: "No enrolled face on this account",
-  attempts_exhausted: "This gaze check ran out of attempts",
+  attempts_exhausted: "This gaze check ran out of tries",
+  // The previous dot was shown but never answered (a network drop, a tab
+  // switch): it counts as a failed dot.
+  reveal_abandoned: "That dot was not answered in time",
   gaze_identity_unverified: "The face check could not be completed",
+  invalid_timing: "That try could not be timed — check your device clock and try again",
 };
 
 function failureMessage(detail) {
   return FAILURE_MESSAGES[detail] || "Not tracked";
 }
 
-const authHeaders = () => ({
-  Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
-});
-
 export default function GazeChallenge({
   onPass,
   onFail,
   dotCount = 3,
   enrollmentSessionId = null,
+  // Development calibration run (/enroll/gaze-calibration): every dot is
+  // shown once and the run moves on whether it passed or not; after the
+  // first Ready, each next dot starts by itself.
+  calibration = false,
 }) {
   const [phase, setPhase] = useState(PHASE.LOADING);
   const [sessionId, setSessionId] = useState(null);
@@ -163,6 +176,7 @@ export default function GazeChallenge({
   const canvasRef = useRef(null);
   const framesRef = useRef([]);
   const timestampsRef = useRef([]);
+  const targetShownAtRef = useRef(null);
   const lastCaptureRef = useRef(0);
   const joinFramesRef = useRef([]);
   const lastJoinCaptureRef = useRef(0);
@@ -210,7 +224,8 @@ export default function GazeChallenge({
       query.set("enrollment_session_id", enrollmentSessionId);
     }
 
-    fetch(`/enroll/gaze-challenge?${query}`, { headers: authHeaders() })
+    const url = calibration ? "/enroll/gaze-calibration" : `/enroll/gaze-challenge?${query}`;
+    authFetch(url)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -225,7 +240,7 @@ export default function GazeChallenge({
       .catch(() => { if (!cancelled) onFailRef.current?.("network"); });
 
     return () => { cancelled = true; };
-  }, [dotCount, enrollmentSessionId, challengeRound]);
+  }, [dotCount, enrollmentSessionId, challengeRound, calibration]);
 
   /* ── Camera + canvas loop ── */
   useEffect(() => {
@@ -264,7 +279,7 @@ export default function GazeChallenge({
             }
           }
           if (capturingRef.current) {
-            if (now - lastCaptureRef.current > 140) {
+            if (now - lastCaptureRef.current >= GAZE_CAPTURE_INTERVAL_MS) {
               try {
                 framesRef.current.push(canvas.toDataURL("image/jpeg", 0.7));
                 timestampsRef.current.push(Date.now());
@@ -309,8 +324,18 @@ export default function GazeChallenge({
     const round = roundRef.current;
     const frames = [...framesRef.current];
     const timestamps = [...timestampsRef.current];
+    const targetShownAt = targetShownAtRef.current;
     framesRef.current = [];
     timestampsRef.current = [];
+    targetShownAtRef.current = null;
+    // Sent only when it splits the capture (fixation frames before, target
+    // frames after); otherwise the server falls back to its first frames.
+    const timing = (
+      Number.isFinite(targetShownAt)
+      && timestamps.length > 0
+      && timestamps[0] <= targetShownAt
+      && targetShownAt <= timestamps[timestamps.length - 1]
+    ) ? { target_shown_at: targetShownAt } : {};
 
     // Frames are captured unmirrored (the canvas pixels drawn from <video>
     // are raw; only the CSS preview is mirrored), so a real frame's base64
@@ -323,37 +348,41 @@ export default function GazeChallenge({
 
     setPhase(PHASE.CHECK);
 
-    fetch("/enroll/gaze-verify", {
+    authFetch("/enroll/gaze-verify", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ session_id: sessionId, index, frames, timestamps }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, index, frames, timestamps, ...timing }),
     })
       .then(r => r.json())
       .then(data => {
         if (round !== roundRef.current) return;
         const ok = !!data.ok;
-        const attemptLabel = Number.isFinite(data.max_attempts)
-          ? `${data.attempt}/${data.max_attempts}`
-          : `${data.attempt}`;
+        const sequenceLabel = Number.isFinite(data.max_sequences)
+          ? `${data.sequence}/${data.max_sequences}`
+          : `${data.sequence}`;
         console.log(
           `[gaze] gaze-verify result index=${index} ok=${ok} detail=${data.detail || ""} ` +
-          `attempt=${attemptLabel} session_dead=${!!data.session_dead}`
+          `sequence=${sequenceLabel} sequence_failed=${!!data.sequence_failed} ` +
+          `session_dead=${!!data.session_dead}`
         );
         setResult({
           ok,
           detail: (data.session_dead && data.dead_reason) || data.detail || "",
           dead: !!data.session_dead || DEAD_SESSION_ERRORS.has(data.detail),
-          attemptsRemaining: data.attempts_remaining,
+          // A counted miss ends the sequence: the retry starts again at dot 1
+          // with new targets. An uncounted try (face_the_camera) retries this dot.
+          restart: !!data.sequence_failed,
+          sequencesRemaining: data.sequences_remaining,
         });
         setPhase(PHASE.RESULT);
-        if (ok) {
+        if (ok || calibration) {
           // Still busy until the next dot is READY, so Retry/Ready can't race it.
           advanceTimerRef.current = setTimeout(() => {
             advanceTimerRef.current = null;
             if (round !== roundRef.current) return;
             attemptBusyRef.current = false;
             advanceOrFinish();
-          }, 1200);
+          }, calibration ? 700 : 1200);
         } else {
           attemptBusyRef.current = false;
         }
@@ -364,7 +393,7 @@ export default function GazeChallenge({
         setResult({ ok: false, detail: "Network error" });
         setPhase(PHASE.RESULT);
       });
-  }, [sessionId, index, advanceOrFinish]);
+  }, [sessionId, index, advanceOrFinish, calibration]);
 
   // The dot's visibility window ends in a setTimeout, which would otherwise
   // capture whichever submitFrames existed when Ready was pressed.
@@ -382,7 +411,7 @@ export default function GazeChallenge({
       setRevealing(false);
     };
     console.log(`[gaze] requesting gaze-reveal index=${index} (dot ${index + 1}/${totalDots})`);
-    fetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
+    authFetch(`/enroll/gaze-reveal?session_id=${sessionId}&index=${index}`)
       .then(r => r.json())
       .then(d => {
         if (round !== roundRef.current) return;
@@ -391,7 +420,18 @@ export default function GazeChallenge({
           console.warn(`[gaze] session dead at index=${index}: ${d.error} (${d.dead_reason || ""})`);
           // A background face check may have ended the session while this
           // dot was being prepared; its reason is more useful than "dead".
-          setResult({ ok: false, detail: d.dead_reason || d.error, dead: true, attemptsRemaining: 0 });
+          setResult({ ok: false, detail: d.dead_reason || d.error, dead: true, sequencesRemaining: 0 });
+          setPhase(PHASE.RESULT);
+          return;
+        }
+        if (d.error === "gaze_sequence_failed") {
+          // The last reveal was never answered: that sequence failed.
+          settle();
+          console.warn(`[gaze] sequence failed at index=${index}: ${d.reason || ""}`);
+          setResult({
+            ok: false, detail: d.reason || d.error, dead: false,
+            restart: true, sequencesRemaining: d.sequences_remaining,
+          });
           setPhase(PHASE.RESULT);
           return;
         }
@@ -406,10 +446,12 @@ export default function GazeChallenge({
           `${d.repeated ? " (repeat of the outstanding reveal)" : ""}`
         );
         setRevealing(false);
-        setDot({ x: d.x, y: d.y });
+        // Fixation first: the dot starts at the centre, where the eyes are.
+        setDot({ x: 0, y: 0, fixation: true });
 
         framesRef.current = [];
         timestampsRef.current = [];
+        targetShownAtRef.current = null;
         lastCaptureRef.current = 0;
         capturingRef.current = true;
         setPhase(PHASE.SHOW);
@@ -417,11 +459,16 @@ export default function GazeChallenge({
         // attemptBusyRef stays set: the verify response clears it.
         clearTimeout(showTimerRef.current);
         showTimerRef.current = setTimeout(() => {
-          showTimerRef.current = null;
-          capturingRef.current = false;
           if (round !== roundRef.current) return;
-          submitFramesRef.current();
-        }, GAZE_DOT_VISIBLE_MS);
+          setDot({ x: d.x, y: d.y });
+          targetShownAtRef.current = Date.now();
+          showTimerRef.current = setTimeout(() => {
+            showTimerRef.current = null;
+            capturingRef.current = false;
+            if (round !== roundRef.current) return;
+            submitFramesRef.current();
+          }, GAZE_DOT_VISIBLE_MS);
+        }, GAZE_FIXATION_MS);
       })
       .catch(() => {
         if (round !== roundRef.current) return;
@@ -430,11 +477,25 @@ export default function GazeChallenge({
       });
   }, [sessionId, index, totalDots]);
 
+  // Calibration: after the first Ready, each next dot starts by itself.
+  useEffect(() => {
+    if (!calibration || phase !== PHASE.READY || index === 0 || !sessionId) return undefined;
+    const timer = setTimeout(() => handleReady(), 600);
+    return () => clearTimeout(timer);
+  }, [calibration, phase, index, sessionId, handleReady]);
+
   // Explicit retry only: the user must press the button, so a failed dot
-  // never auto-reposts. Re-enters READY at the SAME index (no increment).
+  // never auto-reposts. After a failed sequence the retry is a fresh
+  // sequence from dot 1 (the server reset every dot); after an uncounted
+  // try it is the SAME dot again.
   const handleRetry = () => {
     if (attemptBusyRef.current) return;
-    console.log(`[gaze] explicit retry requested for index=${index}`);
+    const restart = !!result?.restart;
+    console.log(`[gaze] explicit retry requested: ${restart ? "new sequence from index=0" : `index=${index}`}`);
+    if (restart) {
+      setIndex(0);
+      setDot(null);
+    }
     setResult(null);
     setPhase(PHASE.READY);
   };
@@ -535,19 +596,28 @@ export default function GazeChallenge({
               <div className={`gz-msg ${result.ok ? "ok" : "bad"}`}>
                 {result.ok
                   ? "Tracked!"
-                  : result.dead
+                  : calibration
+                    ? `${failureMessage(result.detail)} — logged, moving on`
+                    : result.dead
                     ? `${failureMessage(result.detail)} — this check has ended`
-                    : Number.isFinite(result.attemptsRemaining)
-                      ? `${failureMessage(result.detail)} — ${result.attemptsRemaining} attempt` +
-                        `${result.attemptsRemaining === 1 ? "" : "s"} left`
-                      : `${failureMessage(result.detail)} — you can retry`}
+                    : result.restart && Number.isFinite(result.sequencesRemaining)
+                      ? `${failureMessage(result.detail)} — ${result.sequencesRemaining} ` +
+                        `${result.sequencesRemaining === 1 ? "try" : "tries"} left. ` +
+                        "The next try starts again from dot 1 with new dots."
+                      : result.restart
+                        ? `${failureMessage(result.detail)} — the next try starts again from dot 1`
+                        : result.detail === "face_the_camera"
+                          ? failureMessage(result.detail)
+                          : `${failureMessage(result.detail)} — you can retry`}
               </div>
             </div>
-            {!result.ok && (
+            {!result.ok && !calibration && (
               <div className="gz-actions">
                 {result.dead
                   ? <button className="gz-retry" onClick={handleRestart}>Start a new check</button>
-                  : <button className="gz-retry" onClick={handleRetry}>Retry</button>}
+                  : <button className="gz-retry" onClick={handleRetry}>
+                      {result.restart ? "Start again from dot 1" : "Retry"}
+                    </button>}
               </div>
             )}
           </>

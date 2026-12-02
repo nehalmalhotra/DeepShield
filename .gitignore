@@ -61,3 +61,16 @@ coverage/
 # OS
 .DS_Store
 *.DS_Store
+
+# Local TLS certificates and private keys: generate your own (README,
+# "Run the frontend"). Never commit a private key.
+certs/*.pem
+*-key.pem
+*.key
+*.p12
+*.pfx
+
+# Backend server logs and verification CSVs (copied Uvicorn output, may
+# hold session tags and timings). Already covered by "logs/" above; listed
+# explicitly so it survives a change to that rule.
+backend/logs/

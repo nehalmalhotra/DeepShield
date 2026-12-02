@@ -42,8 +42,10 @@ from pydantic import (
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from config import APP_ENV, settings
+import appearance
 import cv_engine
 import log_hygiene
+from phone_numbers import normalize_phone, normalize_phone_or_none
 import ml_signals
 import sessions
 import rooms
@@ -79,6 +81,7 @@ from validators.behavioralProfile import (
     build_behavioral_profile,
 )
 from validators.occlusionChallenge import (
+    OCCLUSION_ACTION_GROUPS,
     OCCLUSION_PROMPTS,
     OcclusionChallengeEvaluator,
     EnrollmentOcclusionEvaluator,
@@ -293,12 +296,29 @@ DEFAULT_PROMPT_COUNT = 3
 ENROLLMENT_CONSENT_VERSION = "deepshield-enrollment-v1"
 DEFAULT_MAX_DURATION_MS = 6000
 
-# Seconds a client should record for a challenge prompt that the CV engine has
-# no explicit duration for. THRESHOLDS (validators/thresholds.py) carries a
-# "duration" in ms for the five time-based prompts only; every other prompt is
-# a short discrete action, and 5s is the capture window the enrollment client
-# already uses for those.
-DEFAULT_CHALLENGE_DURATION_SECONDS = 5.0
+# Seconds a client should record for an in-call challenge prompt that the CV
+# engine has no explicit duration for. THRESHOLDS (validators/thresholds.py)
+# carries a "duration" in ms for the five time-based prompts only; every
+# other prompt is a short discrete action. 4 s keeps the participant's video
+# held for as short a time as possible (the outgoing video is frozen while a
+# check runs); occlusion prompts keep their own OCCLUSION_CAPTURE_SECONDS.
+DEFAULT_CHALLENGE_DURATION_SECONDS = float(
+    os.getenv("CHALLENGE_CAPTURE_SECONDS", "4")
+)
+if not math.isfinite(DEFAULT_CHALLENGE_DURATION_SECONDS) or DEFAULT_CHALLENGE_DURATION_SECONDS <= 0:
+    raise RuntimeError("CHALLENGE_CAPTURE_SECONDS must be a positive number")
+
+# Facial prompts issued in calls: all of sessions.PROMPTS except those that
+# cannot be done inside the capture window (ten blinks, a 5 s approach).
+IN_CALL_EXCLUDED_PROMPTS = frozenset({"continuous_blink_5sec", "move_closer"})
+IN_CALL_FACIAL_PROMPTS = [
+    prompt for prompt in sessions.PROMPTS if prompt not in IN_CALL_EXCLUDED_PROMPTS
+]
+
+# A check gets this many attempts. A failed (or timed-out, or too poor to
+# judge) attempt is followed at once by another with a different prompt;
+# only the final attempt's outcome counts.
+CHECK_MAX_ATTEMPTS = 2
 
 
 def challenge_duration_seconds(prompt_key):
@@ -313,7 +333,7 @@ def challenge_duration_seconds(prompt_key):
     return DEFAULT_CHALLENGE_DURATION_SECONDS
 
 
-def challenge_message(prompt_key, started_at=None):
+def challenge_message(prompt_key, started_at=None, check_id=None, attempt=1):
     """The full `challenge` payload, deadline included.
 
     timeout_seconds is the server's own CHALLENGE_TIMEOUT_SECONDS: the socket
@@ -333,6 +353,9 @@ def challenge_message(prompt_key, started_at=None):
 
     return {
         "type": "challenge",
+        "check_id": check_id,
+        "attempt": attempt,
+        "max_attempts": CHECK_MAX_ATTEMPTS,
         "prompt": prompt_key,
         "timeout_seconds": CHALLENGE_TIMEOUT_SECONDS,
         "duration_seconds": challenge_duration_seconds(prompt_key),
@@ -348,6 +371,9 @@ def occlusion_challenge_message(challenge, started_at=None):
     )
     return {
         "type": "occlusion_challenge",
+        "check_id": challenge.get("check_id", challenge["challenge_id"]),
+        "attempt": challenge.get("attempt", 1),
+        "max_attempts": CHECK_MAX_ATTEMPTS,
         "challenge_id": challenge["challenge_id"],
         "prompt": challenge["prompt"],
         "instruction": OCCLUSION_PROMPTS[challenge["prompt"]],
@@ -373,7 +399,7 @@ def _select_live_challenge_prompt(call_session):
     if opportunity % 3 == 0:
         selected = "occlusion"
     else:
-        selected = random.choice(sessions.PROMPTS)
+        selected = random.choice(IN_CALL_FACIAL_PROMPTS)
 
     if selected == "occlusion" or selected in OCCLUSION_PROMPTS:
         alternatives = [
@@ -390,14 +416,60 @@ def _select_live_challenge_prompt(call_session):
     return selected
 
 
+def _prompt_family(prompt):
+    """Prompts in one family ask for the same visible action: the occlusion
+    action group, or a facial prompt without its _left/_right side (labels
+    never name a side, so twins read the same)."""
+    if prompt in OCCLUSION_ACTION_GROUPS:
+        return f"occlusion:{OCCLUSION_ACTION_GROUPS[prompt]}"
+    return re.sub(r"_(left|right)$", "", prompt)
+
+
+def _select_retry_prompt(check):
+    """A prompt of the same kind as the check's, from a family none of its
+    attempts used, so a retry never repeats the action or its wording."""
+    used = {_prompt_family(prompt) for prompt in check["prompts"]}
+    pool = (
+        list(OCCLUSION_PROMPTS)
+        if check["kind"] == CHECK_KIND_OCCLUSION
+        else IN_CALL_FACIAL_PROMPTS
+    )
+    candidates = [prompt for prompt in pool if _prompt_family(prompt) not in used]
+    return random.choice(candidates or pool)
+
+
 def _issue_live_challenge(call_session):
+    """Issue the next attempt: the second attempt of the current check when
+    one is due (retry_due), else the first attempt of a new check."""
     now = time.time()
     call_session["last_liveness_challenge_at"] = now
     call_session["last_liveness_challenge_status"] = "pending"
-    prompt = _select_live_challenge_prompt(call_session)
+    check = call_session.get("check")
+    if call_session.get("retry_due") and check is not None:
+        prompt = _select_retry_prompt(check)
+    else:
+        prompt = _select_live_challenge_prompt(call_session)
+        check = {
+            "check_id": secrets.token_urlsafe(12),
+            "kind": (
+                CHECK_KIND_OCCLUSION if prompt in OCCLUSION_PROMPTS
+                else CHECK_KIND_LIVENESS
+            ),
+            "attempt": 0,
+            "prompts": [],
+        }
+        call_session["check"] = check
+    call_session["retry_due"] = False
+    check["attempt"] += 1
+    check["prompts"].append(prompt)
+    check["started_at"] = now
+    check["deadline_at"] = now + CHALLENGE_TIMEOUT_SECONDS
     if prompt in OCCLUSION_PROMPTS:
+        call_session["last_occlusion_prompt"] = prompt
         challenge = {
             "challenge_id": secrets.token_urlsafe(18),
+            "check_id": check["check_id"],
+            "attempt": check["attempt"],
             "prompt": prompt,
             "started_at": now,
             "evaluator": OcclusionChallengeEvaluator(
@@ -415,7 +487,9 @@ def _issue_live_challenge(call_session):
 
     call_session["challenge_prompt"] = prompt
     call_session["challenge_started_at"] = now
-    return challenge_message(prompt)
+    return challenge_message(
+        prompt, check_id=check["check_id"], attempt=check["attempt"],
+    )
 
 
 def _occlusion_frame_metadata(call_session, msg, frame):
@@ -470,12 +544,14 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
     completed.append(challenge["challenge_id"])
     del completed[:-32]
 
-    call_session["last_liveness_challenge_status"] = (
-        "passed" if result["status"] == "passed" else "insufficient"
+    attempt = (call_session.get("check") or {}).get("attempt", CHECK_MAX_ATTEMPTS)
+    resolution = _resolve_check_attempt(
+        call_session,
+        "passed" if result["status"] == "passed"
+        else "timed_out" if timed_out
+        else "insufficient" if result["status"] == "insufficient_camera_quality"
+        else "failed",
     )
-    if result["status"] in {"passed", "failed"}:
-        _record_liveness_outcome(call_session, result["status"] == "passed")
-    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
 
     return {
         "type": "occlusion_result",
@@ -486,6 +562,9 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
             else result["status"]
         ),
         "reason_code": result["reason_code"],
+        "attempt": attempt,
+        # false: another attempt, with a different action, follows at once.
+        "final": resolution != CHECK_RETRY,
         "state": _call_tracker(call_session).state,
     }
 
@@ -509,9 +588,15 @@ def require_auth(authorization: str = Header(None)):
     token = authorization.split(" ", 1)[1].strip()
 
     try:
-        return decode_token(token)
+        payload = decode_token(token)
     except TokenError as exc:
         raise HTTPException(status_code=401, detail=exc.reason)
+    # A token issued before phone normalisation carries the number as typed
+    # (10 digits or +91...): every lookup uses the canonical E.164 form.
+    canonical = normalize_phone_or_none(payload.get("phone"))
+    if canonical is not None:
+        payload["phone"] = canonical
+    return payload
 
 
 # ── Request Models ────────────────────────────────────────────────────────────
@@ -522,10 +607,8 @@ class SendOtpRequest(BaseModel):
     @field_validator("phone")
     @classmethod
     def validate_phone(cls, value):
-        if not ((len(value) == 10 and value.isdigit()) or
-                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
-            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
-        return value
+        # One canonical form (E.164) whichever way the number was typed.
+        return normalize_phone(value)
 
 
 class VerifyOtpRequest(BaseModel):
@@ -535,10 +618,8 @@ class VerifyOtpRequest(BaseModel):
     @field_validator("phone")
     @classmethod
     def validate_phone(cls, value):
-        if not ((len(value) == 10 and value.isdigit()) or
-                (len(value) == 13 and value.startswith("+91") and value[3:].isdigit())):
-            raise ValueError("phone must be 10 digits, optionally prefixed with +91")
-        return value
+        # One canonical form (E.164) whichever way the number was typed.
+        return normalize_phone(value)
 
 
 class EnrollmentConsentRequest(BaseModel):
@@ -649,6 +730,11 @@ class GazeVerifyRequest(BaseModel):
     timestamps: List[float] = Field(
         default_factory=list, max_length=MAX_FRAMES_PER_REQUEST
     )
+    # When the target dot appeared, on the same clock as `timestamps` (the
+    # client's Date.now() ms). Required: frames before it (the client's centre
+    # fixation dot) are the gaze baseline. Ordering and plausibility are
+    # checked, and every rejection logged, by gaze_timing_rejection().
+    target_shown_at: Optional[float] = None
 
     @model_validator(mode="after")
     def validate_frame_metadata(self):
@@ -656,11 +742,8 @@ class GazeVerifyRequest(BaseModel):
             raise ValueError("frame_timestamp_length_mismatch")
         if any(not math.isfinite(timestamp) for timestamp in self.timestamps):
             raise ValueError("invalid_frame_timestamp")
-        if any(
-            later <= earlier
-            for earlier, later in zip(self.timestamps, self.timestamps[1:])
-        ):
-            raise ValueError("non_monotonic_frame_timestamps")
+        if self.target_shown_at is not None and not math.isfinite(self.target_shown_at):
+            raise ValueError("invalid_target_shown_at")
         return self
 
 
@@ -1024,6 +1107,7 @@ def _uses_twilio_sms():
 def _do_send_otp(phone, name):
     if not phone or not name:
         raise HTTPException(status_code=400, detail="phone and name are required")
+    phone = _canonical_phone(phone)
     if is_otp_on_cooldown(phone):
         raise HTTPException(status_code=429, detail="otp_cooldown")
 
@@ -1108,7 +1192,9 @@ def _upsert_user(phone, name):
     different name cannot rename an enrolled identity that other people in a
     call see. Returns the name now stored on the record, which is what the
     JWT and every call session carry -- never the newly submitted one.
+    `phone` is stored in its canonical E.164 form (phone_numbers.py).
     """
+    phone = _canonical_phone(phone)
     user = users_collection.find_one({"phone": phone})
 
     if user is None:
@@ -1130,9 +1216,17 @@ def _upsert_user(phone, name):
     return stored_name
 
 
+def _canonical_phone(phone):
+    try:
+        return normalize_phone(phone)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid_phone") from None
+
+
 def _do_verify_otp(phone, otp):
     if not phone or not otp:
         raise HTTPException(status_code=400, detail="phone and otp are required")
+    phone = _canonical_phone(phone)
 
     # Read the name off the OTP record first — verify_otp() consumes it.
     name = get_otp_name(phone)
@@ -1544,7 +1638,12 @@ def _process_monitor_frame(session, frame, timestamp_ms):
     sample_queued = False
     if (
         box is not None
-        and cv_engine.is_identity_frontal(landmarks)
+        # Only between prompts (mid-action frames are turned, blurred or
+        # mouth-open) and only frames good enough for identity.
+        and not sessions.step_in_progress(session)
+        and _identity_frame_quality(
+            [landmarks], [box], frame.shape[1] / frame.shape[0],
+        )[0]["ok"]
         and not session.get("monitor_identity_pending")
         and (
             last_encoding_ts is None
@@ -1558,7 +1657,7 @@ def _process_monitor_frame(session, frame, timestamp_ms):
 
     with _enrollment_stage("monitor.continuity"):
         sessions.check_monitor_continuity(
-            session, [timestamp_ms], [face_present]
+            session, [timestamp_ms], [face_present], [face_count]
         )
     return face_present, face_count, sample_queued
 
@@ -1648,6 +1747,7 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
                 "ok": True,
                 "skipped": "busy",
                 "face_present": None,
+                "multiple_faces": None,
                 **_monitor_session_state(session),
             }
 
@@ -1687,6 +1787,9 @@ def _do_enrollment_monitor_frame(phone, session_id, frame_data):
     return {
         "ok": True,
         "face_present": face_present,
+        # A second face large enough to count (see _enrollment_face), so
+        # the client can ask the user to be alone in view at once.
+        "multiple_faces": face_count >= 2,
         **state,
     }
 
@@ -1954,17 +2057,31 @@ def _process_verify_prompt(
             )
         )
 
-    # ── Face encodings: dlib on sampled frames at MediaPipe's box ───────────
+    # ── Face identity: dlib on identity-quality frames at MediaPipe's box ───
     # Same encoder path as gaze/join (no dlib detector), so enrollment
-    # templates and join checks are comparable. Samples: 3 evenly spaced
-    # single-face frames plus both frames around any face-box jump. Runs on
-    # the face worker, never under the session lock.
+    # templates and join checks are comparable. Only near-frontal, still,
+    # eyes-open, mouth-closed frames are encoded (_identity_frame_quality):
+    # 3 evenly spaced, plus the nearest such frame on each side of a face-box
+    # jump or excused face loss. A step with fewer than
+    # ENROLL_IDENTITY_MIN_FRAMES of them skips its face check
+    # (identity=insufficient_frames) instead of counting a mismatch; an
+    # enrollment still needs ENROLLMENT_MIN_FACE_EVIDENCE_STEPS checked steps
+    # to be saved. A step is judged by the median of its samples' distances.
+    # dlib runs on the face worker, never under the session lock.
     seen_ratios = [ratio for ratio in second_face_ratios if ratio is not None]
     max_second_ratio = max(seen_ratios, default=None)
     ignored_second_faces = sum(
         1 for ratio, count in zip(second_face_ratios, face_counts)
         if ratio is not None and count == 1
     )
+    frame_aspect = decoded_frames[0].shape[1] / decoded_frames[0].shape[0]
+    quality = _identity_frame_quality(landmark_frames, face_boxes, frame_aspect)
+    qualifying = sum(1 for item in quality if item["ok"])
+    rejected = _rejected_summary(quality)
+    encoded = []
+    encodings = []
+    positions = []
+    skipped_identity = False
     try:
         if any(count >= 2 for count in face_counts):
             sessions.ENROLL_LOGGER.info(
@@ -1978,15 +2095,17 @@ def _process_verify_prompt(
                 ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO,
             )
             raise FaceEncodingError("multiple_faces_detected")
+        if not any(box is not None for box in face_boxes):
+            raise FaceEncodingError("no_face_detected")
         identity_groups = None
         if prompt == "occlusion" and occlusion_evidence["passed"]:
             before_positions = [
                 position for position in occlusion_evidence["before_indices"]
-                if face_boxes[position] is not None and frontal[position]
+                if quality[position]["ok"]
             ]
             after_positions = [
                 position for position in occlusion_evidence["after_indices"]
-                if face_boxes[position] is not None and frontal[position]
+                if quality[position]["ok"]
             ]
             before_positions = [
                 before_positions[position]
@@ -2003,41 +2122,48 @@ def _process_verify_prompt(
             identity_groups = (before_positions, after_positions)
             positions = sorted(set(before_positions + after_positions))
             face_jumps = 0
+            enough = (
+                bool(before_positions) and bool(after_positions)
+                and len(positions) >= ENROLL_IDENTITY_MIN_FRAMES
+            )
         else:
-            positions, face_jumps = _face_sample_positions(
-                face_boxes, ENROLLMENT_IDENTITY_SAMPLE_FRAMES,
-                frontal=frontal, breaks=face_loss_breaks,
+            positions, face_jumps = _enrollment_identity_positions(
+                quality, face_boxes, breaks=face_loss_breaks,
             )
-        if not positions:
-            raise FaceEncodingError(
-                "no_frontal_face" if any(box is not None for box in face_boxes)
-                else "no_face_detected"
-            )
-        samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
-        dlib_started = time.perf_counter()
-        with _enrollment_stage(
-            "verify_prompt.face_encoding", sampled=len(samples),
-        ):
-            encoded = _FACE_WORK_EXECUTOR.submit(_encode_face_samples, samples).result()
-        dlib_ms = (time.perf_counter() - dlib_started) * 1000
+            enough = len(positions) >= ENROLL_IDENTITY_MIN_FRAMES
+        if not enough:
+            skipped_identity = True
+            positions = []
+        dlib_ms = 0.0
+        if positions:
+            samples = [(p, decoded_frames[p], face_boxes[p]) for p in positions]
+            dlib_started = time.perf_counter()
+            with _enrollment_stage(
+                "verify_prompt.face_encoding", sampled=len(samples),
+            ):
+                encoded = _FACE_WORK_EXECUTOR.submit(_encode_face_samples, samples).result()
+            dlib_ms = (time.perf_counter() - dlib_started) * 1000
         failure = next((error for _p, _e, error in encoded if error), None)
         encodings = [encoding for _p, encoding, _error in encoded if encoding is not None]
         sessions.ENROLL_LOGGER.info(
             "ENROLL_FACE_SAMPLES session=%s index=%d attempt=%s frames=%d "
-            "single_face_frames=%d frontal_frames=%d excused_face_loss=%d "
+            "single_face_frames=%d frontal_frames=%d qualifying_frames=%d "
+            "rejected=%s excused_face_loss=%d "
             "ignored_second_faces=%d max_second_face_ratio=%s "
             "sampled=%d face_jumps=%d max_samples=%d dlib_ms=%.0f status=%s",
             sessions.gaze_session_tag(session_id), prompt_index, attempt_number_used,
             len(frames), sum(1 for box in face_boxes if box is not None),
             sum(1 for box, ok in zip(face_boxes, frontal) if box is not None and ok),
+            qualifying, rejected,
             len(excused_loss), ignored_second_faces, _log_ratio(max_second_ratio),
-            len(samples), face_jumps,
-            IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms, failure or "encoded",
+            len(positions), face_jumps,
+            IDENTITY_MAX_SAMPLES_PER_STEP, dlib_ms,
+            failure or ("insufficient_frames" if skipped_identity else "encoded"),
         )
         if failure is not None:
             raise FaceEncodingError(failure)
 
-        if identity_groups is not None:
+        if identity_groups is not None and not skipped_identity:
             before_positions, after_positions = identity_groups
             before_encodings = [
                 encoding for position, encoding, _error in encoded
@@ -2049,10 +2175,10 @@ def _process_verify_prompt(
             ]
             if not before_encodings or not after_encodings:
                 raise FaceEncodingError("occlusion_face_identity_unavailable")
-            occlusion_distance = max(
+            occlusion_distance = sessions._median([
                 sessions.l2_distance(before, after)
                 for before in before_encodings for after in after_encodings
-            )
+            ])
             if occlusion_distance >= sessions.IDENTITY_MAX_DISTANCE:
                 sessions.record_step_face_match(
                     session, prompt_index, attempt_number_used, False,
@@ -2071,7 +2197,7 @@ def _process_verify_prompt(
             "verify_prompt.mean_face_encoding",
             encoding_count=len(encodings),
         ):
-            mean_enc = _mean_encoding(encodings)
+            mean_enc = _mean_encoding(encodings) if encodings else None
     except FaceEncodingError as exc:
         sessions.record_prompt_result(
             session, prompt, False, reaction_ms, prompt_index,
@@ -2079,6 +2205,12 @@ def _process_verify_prompt(
         )
         return _finalize_response(
             False, f"Face encoding failed: {exc}", session, prompt_index, phone
+        )
+
+    if skipped_identity:
+        return _finish_step_without_identity(
+            session, session_id, prompt, prompt_index, attempt_number_used,
+            phone, liveness_ok, liveness_detail, reaction_ms, qualifying, rejected,
         )
 
     if mean_enc is None:
@@ -2091,8 +2223,16 @@ def _process_verify_prompt(
             session, prompt_index, phone,
         )
 
+    _keep_appearance_samples(
+        session, prompt_index, decoded_frames, landmark_frames, frame_times, positions,
+    )
+
     with _enrollment_stage("verify_prompt.user_lookup"):
         user = users_collection.find_one({"phone": phone}) if phone else None
+
+    sampled = [(position, encoding) for position, encoding, _error in encoded if encoding is not None]
+    references = sessions.identity_references(session, exclude_index=prompt_index)
+    brackets = [*cv_engine.face_box_jumps(face_boxes), *face_loss_breaks]
 
     if user and user.get("face_encoding"):
         try:
@@ -2106,21 +2246,18 @@ def _process_verify_prompt(
                 False, f"Stored face encoding is invalid: {exc}",
                 session, prompt_index, phone,
             )
-        distance = sessions.l2_distance(stored, mean_enc)
-        # Any sampled frame that does not match the stored face fails, and so
-        # does a face that differs from this session's other steps.
-        worst = max(
-            [distance] + [sessions.l2_distance(stored, encoding) for encoding in encodings]
+        # The stored template and this session's references each judge the
+        # step by the median distance of its samples.
+        step_distance, per_sample, parts, inliers = _step_identity_distances(
+            sampled, stored, references, brackets,
         )
-        reference_distance = sessions.identity_reference_distance(
-            session, mean_enc, exclude_index=prompt_index,
+        face_match = bool(
+            step_distance is not None and step_distance < sessions.IDENTITY_MAX_DISTANCE
         )
-        if reference_distance is not None:
-            worst = max(worst, reference_distance)
-        face_match = bool(worst < sessions.IDENTITY_MAX_DISTANCE)
         sessions.record_step_face_match(
-            session, prompt_index, attempt_number_used, face_match, worst,
+            session, prompt_index, attempt_number_used, face_match, step_distance,
             "stored_template",
+            detail=_identity_log_detail(per_sample, quality, parts, qualifying, rejected),
         )
         final_ok = bool(
             face_match and liveness_ok and not session["identity_inconsistent"]
@@ -2128,7 +2265,9 @@ def _process_verify_prompt(
         attempt["verification"]["face_match_passed"] = face_match
 
         if final_ok:
-            sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+            # The mean of the samples that matched: an odd one never
+            # pollutes the staged face (and so the template).
+            sessions.stage_candidate_encoding(session, prompt_index, _mean_encoding(inliers))
 
         sessions.record_prompt_result(
             session, prompt, final_ok, reaction_ms, prompt_index,
@@ -2145,31 +2284,27 @@ def _process_verify_prompt(
             else "Enrollment identity continuity failed"
         )
         return _finalize_response(final_ok, detail, session, prompt_index, phone, extra={
-            "distance": float(distance),
+            "distance": float(parts["template"]) if parts["template"] is not None else None,
             "face_match": face_match,
             "liveness_ok": liveness_ok,
         })
 
     else:
-        # Largest distance to the heartbeat samples and the other steps, and
-        # between this step's own sampled frames (two different faces).
-        distances = [
-            sessions.identity_reference_distance(
-                session, mean_enc, exclude_index=prompt_index,
-            )
-        ] + [
-            sessions.l2_distance(a, b)
-            for i, a in enumerate(encodings) for b in encodings[i + 1:]
-        ]
-        distances = [value for value in distances if value is not None]
-        worst = max(distances, default=None)
-        identity_consistent = worst is None or worst < sessions.IDENTITY_MAX_DISTANCE
+        # Against the heartbeat samples and the other steps (median per
+        # sample), or, with none yet, between this step's own samples.
+        step_distance, per_sample, parts, inliers = _step_identity_distances(
+            sampled, None, references, brackets,
+        )
+        identity_consistent = (
+            step_distance is None or step_distance < sessions.IDENTITY_MAX_DISTANCE
+        )
         sessions.record_step_face_match(
             session, prompt_index, attempt_number_used, identity_consistent,
-            worst, "session_references",
+            step_distance, "session_references",
+            detail=_identity_log_detail(per_sample, quality, parts, qualifying, rejected),
         )
         if identity_consistent and liveness_ok:
-            sessions.stage_candidate_encoding(session, prompt_index, mean_enc)
+            sessions.stage_candidate_encoding(session, prompt_index, _mean_encoding(inliers))
         identity_consistent = identity_consistent and not session["identity_inconsistent"]
         attempt["verification"]["identity_consistency_passed"] = (
             identity_consistent
@@ -2200,6 +2335,67 @@ def _process_verify_prompt(
             "face_match": identity_consistent,
             "liveness_ok": liveness_ok,
         })
+
+
+IDENTITY_INSUFFICIENT_FRAMES_DETAIL = (
+    "Not enough clear frames to check your face: face the camera and hold still"
+)
+
+
+def _finish_step_without_identity(session, session_id, prompt, prompt_index,
+                                  attempt_number, phone, liveness_ok, liveness_detail,
+                                  reaction_ms, qualifying, rejected):
+    """A step whose frames were too poor for a face check
+    (identity=insufficient_frames): no mismatch is counted and no encoding
+    is staged. It passes on liveness alone only while enough other steps can
+    still provide the ENROLLMENT_MIN_FACE_EVIDENCE_STEPS needed to save the
+    enrollment; otherwise it fails (retryable) so the user redoes it."""
+    prompts = session.get("prompts") or []
+    results = session.get("prompt_results_by_index") or []
+    evidence = sessions.face_evidence_steps(session, exclude_index=prompt_index)
+    pending = [
+        position for position in range(len(prompts))
+        if position != prompt_index
+        and not (
+            position < len(results) and isinstance(results[position], dict)
+            and results[position].get("ok") is True
+        )
+    ]
+    needed = min(sessions.ENROLLMENT_MIN_FACE_EVIDENCE_STEPS, len(prompts))
+    can_skip = len(evidence) + len(pending) >= needed
+    sessions.record_step_face_match(
+        session, prompt_index, attempt_number, None, None, "skipped",
+        detail=(
+            f"identity=insufficient_frames qualifying_frames={qualifying} "
+            f"min_frames={ENROLL_IDENTITY_MIN_FRAMES} rejected={rejected} "
+            f"face_evidence_steps={len(evidence)} step_passes_without_face="
+            f"{bool(can_skip and liveness_ok)}"
+        ),
+    )
+    step_ok = bool(can_skip and liveness_ok and not session["identity_inconsistent"])
+    sessions.record_prompt_result(
+        session, prompt, step_ok, reaction_ms, prompt_index,
+        attempt_number=attempt_number,
+    )
+    committed = False
+    if step_ok:
+        with _enrollment_stage("verify_prompt.enrollment_commit"):
+            committed = _commit_enrollment_face_encoding(session, phone, prompt_index)
+    if committed and sessions.all_prompt_results_passed(session):
+        detail = "Enrollment complete"
+    elif step_ok:
+        detail = "Enrollment prompt passed"
+    elif not liveness_ok:
+        detail = liveness_detail
+    elif not can_skip:
+        detail = IDENTITY_INSUFFICIENT_FRAMES_DETAIL
+    else:
+        detail = "Enrollment identity continuity failed"
+    return _finalize_response(step_ok, detail, session, prompt_index, phone, extra={
+        "face_match": None,
+        "identity": "insufficient_frames",
+        "liveness_ok": liveness_ok,
+    })
 
 
 def _do_verify_prompt(
@@ -2501,10 +2697,12 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
     candidates = session.get("candidate_encodings")
     if not isinstance(candidates, list) or len(candidates) != len(prompts):
         return False
+    evidence = [candidates[index] for index in successful_indexes
+                if candidates[index] is not None]
+    if len(evidence) < sessions.ENROLLMENT_MIN_FACE_EVIDENCE_STEPS:
+        return False          # too few steps whose face was checked
     try:
-        face_encoding = _mean_encoding(
-            [candidates[index] for index in successful_indexes]
-        )
+        face_encoding = _mean_encoding(evidence)
     except FaceEncodingError:
         logger.exception("Development partial enrollment has invalid face encodings.")
         return False
@@ -2560,6 +2758,7 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
     }
     if store_face_encoding:
         update_fields["face_encoding"] = face_encoding
+        update_fields["face_encoding_provenance"] = _new_template_provenance()
 
     try:
         with _enrollment_stage("enrollment_commit.partial_user_update"):
@@ -2581,6 +2780,39 @@ def _commit_development_partial_face_encoding(session, phone, prompt_index, cons
         )
         return False
     return True
+
+
+# Appearance baseline checks (appearance/, docs/CONTRACTS.md): at most this
+# many of a step's identity frames are kept in the session for extraction at
+# the final commit. Nothing is kept while no baseline check is registered.
+APPEARANCE_ENROLLMENT_FRAMES_PER_STEP = 3
+
+
+def _keep_appearance_samples(session, prompt_index, decoded_frames, landmark_frames,
+                             frame_times, positions):
+    """Keep a step's identity frames (frontal, single face) for the
+    appearance baseline checks; a retried step replaces its own."""
+    if not appearance.baseline_checks():
+        return
+    kept = [
+        {
+            "image_bgr": decoded_frames[p],
+            "landmarks": landmark_frames[p] if p < len(landmark_frames) else None,
+            "timestamp": float(frame_times[p]) / 1000.0 if p < len(frame_times) else 0.0,
+        }
+        for p in list(positions)[:APPEARANCE_ENROLLMENT_FRAMES_PER_STEP]
+        if p < len(decoded_frames)
+    ]
+    with session["behavioral_lock"]:
+        session.setdefault("appearance_samples", {})[prompt_index] = kept
+
+
+def _enrollment_appearance_features(session, now):
+    """{name: entry} for users.appearance_features, {} when there is nothing
+    to store (then the field is left as it is)."""
+    samples = session.get("appearance_samples") or {}
+    frames = [frame for index in sorted(samples) for frame in samples[index]]
+    return appearance.build_appearance_features(frames, captured_at=now)
 
 
 def _commit_enrollment_face_encoding(session, phone, prompt_index):
@@ -2702,6 +2934,10 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
             "verified_at": now if identity_status == "verified" else None,
         }
 
+        appearance_features = _enrollment_appearance_features(session, now)
+        appearance_fields = (
+            {"appearance_features": appearance_features} if appearance_features else {}
+        )
         if user is None:
             try:
                 with _enrollment_stage("enrollment_commit.user_insert"):
@@ -2710,12 +2946,14 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                         "name": None,
                         "member_id": session.get("participant_id") or _new_member_id(),
                         "face_encoding": face_encoding,
+                        "face_encoding_provenance": _new_template_provenance(now),
                         "behavioral_profile": behavioral_profile,
                         "identity_verification": identity_verification,
                         "enrollment_consent": {
                             "version": consent["version"],
                             "consented_at": consent["consented_at"],
                         },
+                        **appearance_fields,
                     })
             except PyMongoError as exc:
                 logger.exception(
@@ -2735,12 +2973,14 @@ def _commit_enrollment_face_encoding(session, phone, prompt_index):
                         update_filter,
                         {"$set": {
                             "face_encoding": face_encoding,
+                            "face_encoding_provenance": _new_template_provenance(now),
                             "behavioral_profile": behavioral_profile,
                             "identity_verification": identity_verification,
                             "enrollment_consent": {
                                 "version": consent["version"],
                                 "consented_at": consent["consented_at"],
                             },
+                            **appearance_fields,
                         }},
                     )
             except PyMongoError as exc:
@@ -2807,8 +3047,8 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     """Verify fresh caller frames against their enrolled face baseline, then
     issue a short-lived call_token for /call/monitor and /call/signal.
 
-    Gated FIRST on a 2-dot gaze-following check: gaze_session_id must name
-    a gaze session (created via /enroll/gaze-challenge?dot_count=2, then
+    Gated FIRST on a 3-dot gaze-following check: gaze_session_id must name
+    a gaze session (created via /enroll/gaze-challenge?dot_count=3, then
     fully revealed + verified via /enroll/gaze-reveal + /enroll/gaze-verify)
     that has already passed every dot. Join fails outright if that's
     missing/expired/incomplete/failed; face identity is then checked using
@@ -2990,7 +3230,10 @@ def _trust_evidence(call_session):
 
 
 def _record_liveness_outcome(call_session, passed):
-    outcomes = _trust_evidence(call_session).setdefault("liveness_outcomes", [])
+    evidence = _trust_evidence(call_session)
+    # A judged outcome replaces an earlier inconclusive one.
+    evidence["liveness_inconclusive"] = False
+    outcomes = evidence.setdefault("liveness_outcomes", [])
     outcomes.append(1.0 if passed else 0.0)
     del outcomes[:-32]
 
@@ -3079,7 +3322,77 @@ def _do_gaze_reveal(session_id, index, phone):
     return sessions.reveal_gaze(session_id, index)
 
 
-def _do_gaze_verify(session_id, index, frames, timestamps, phone):
+# Gaze capture timing (client Date.now() ms against server time.time() ms).
+# Client and server clocks differ by GAZE_CLOCK_SKEW_MS at most; the last
+# frame reaches the server within GAZE_MAX_UPLOAD_DELAY_MS of its capture;
+# one capture spans at most GAZE_MAX_CAPTURE_MS (the client's is ~2.5 s).
+GAZE_CLOCK_SKEW_MS = float(os.getenv("GAZE_CLOCK_SKEW_MS", "3000"))
+GAZE_MAX_UPLOAD_DELAY_MS = float(os.getenv("GAZE_MAX_UPLOAD_DELAY_MS", "15000"))
+GAZE_MAX_CAPTURE_MS = float(os.getenv("GAZE_MAX_CAPTURE_MS", "10000"))
+GAZE_TIMING_REJECTED = "invalid_timing"
+
+
+def gaze_timing_rejection(timestamps, target_shown_at, revealed_at_ms, now_ms,
+                          frame_count, skew_ms=None):
+    """None when a gaze capture's timing is plausible, else the reason.
+
+    The target must have appeared after the server revealed it and not in
+    the future; frame timestamps must be one per frame, strictly
+    increasing, straddle target_shown_at, start after the reveal, and end
+    recently (consistent with the upload time). Each comparison between the
+    client and server clocks allows skew_ms (GAZE_CLOCK_SKEW_MS)."""
+    skew = GAZE_CLOCK_SKEW_MS if skew_ms is None else skew_ms
+    timestamps = list(timestamps or ())
+    if target_shown_at is None:
+        return "missing_target_shown_at"
+    if not timestamps or len(timestamps) != frame_count:
+        return "missing_frame_timestamps"
+    if any(later <= earlier for earlier, later in zip(timestamps, timestamps[1:])):
+        return "non_monotonic_frame_timestamps"
+    if not timestamps[0] <= target_shown_at <= timestamps[-1]:
+        return "target_shown_outside_capture"
+    if revealed_at_ms is None:
+        return "target_never_revealed"
+    if target_shown_at < revealed_at_ms - skew:
+        return "target_shown_before_reveal"
+    if timestamps[0] < revealed_at_ms - skew:
+        return "capture_started_before_reveal"
+    if target_shown_at > now_ms + skew or timestamps[-1] > now_ms + skew:
+        return "timestamp_in_future"
+    if now_ms - timestamps[-1] > GAZE_MAX_UPLOAD_DELAY_MS + skew:
+        return "stale_upload"
+    if timestamps[-1] - timestamps[0] > GAZE_MAX_CAPTURE_MS:
+        return "capture_too_long"
+    return None
+
+
+def _log_gaze_timing(session_id, index, attempt, reason, timestamps, target_shown_at,
+                     revealed_at_ms, now_ms):
+    """One GAZE_TIMING line per evaluated verify: the clock offsets behind
+    the decision, so GAZE_CLOCK_SKEW_MS can be tuned from real logs."""
+    timestamps = list(timestamps or ())
+
+    def offset(later, earlier):
+        if later is None or earlier is None:
+            return "N/A"
+        return f"{later - earlier:.0f}"
+
+    sessions.GAZE_LOGGER.info(
+        "GAZE_TIMING session=%s index=%d attempt=%s result=%s reason=%s frames=%d "
+        "shown_after_reveal_ms=%s capture_start_after_reveal_ms=%s "
+        "upload_lag_ms=%s capture_ms=%s skew_ms=%.0f calibration=%s",
+        sessions.gaze_session_tag(session_id), index, attempt,
+        "REJECTED" if reason else "OK", reason or "-", len(timestamps),
+        offset(target_shown_at, revealed_at_ms),
+        offset(timestamps[0] if timestamps else None, revealed_at_ms),
+        offset(now_ms, timestamps[-1] if timestamps else None),
+        offset(timestamps[-1] if timestamps else None, timestamps[0] if timestamps else None),
+        GAZE_CLOCK_SKEW_MS,
+        sessions.gaze_log_calibration(sessions.SESSIONS.get(session_id)),
+    )
+
+
+def _do_gaze_verify(session_id, index, frames, timestamps, phone, target_shown_at=None):
     """Runs `def` (threadpool) — decodes frames and runs the real gaze CV
     (cv_engine.estimate_gaze / check_gaze_at_target), never `async def`."""
     debug = _debug_metrics_enabled()
@@ -3115,11 +3428,13 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
                   f"target=? result=FAIL(invalid_index)")
         return {"ok": False, "detail": "invalid_index"}
 
+    calibration = sessions.is_gaze_calibration(session)
     expected_index = next(
         (
             position
             for position, result in enumerate(session["gaze_results"])
-            if result is not True
+            # A calibration run moves on after every dot, passed or not.
+            if (result is None if calibration else result is not True)
         ),
         None,
     )
@@ -3149,6 +3464,24 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
                   f"target=({target_x:.4f},{target_y:.4f}) result=FAIL(no_frames)")
         return _finish_gaze_attempt(
             session_id, session, index, attempt, False, "No frames received", 0,
+            target=(target_x, target_y),
+        )
+
+    # Timing before any CV: a capture without a plausible target time, or
+    # one that doesn't fit the server's reveal and the upload, is a failed
+    # attempt (the reason is logged; the client sees invalid_timing).
+    now_ms = time.time() * 1000
+    revealed_at_ms = (session.get("gaze_revealed_at") or [None] * (index + 1))[index]
+    timing_reason = gaze_timing_rejection(
+        timestamps, target_shown_at, revealed_at_ms, now_ms, len(frames),
+    )
+    _log_gaze_timing(session_id, index, attempt, timing_reason, timestamps,
+                     target_shown_at, revealed_at_ms, now_ms)
+    if timing_reason is not None:
+        return _finish_gaze_attempt(
+            session_id, session, index, attempt, False, GAZE_TIMING_REJECTED,
+            len(frames), target=(target_x, target_y),
+            gaze_detail={"reason": timing_reason},
         )
 
     landmarks_sequence = []
@@ -3161,7 +3494,7 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         if frame is None:
             return _finish_gaze_attempt(
                 session_id, session, index, attempt, False, "invalid_frame",
-                len(frames),
+                len(frames), target=(target_x, target_y),
             )
         decoded_frames.append(frame)
 
@@ -3174,42 +3507,69 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
             if face_count == 1 else None
         )
         frontal.append(cv_engine.is_identity_frontal(landmarks))
-        if landmarks is not None:
-            landmarks_sequence.append(landmarks)
+        # One entry per frame (None without a face), aligned with timestamps.
+        landmarks_sequence.append(landmarks)
 
         if debug:
             h, w = frame.shape[:2]
             if landmarks is None:
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) landmarks=None")
             else:
-                gx, gy = cv_engine.estimate_gaze(landmarks)
-                closed = cv_engine.is_closed_eye_gaze(landmarks, (gx, gy))
+                aspect = w / h
+                gx, gy = cv_engine.estimate_gaze(landmarks, aspect)
+                closed = cv_engine.is_closed_eye_gaze(landmarks, (gx, gy), aspect)
                 lid = (
                     cv_engine.eye_lid_gap(landmarks)
                     if len(landmarks) >= 478 else float("nan")
                 )
+                ratio = cv_engine.eye_openness(landmarks, aspect)
+                ratio = float("nan") if ratio is None else ratio
                 pose = cv_engine.head_pose_proxies(landmarks) or (float("nan"),) * 2
                 print(f"GAZE[{index}] frame={i} decoded=True dims=({h}x{w}) "
                       f"landmarks={len(landmarks)} gaze=({gx:.4f},{gy:.4f}) "
-                      f"lid_gap={lid:.4f} closed_eye={closed} "
+                      f"lid_gap={lid:.4f} eye_openness={ratio:.4f} closed_eye={closed} "
                       f"yaw={pose[0]:.3f} pitch={pose[1]:.3f}")
     decoded_count = len(decoded_frames)
+    height, width = decoded_frames[0].shape[:2]
 
-    gaze_detail = cv_engine.gaze_check_detail(landmarks_sequence, target_x, target_y)
+    # The capture is timed (checked above): judged against the frames from
+    # before the target appeared (the client's fixation dot).
+    gaze_detail = cv_engine.gaze_check_detail(
+        landmarks_sequence, target_x, target_y,
+        timestamps=list(timestamps),
+        target_shown_at=target_shown_at,
+        frame_aspect=width / height,
+    )
     gaze_passed = gaze_detail["passed"]
 
     if debug:
-        _log_gaze_debug_metrics(index, len(frames), decoded_count, landmarks_sequence,
-                                 target_x, target_y, gaze_detail)
+        _log_gaze_debug_metrics(
+            index, len(frames), decoded_count,
+            [lm for lm in landmarks_sequence if lm is not None],
+            target_x, target_y, gaze_detail,
+        )
 
-    check = _gaze_step_face_check(
-        session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
+    check = (
+        {"status": "not_applicable", "samples": [], "frames": len(decoded_frames)}
+        if calibration
+        else _gaze_step_face_check(
+            session, decoded_frames, face_counts, face_boxes, phone, frontal=frontal,
+        )
     )
 
     # Enforced in every mode: LIVENESS_TEST_MODE only relaxes action-prompt
     # thresholds, never face matching. The MediaPipe face rules decide this
     # attempt now; the dlib identity check finishes in the background.
-    if check["status"] in ("pending", "not_applicable"):
+    counted = True
+    if check["status"] in ("pending", "not_applicable") and gaze_detail.get("counted") is False:
+        # The face was turned too far to judge the eyes: not a failed
+        # attempt. The sequence goes on, the same dot is shown again with a
+        # new target and the user is asked to face the camera (the identity
+        # check below still runs).
+        counted = False
+        passed = False
+        detail = "face_the_camera"
+    elif check["status"] in ("pending", "not_applicable"):
         passed = gaze_passed
         detail = "Gaze tracked to target" if passed else "Gaze did not track to target"
     else:
@@ -3220,6 +3580,8 @@ def _do_gaze_verify(session_id, index, frames, timestamps, phone):
         session_id, session, index, attempt, passed, detail, len(frames),
         gaze_detail=gaze_detail,
         identity=check,
+        target=(target_x, target_y),
+        counted=counted,
     )
     if check["samples"]:
         # Every attempt's samples are identity-checked, passed or not, so a
@@ -3249,31 +3611,72 @@ GAZE_IDENTITY_WAIT_SECONDS = 60.0
 MEDIAPIPE_BOX_ENCODER_SINCE = datetime(2026, 11, 29, 9, 25, 30, tzinfo=timezone.utc)
 
 
+def _new_template_provenance(recorded_at=None):
+    """The face_encoding_provenance stored with a new face template."""
+    return {
+        **FACE_TEMPLATE_PROVENANCE,
+        "recorded_at": recorded_at or datetime.now(timezone.utc),
+    }
+
+
+def _stored_template_marker(user):
+    """The user's face_encoding_provenance if it is a well-formed marker."""
+    marker = user.get("face_encoding_provenance")
+    if (
+        isinstance(marker, dict)
+        and type(marker.get("version")) is int
+        and isinstance(marker.get("encoder"), str)
+        and isinstance(marker.get("box_source"), str)
+    ):
+        return marker
+    return None
+
+
 def _template_provenance(user):
-    """Which encoder most likely wrote the stored face template, for logs:
-    "predates_mediapipe_box" (fully verified before e6029c1),
-    "mediapipe_box" (verified after it), or "unknown" (no verification date,
-    e.g. a development partial enrollment)."""
+    """How the stored face template was made, for logs.
+
+    A template with a face_encoding_provenance marker (enrolled since the
+    marker was added) is described by it: "mediapipe_box" for the current
+    MediaPipe-box dlib encoder, else the marker's box_source. Older
+    templates keep the date inference: "predates_mediapipe_box" (fully
+    verified before e6029c1), "mediapipe_box" (verified after it), or
+    "unknown" (no verification date, e.g. a development partial
+    enrollment). "source" says which of the two it was."""
     if not isinstance(user, dict):
-        return {"encoder": "unknown", "verified_at": None}
+        return {"encoder": "unknown", "verified_at": None, "source": "inferred"}
     identity = user.get("identity_verification")
     verified_at = identity.get("verified_at") if isinstance(identity, dict) else None
-    if not isinstance(verified_at, datetime):
-        return {"encoder": "unknown", "verified_at": None}
-    if verified_at.tzinfo is None:
+    if isinstance(verified_at, datetime) and verified_at.tzinfo is None:
         verified_at = verified_at.replace(tzinfo=timezone.utc)  # pymongo: naive UTC
+    marker = _stored_template_marker(user)
+    if marker is not None:
+        encoder = (
+            "mediapipe_box"
+            if marker["encoder"] == FACE_TEMPLATE_PROVENANCE["encoder"]
+            and marker["box_source"] == FACE_TEMPLATE_PROVENANCE["box_source"]
+            else marker["box_source"]
+        )
+        return {
+            "encoder": encoder,
+            "verified_at": verified_at if isinstance(verified_at, datetime) else None,
+            "source": "marker",
+            "marker_version": marker["version"],
+        }
+    if not isinstance(verified_at, datetime):
+        return {"encoder": "unknown", "verified_at": None, "source": "inferred"}
     encoder = (
         "predates_mediapipe_box" if verified_at < MEDIAPIPE_BOX_ENCODER_SINCE
         else "mediapipe_box"
     )
-    return {"encoder": encoder, "verified_at": verified_at}
+    return {"encoder": encoder, "verified_at": verified_at, "source": "inferred"}
 
 
 def _log_template_provenance(provenance):
     verified_at = provenance.get("verified_at")
     return (
         f"template_encoder={provenance.get('encoder', 'unknown')} "
-        f"template_verified_at={verified_at.isoformat() if verified_at else '-'}"
+        f"template_verified_at={verified_at.isoformat() if verified_at else '-'} "
+        f"template_provenance={provenance.get('source', 'inferred')}"
     )
 
 
@@ -3281,8 +3684,213 @@ JOIN_REPORTED_DEAD_REASONS = frozenset({
     "face_mismatch", "face_inconsistent_across_steps", "gaze_identity_unverified",
 })
 
-# Enrollment steps sample dlib like the gaze check.
+# Enrollment steps encode this many evenly spaced identity-quality frames.
 ENROLLMENT_IDENTITY_SAMPLE_FRAMES = 3
+
+# Identity-quality frames for enrollment (steps and heartbeat samples). dlib
+# encodings of turned, moving, eyes-closed or mouth-open frames drift far from
+# the same person's frontal template (live session 7577519e: 0.68-0.82 during
+# nod/turn prompts, 0.15-0.19 for the same face in the gaze check a minute
+# later). A measure that can't be computed (partial landmarks) excludes nothing.
+# - |yaw proxy| at most ENROLL_IDENTITY_MAX_ABS_YAW (turn prompts pass at 0.08,
+#   neutral frames read up to ~0.09 live);
+# - pitch proxy within ENROLL_IDENTITY_MAX_PITCH_DEVIATION of the step's median
+#   (the proxy is not centred on 0: neutral reads 0.10-0.19);
+# - face-box centre moved at most ENROLL_IDENTITY_MAX_MOTION box widths to
+#   either neighbouring frame;
+# - eyes open (cv_engine.eye_openness >= GAZE_CLOSED_EYE_RATIO);
+# - lips at most ENROLL_IDENTITY_MAX_MOUTH_OPENING apart (normalized y; the
+#   nod_open_mouth prompt counts 0.025 as open).
+ENROLL_IDENTITY_MAX_ABS_YAW = float(os.getenv("ENROLL_IDENTITY_MAX_ABS_YAW", "0.12"))
+ENROLL_IDENTITY_MAX_PITCH_DEVIATION = float(
+    os.getenv("ENROLL_IDENTITY_MAX_PITCH_DEVIATION", "0.10")
+)
+ENROLL_IDENTITY_MAX_MOTION = float(os.getenv("ENROLL_IDENTITY_MAX_MOTION", "0.03"))
+ENROLL_IDENTITY_MAX_MOUTH_OPENING = float(
+    os.getenv("ENROLL_IDENTITY_MAX_MOUTH_OPENING", "0.025")
+)
+# A step with fewer identity-quality frames than this skips its face check
+# (identity=insufficient_frames) instead of counting a mismatch.
+ENROLL_IDENTITY_MIN_FRAMES = 2
+
+
+def _identity_frame_quality(landmark_frames, face_boxes, frame_aspect):
+    """One dict per frame: ok, yaw, pitch, motion, eye_openness,
+    mouth_opening and why (the first failed criterion, or None)."""
+    poses = [cv_engine.head_pose_proxies(lm) if lm else None for lm in landmark_frames]
+    pitches = [
+        pose[1] for pose, box in zip(poses, face_boxes)
+        if pose is not None and box is not None
+    ]
+    neutral_pitch = sessions._median(pitches) if len(pitches) > 1 else None
+    centres = [
+        None if box is None
+        else ((box[1] + box[3]) / 2.0, (box[0] + box[2]) / 2.0, max(1, box[1] - box[3]))
+        for box in face_boxes
+    ]
+    out = []
+    for position, (landmarks, box) in enumerate(zip(landmark_frames, face_boxes)):
+        quality = {"ok": False, "yaw": None, "pitch": None, "motion": None,
+                   "eye_openness": None, "mouth_opening": None, "why": None}
+        out.append(quality)
+        if landmarks is None or box is None:
+            quality["why"] = "no_single_face"
+            continue
+        if poses[position] is not None:
+            quality["yaw"], quality["pitch"] = poses[position]
+        x, y, width = centres[position]
+        shifts = [
+            math.hypot(centres[n][0] - x, centres[n][1] - y) / width
+            for n in (position - 1, position + 1)
+            if 0 <= n < len(centres) and centres[n] is not None
+        ]
+        quality["motion"] = max(shifts) if shifts else None
+        quality["eye_openness"] = cv_engine.eye_openness(landmarks, frame_aspect)
+        try:
+            quality["mouth_opening"] = float(getMouthOpening(landmarks))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            quality["mouth_opening"] = None
+        reasons = []
+        if quality["yaw"] is not None and abs(quality["yaw"]) > ENROLL_IDENTITY_MAX_ABS_YAW:
+            reasons.append("turned")
+        if quality["pitch"] is not None and (
+            abs(quality["pitch"] - neutral_pitch) > ENROLL_IDENTITY_MAX_PITCH_DEVIATION
+            if neutral_pitch is not None
+            else abs(quality["pitch"]) > cv_engine.IDENTITY_MAX_ABS_PITCH
+        ):
+            reasons.append("pitched")
+        if quality["motion"] is not None and quality["motion"] > ENROLL_IDENTITY_MAX_MOTION:
+            reasons.append("moving")
+        if (
+            quality["eye_openness"] is not None
+            and quality["eye_openness"] < cv_engine.GAZE_CLOSED_EYE_RATIO
+        ):
+            reasons.append("eyes_closed")
+        if (
+            quality["mouth_opening"] is not None
+            and quality["mouth_opening"] > ENROLL_IDENTITY_MAX_MOUTH_OPENING
+        ):
+            reasons.append("mouth_open")
+        quality["ok"] = not reasons
+        quality["why"] = reasons[0] if reasons else None
+    return out
+
+
+def _enrollment_identity_positions(quality, face_boxes, breaks=()):
+    """(positions, jump_count): ENROLLMENT_IDENTITY_SAMPLE_FRAMES evenly
+    spaced identity-quality frames, plus, for every face-box jump and excused
+    face loss without a chosen frame on one side, the nearest identity-quality
+    frame on that side (a still, frontal frame, never a mid-motion one), so
+    the same face is still checked before and after it."""
+    usable = [position for position, item in enumerate(quality) if item["ok"]]
+    cap = IDENTITY_MAX_SAMPLES_PER_STEP
+    chosen = [
+        usable[i] for i in _evenly_spaced(len(usable), min(ENROLLMENT_IDENTITY_SAMPLE_FRAMES, cap))
+    ]
+    jumps = cv_engine.face_box_jumps(face_boxes)
+    for before, after in [*jumps, *breaks]:
+        if not any(p <= before for p in chosen):
+            side = max((p for p in usable if p <= before), default=None)
+            if side is not None and len(chosen) < cap:
+                chosen.append(side)
+        if not any(p >= after for p in chosen):
+            side = min((p for p in usable if p >= after), default=None)
+            if side is not None and len(chosen) < cap:
+                chosen.append(side)
+    return sorted(set(chosen)), len(jumps)
+
+
+def _step_identity_distances(encoded, stored, references, brackets=()):
+    """Per-sample and step distances for one enrollment step.
+
+    encoded: [(position, encoding)]. Each sample is compared with
+    - the stored template (re-enrollment),
+    - the session's references (heartbeat samples, other steps): the median
+      of its distances to them,
+    - with neither, the element-wise median of this step's samples (a robust
+      centre: one odd sample does not move it).
+    The step is judged by the MEDIAN over its samples of each comparison, so
+    one blurred frame no longer fails it. Separately, for every face-box jump
+    or excused face loss (before, after) with samples on both sides, the
+    median distance between the samples before and after it must also pass:
+    the same face on both sides (a swap hidden in the movement).
+    Returns (step_distance, per_sample [(position, distance)], parts, inliers)
+    where parts holds the medians ("template", "references", "self",
+    "continuity"; None when not computed), step_distance is the largest of
+    them, and inliers are the encodings whose own distance passed."""
+    vectors = [np.asarray(encoding, dtype=float) for _position, encoding in encoded]
+    centre = np.median(np.stack(vectors), axis=0) if vectors else None
+    rows = []
+    for (position, encoding), vector in zip(encoded, vectors):
+        t = sessions.l2_distance(stored, encoding) if stored is not None else None
+        r = (
+            sessions._median([sessions.l2_distance(ref, encoding) for ref in references])
+            if references else None
+        )
+        c = (
+            float(np.linalg.norm(vector - centre))
+            if stored is None and not references else None
+        )
+        rows.append((position, encoding, t, r, c))
+
+    def median_of(index):
+        values = [row[index] for row in rows if row[index] is not None]
+        return sessions._median(values) if values else None
+
+    continuity = []
+    for before, after in brackets:
+        left = [row[1] for row in rows if row[0] <= before]
+        right = [row[1] for row in rows if row[0] >= after]
+        if left and right:
+            continuity.append(sessions._median([
+                sessions.l2_distance(a, b) for a in left for b in right
+            ]))
+    parts = {
+        "template": median_of(2),
+        "references": median_of(3),
+        "self": median_of(4),
+        "continuity": max(continuity) if continuity else None,
+    }
+    per_sample = [
+        (row[0], max([v for v in row[2:] if v is not None], default=None)) for row in rows
+    ]
+    inliers = [
+        row[1] for row, (_position, distance) in zip(rows, per_sample)
+        if distance is None or distance < sessions.IDENTITY_MAX_DISTANCE
+    ]
+    present = [value for value in parts.values() if value is not None]
+    return (max(present) if present else None), per_sample, parts, inliers
+
+
+def _identity_log_detail(per_sample, quality, parts, qualifying, rejected):
+    """samples=pos:distance/yaw/pitch/motion,... worst_sample=pos and the
+    medians behind the decision, for the ENROLL_FACE_MATCH line."""
+    def number(value, digits=3):
+        return "N/A" if value is None else f"{value:.{digits}f}"
+
+    samples = ",".join(
+        f"{position}:{number(distance, 4)}/y{number(quality[position]['yaw'])}"
+        f"/p{number(quality[position]['pitch'])}/m{number(quality[position]['motion'])}"
+        for position, distance in per_sample
+    )
+    scored = [(distance, position) for position, distance in per_sample if distance is not None]
+    worst = max(scored)[1] if scored else "-"
+    return (
+        f"identity=checked qualifying_frames={qualifying} rejected={rejected} "
+        f"template_median={number(parts['template'], 4)} "
+        f"reference_median={number(parts['references'], 4)} "
+        f"self_median={number(parts['self'], 4)} "
+        f"continuity_median={number(parts['continuity'], 4)} "
+        f"samples={samples or '-'} worst_sample={worst}"
+    )
+
+
+def _rejected_summary(quality):
+    counts = {}
+    for item in quality:
+        if not item["ok"]:
+            counts[item["why"]] = counts.get(item["why"], 0) + 1
+    return ",".join(f"{why}:{count}" for why, count in sorted(counts.items())) or "-"
 ENROLLMENT_MIN_SINGLE_FACE_FRACTION = 0.8
 
 # One worker runs ALL dlib work (gaze/join identity, enrollment step
@@ -3465,9 +4073,12 @@ def _start_gaze_identity_job(session_id, session, index, attempt, passed, check)
 
 def _run_gaze_identity_job(session_id, session, index, attempt, passed,
                            enrolled, samples, face_jumps, template=None):
+    """`attempt` is the sequence the step belonged to."""
     started = time.perf_counter()
     try:
-        outcome = _gaze_identity_outcome(session, index, passed, enrolled, samples)
+        outcome = _gaze_identity_outcome(
+            session, index, passed, enrolled, samples, sequence=attempt,
+        )
     except Exception:
         logger.exception(
             "Gaze identity check failed session=%s index=%d.",
@@ -3476,13 +4087,13 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
         sessions.kill_gaze_session(session, "gaze_identity_unverified")
         outcome = {"status": "identity_check_error"}
     sessions.GAZE_LOGGER.info(
-        "GAZE_IDENTITY session=%s index=%d attempt=%s/%s attempt_passed=%s "
+        "GAZE_IDENTITY session=%s index=%d sequence=%s/%s attempt_passed=%s "
         "status=%s sampled=%d face_jumps=%d max_enrolled_distance=%s "
         "max_step_distance=%s threshold=%.2f %s duration_ms=%.0f dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt,
-        sessions.gaze_attempt_limit(session) or "unlimited",
+        sessions.gaze_sequence_limit(session) or "unlimited",
         passed,
         outcome["status"],
         len(samples),
@@ -3497,7 +4108,7 @@ def _run_gaze_identity_job(session_id, session, index, attempt, passed,
     return outcome
 
 
-def _gaze_identity_outcome(session, index, passed, enrolled, samples):
+def _gaze_identity_outcome(session, index, passed, enrolled, samples, sequence=None):
     """dlib on the sampled frames at their MediaPipe boxes (no detector).
 
     A sampled face beyond JOIN_FACE_MATCH_THRESHOLD of the enrolled one, or
@@ -3534,6 +4145,7 @@ def _gaze_identity_outcome(session, index, passed, enrolled, samples):
 
     consistent, worst = sessions.store_gaze_step_encoding(
         session, index, _mean_encoding(encodings), JOIN_FACE_MATCH_THRESHOLD, passed,
+        sequence=sequence,
     )
     outcome["max_step_distance"] = worst
     if not consistent:
@@ -3551,75 +4163,138 @@ def _await_gaze_identity(session, timeout=GAZE_IDENTITY_WAIT_SECONDS):
     return not pending
 
 
-def _gaze_verify_response(session, index, passed, detail):
-    attempts = session.get("gaze_attempts") or []
-    used = attempts[index] if 0 <= index < len(attempts) else 0
+def _gaze_verify_response(session, index, passed, detail, sequence=None,
+                          sequence_failed=False):
+    """The verify answer. `sequence` is the sequence this attempt belonged
+    to; sequences_remaining counts the one the client continues with (the
+    fresh one after a failure). next_index is the dot to reveal next: 0
+    after a failed sequence, the same dot after an uncounted try or a
+    refusal, the next dot after a pass."""
     dead_reason = sessions.gaze_session_dead_reason(session)
     response = {
         "ok": passed,
         "detail": detail,
-        "attempt": used,
+        **sessions.gaze_sequence_fields(session),
+        "sequence_failed": bool(sequence_failed),
         "session_dead": dead_reason is not None,
         "dead_reason": dead_reason,
     }
-    attempt_limit = sessions.gaze_attempt_limit(session)
-    if attempt_limit is not None:
-        response["max_attempts"] = attempt_limit
-        response["attempts_remaining"] = (
-            0 if dead_reason else max(0, attempt_limit - used)
-        )
+    if sequence is not None:
+        response["sequence"] = sequence
+    if dead_reason is None:
+        response["next_index"] = 0 if sequence_failed else index + 1 if passed else index
     return response
 
 
 def _finish_gaze_attempt(session_id, session, index, attempt, passed, detail,
                          frame_count, gaze_detail=None, identity=None,
-                         step_encoding=None):
-    sessions.record_gaze_result(session, index, passed, step_encoding=step_encoding)
+                         step_encoding=None, target=None, counted=True):
+    """Record one judged attempt. `attempt` is its sequence number. A counted
+    failure ends the sequence (a fresh one starts at dot 0, or the session
+    dies when it was the last); an uncounted one leaves the sequence going."""
+    reason = (gaze_detail or {}).get("reason") or detail
+    sequence_failed = (
+        not passed and counted and not sessions.is_gaze_calibration(session)
+    )
+    tries = session.get("gaze_dot_tries") or []
+    dot_try = tries[index] if 0 <= index < len(tries) else None  # before any reset
+    sessions.record_gaze_result(
+        session, index, passed, step_encoding=step_encoding, counted=counted,
+        reason=str(reason).replace(" ", "_"),
+    )
     _log_gaze_attempt(
         session_id, session, index, attempt, passed, detail, frame_count,
-        gaze_detail=gaze_detail, identity=identity,
+        gaze_detail=gaze_detail, identity=identity, target=target,
+        counted=counted, sequence_failed=sequence_failed, dot_try=dot_try,
     )
-    return _gaze_verify_response(session, index, passed, detail)
+    return _gaze_verify_response(
+        session, index, passed, detail, sequence=attempt,
+        sequence_failed=sequence_failed,
+    )
 
 
 def _log_number(value):
     return f"{value:.4f}" if isinstance(value, (int, float)) and math.isfinite(value) else "N/A"
 
 
+def _log_target(target):
+    if not target or len(target) != 2:
+        return "N/A"
+    return "({:.1f},{:.1f})".format(*target)
+
+
 def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
-                      frame_count, gaze_detail=None, identity=None):
+                      frame_count, gaze_detail=None, identity=None, target=None,
+                      counted=True, sequence_failed=False, dot_try=None):
     """One line per gaze-verify call, always on (not DEBUG_METRICS-gated).
+
+    sequence= is the sequence this attempt belonged to (out of the
+    session's limit) and dot_try= how often this dot was revealed in it.
+    sequence_result= is FAILED_RESTARTED / FAILED_EXHAUSTED when this
+    attempt ended its sequence, CONTINUES otherwise; next_sequence= is the
+    session's sequence afterwards.
 
     dx/dy are cv_engine.gaze_check_detail()'s peak baseline-relative
     displacement, the same numbers the GAZE[i] debug line prints, so
-    scripts/gaze_dx_distribution.py can read either format.
+    scripts/gaze_dx_distribution.py can read either format. dy_signed,
+    dy_peak_up/down, the target, the frame counts and the reaction latency
+    feed scripts/analyze_gaze_vertical.py. frames is what the client sent;
+    baseline_frame_count / target_frame_count are the open-eye, non-outlier
+    frames actually judged in each phase.
     """
     gaze_detail = gaze_detail or {}
     identity = identity or {}
-    attempt_limit = sessions.gaze_attempt_limit(session)
-    attempt_label = (
-        f"{attempt}/{attempt_limit}" if attempt_limit is not None
-        else f"{attempt}/unlimited"
-    )
+    target = target or gaze_detail.get("target")
+    sequence_limit = sessions.gaze_sequence_limit(session)
+    attempt_label = f"{attempt}/{sequence_limit or 'unlimited'}"
+    if not sequence_failed:
+        sequence_outcome = "CONTINUES"
+    elif sessions.gaze_session_dead_reason(session) == "attempts_exhausted":
+        sequence_outcome = "FAILED_EXHAUSTED"
+    elif sessions.gaze_session_dead_reason(session):
+        sequence_outcome = "FAILED_DEAD"
+    else:
+        sequence_outcome = "FAILED_RESTARTED"
     sessions.GAZE_LOGGER.info(
-        "GAZE_ATTEMPT session=%s index=%d attempt=%s result=%s detail=%s "
-        "gaze_passed=%s gaze_reason=%s dx=%s dy=%s x_required=%s y_required=%s "
-        "frames=%d single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
-        "test_mode=%s x_min=%s y_min=%s y_opposite_max=%s off_axis_max=%s "
+        "GAZE_ATTEMPT session=%s index=%d sequence=%s dot_try=%s result=%s detail=%s "
+        "target=%s gaze_passed=%s gaze_reason=%s dx=%s dy=%s dy_signed=%s "
+        "dy_peak_up=%s dy_peak_down=%s x_required=%s y_required=%s "
+        "reaction_ms=%s reaction_axis=%s min_reaction_ms=%s max_reaction_ms=%s "
+        "frames=%d baseline_frame_count=%s target_frame_count=%s "
+        "single_face_frames=%s sampled=%s face_jumps=%s identity=%s "
+        "test_mode=%s x_min=%s y_min=%s off_axis_max=%s "
         "axis_eps=%s baseline_frames=%s min_frames=%s closed_eye_frames=%s "
-        "outlier_frames=%s baseline=%s dead_reason=%s",
+        "eye_openness_min=%s eye_openness_median=%s eye_openness_max=%s "
+        "closed_eye_ratio=%s outlier_frames=%s baseline=%s baseline_source=%s vertical_mode=%s "
+        "median_abs_yaw=%s counted=%s sequence_result=%s next_sequence=%s "
+        "calibration=%s dead_reason=%s",
         sessions.gaze_session_tag(session_id),
         index,
         attempt_label if attempt is not None else "-",
+        dot_try if attempt is not None and dot_try is not None else "-",
         "PASS" if passed else "FAIL",
         str(detail).replace(" ", "_"),
+        _log_target(target),
         gaze_detail.get("passed", "N/A"),
         gaze_detail.get("reason", "N/A"),
         _log_number(gaze_detail.get("dx")),
         _log_number(gaze_detail.get("dy")),
+        _log_number(gaze_detail.get("dy_signed")),
+        _log_number(gaze_detail.get("dy_peak_up")),
+        _log_number(gaze_detail.get("dy_peak_down")),
         gaze_detail.get("x_required", "N/A"),
         gaze_detail.get("y_required", "N/A"),
+        (
+            f"{gaze_detail['reaction_ms']:.0f}"
+            if isinstance(gaze_detail.get("reaction_ms"), (int, float))
+            and math.isfinite(gaze_detail["reaction_ms"]) else "N/A"
+        ),
+        gaze_detail.get("reaction_axis") or "N/A",
+        f"{gaze_detail.get('min_reaction_ms', cv_engine.GAZE_MIN_REACTION_MS):.0f}",
+        f"{gaze_detail.get('max_reaction_ms', cv_engine.GAZE_MAX_REACTION_MS):.0f}",
         frame_count,
+        gaze_detail.get("baseline_frame_count") if gaze_detail.get("baseline_frame_count") is not None else "N/A",
+        gaze_detail.get("target_frame_count") if gaze_detail.get("target_frame_count") is not None else "N/A",
         identity.get("single_face_frames", "N/A"),
         identity.get("sampled", "N/A"),
         identity.get("face_jumps", "N/A"),
@@ -3632,9 +4307,6 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
             "y_threshold", cv_engine.GAZE_MOVEMENT_MIN_Y,
         )),
         _log_number(gaze_detail.get(
-            "opposite_y_threshold", cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y,
-        )),
-        _log_number(gaze_detail.get(
             "off_axis_tolerance", cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
         )),
         _log_number(gaze_detail.get(
@@ -3643,11 +4315,22 @@ def _log_gaze_attempt(session_id, session, index, attempt, passed, detail,
         gaze_detail.get("baseline_frames", cv_engine.GAZE_BASELINE_FRAMES),
         gaze_detail.get("minimum_frames", cv_engine.MIN_FRAMES_FOR_GAZE_CHECK),
         gaze_detail.get("closed_eye_frames", "N/A"),
+        _log_number(gaze_detail.get("eye_openness_min")),
+        _log_number(gaze_detail.get("eye_openness_median")),
+        _log_number(gaze_detail.get("eye_openness_max")),
+        _log_number(gaze_detail.get("closed_eye_ratio", cv_engine.GAZE_CLOSED_EYE_RATIO)),
         gaze_detail.get("outlier_frames", "N/A"),
         (
             "({:.4f},{:.4f})".format(*gaze_detail["baseline"])
             if gaze_detail.get("baseline") else "N/A"
         ),
+        gaze_detail.get("baseline_source", "N/A"),
+        gaze_detail.get("vertical_mode", cv_engine.GAZE_VERTICAL_MODE),
+        _log_number(gaze_detail.get("median_abs_yaw")),
+        counted,
+        sequence_outcome,
+        sessions.gaze_sequence_label(session),
+        sessions.gaze_log_calibration(session),
         sessions.gaze_session_dead_reason(session) or "-",
     )
 
@@ -3864,6 +4547,44 @@ def enroll_gaze_challenge(
     return gaze_challenge
 
 
+def gaze_calibration_available():
+    """The calibration run exists only in development with vertical gaze in
+    shadow mode (straight up/down pass unjudged there)."""
+    return (
+        APP_ENV == "development"
+        and os.getenv("APP_ENV", "production").strip().lower() == "development"
+        and cv_engine.GAZE_VERTICAL_MODE == "shadow"
+    )
+
+
+@app.get("/enroll/gaze-calibration")
+def enroll_gaze_calibration(payload: dict = Depends(require_auth)):
+    """Development only: a 32-dot calibration run (8 each of straight up,
+    down, left and right, shuffled), revealed and verified with the normal
+    /enroll/gaze-reveal and /enroll/gaze-verify. Every dot is shown once,
+    passed or not, logged like a normal attempt with calibration=true, and
+    the session can never be used to join a call."""
+    if not gaze_calibration_available():
+        raise HTTPException(status_code=404, detail="calibration_unavailable")
+    session_id, session = sessions.create_gaze_session(
+        phone=payload["phone"],
+        calibration_targets=sessions.gaze_calibration_targets(),
+    )
+    counts = {}
+    for target in session["calibration_targets"]:
+        counts[target] = counts.get(target, 0) + 1
+    sessions.GAZE_LOGGER.info(
+        "GAZE_CALIBRATION_START session=%s dots=%d up=%d down=%d left=%d right=%d "
+        "vertical_mode=%s calibration=true",
+        sessions.gaze_session_tag(session_id), session["dot_count"],
+        counts.get((0.0, -1.0), 0), counts.get((0.0, 1.0), 0),
+        counts.get((-1.0, 0.0), 0), counts.get((1.0, 0.0), 0),
+        cv_engine.GAZE_VERTICAL_MODE,
+    )
+    return {"session_id": session_id, "dot_count": session["dot_count"],
+            "calibration": True}
+
+
 @app.get("/enroll/gaze-reveal")
 def enroll_gaze_reveal(session_id: str = Query(...), index: int = Query(...),
                         payload: dict = Depends(require_auth)):
@@ -3880,7 +4601,7 @@ def enroll_gaze_verify(request: GazeVerifyRequest, payload: dict = Depends(requi
         with _http_frame_processing_slot():
             return _do_gaze_verify(
                 request.session_id, request.index, request.frames, request.timestamps,
-                payload["phone"],
+                payload["phone"], target_shown_at=request.target_shown_at,
             )
     except sessions.SessionOwnershipError:
         raise HTTPException(status_code=403, detail="session_not_owned")
@@ -3958,10 +4679,27 @@ def _join_room(call_session, room_id):
 
 
 def _reset_liveness_schedule(call_session):
-    _clear_challenge(call_session)
-    call_session["occlusion_challenge"] = None
+    _cancel_check(call_session)
     call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
     call_session["last_liveness_challenge_status"] = "passed"
+
+
+# Room lifecycle lines. Rooms live only in this process's memory, so a
+# restart forgets every room: process_started / pid on each line show
+# whether a room_not_found came from a different or restarted process.
+ROOM_LOGGER = sessions.stderr_logger("deepshield.rooms")
+PROCESS_STARTED_AT = datetime.now(timezone.utc)
+
+
+def _log_room_event(event, room_id, member_id=None):
+    # room_id may come straight from the URL: never let it forge log lines.
+    safe_room = re.sub(r"[^A-Za-z0-9]", "?", str(room_id))[:16] or "-"
+    ROOM_LOGGER.info(
+        "ROOM_EVENT event=%s room=%s member=%s rooms_in_process=%d "
+        "process_started=%s pid=%d",
+        event, safe_room, member_id or "-", len(rooms.ROOMS),
+        PROCESS_STARTED_AT.isoformat(timespec="seconds"), os.getpid(),
+    )
 
 
 @app.post("/call/rooms")
@@ -3969,8 +4707,10 @@ async def create_call_room(call_session: dict = Depends(require_call_token)):
     previous_room_id = call_session.get("room_id")
     room_id = rooms.create_room()
     member_id = _join_room(call_session, room_id)
+    _log_room_event("create", room_id, member_id)
     call_session["room_id"] = room_id
     _reset_liveness_schedule(call_session)
+    await _sync_check_state(call_session)
     if previous_room_id and previous_room_id != room_id:
         await livekit_monitoring.livekit_monitoring.remove_member(
             previous_room_id,
@@ -3986,10 +4726,13 @@ async def join_call_room(room_id: str, call_session: dict = Depends(require_call
     try:
         member_id = _join_room(call_session, room_id)
     except rooms.RoomNotFoundError:
+        _log_room_event("join_not_found", room_id, _member_id(call_session))
         raise HTTPException(status_code=404, detail="room_not_found")
+    _log_room_event("join", room_id, member_id)
     call_session["room_id"] = room_id
     if previous_room_id != room_id:
         _reset_liveness_schedule(call_session)
+    await _sync_check_state(call_session)
     if previous_room_id and previous_room_id != room_id:
         await livekit_monitoring.livekit_monitoring.remove_member(
             previous_room_id,
@@ -4003,6 +4746,11 @@ async def join_call_room(room_id: str, call_session: dict = Depends(require_call
 async def leave_call_room(room_id: str, call_session: dict = Depends(require_call_token)):
     """Idempotent: leaving an unknown room, or one you were never in, is a
     success. A client tearing down a call should never have to care which."""
+    if call_session.get("room_id") == room_id:
+        # A check in progress is cancelled, and the room told, while this
+        # member is still in it.
+        _cancel_check(call_session)
+        await _sync_check_state(call_session)
     try:
         rooms.leave_room(room_id, _member_id(call_session))
     except rooms.RoomNotFoundError:
@@ -4014,8 +4762,7 @@ async def leave_call_room(room_id: str, call_session: dict = Depends(require_cal
     await _cleanup_empty_room_monitor(room_id)
     if call_session.get("room_id") == room_id:
         call_session["room_id"] = None
-        _clear_challenge(call_session)
-        call_session["occlusion_challenge"] = None
+        _cancel_check(call_session)
         call_session["next_challenge_at"] = None
     return {"ok": True}
 
@@ -4194,24 +4941,141 @@ def _call_tracker(call_session):
 
 
 def _clear_challenge(call_session):
+    """Clear the facial prompt in progress (the check itself is separate)."""
     call_session["challenge_prompt"] = None
     call_session["challenge_started_at"] = None
 
 
+def _cancel_check(call_session):
+    """Abandon the check in progress (left the room, moved rooms): no outcome
+    is recorded and the room hears "cancelled"."""
+    _clear_challenge(call_session)
+    call_session["occlusion_challenge"] = None
+    call_session["check"] = None
+    call_session["retry_due"] = False
+
+
+# ── Checks in progress (docs/ws-protocol.md, "Checks in progress") ─────────
+# A check is one liveness check of up to CHECK_MAX_ATTEMPTS attempts, each a
+# facial `challenge` or an `occlusion_challenge` (one kind per check). It
+# lives in call_session["check"] from the first attempt's issue until the
+# final outcome; _sync_check_state() mirrors it onto the room member
+# (rooms.start_check / end_check), where the LiveKit monitor reads it.
+# Nothing about a check is sent to the other members: they see only the held
+# video frame, like a brief network stall (no check_started / check_ended
+# messages, no check fields in room_snapshot or monitoring entries). The
+# participant being checked has the challenge messages (which carry check_id
+# and attempt) and the results. The prompt is never shared.
+CHECK_KIND_LIVENESS = "liveness"
+CHECK_KIND_OCCLUSION = "occlusion"
+CHECK_OUTCOMES = ("passed", "failed", "insufficient", "timed_out", "cancelled")
+CHECK_RETRY = "retry"
+
+
+def _active_check(call_session):
+    """The check this call session has in progress, or None. Between two
+    attempts it is still in progress (the second is issued at once)."""
+    check = call_session.get("check")
+    if not isinstance(check, dict) or not check.get("attempt"):
+        return None
+    return {
+        "check_id": check["check_id"],
+        "kind": check["kind"],
+        "attempt": check["attempt"],
+        "started_at": check["started_at"],
+        "deadline_at": check["deadline_at"],
+    }
+
+
+def _resolve_check_attempt(call_session, outcome):
+    """Settle the attempt that just ended ("passed", "failed",
+    "insufficient" or "timed_out").
+
+    A pass ends the check. Anything else before the last attempt returns
+    CHECK_RETRY and marks the next attempt due (the monitor loop issues it
+    at once, with a different prompt); nothing is recorded. On the last
+    attempt the outcome is final: a failure or timeout records a failed
+    liveness outcome (badge red until a later check passes), "insufficient"
+    records nothing. A session without a check record (built directly) is
+    treated as being on its last attempt. Returns the final outcome or
+    CHECK_RETRY. Never revokes the call."""
+    check = call_session.get("check")
+    attempt = check["attempt"] if isinstance(check, dict) else CHECK_MAX_ATTEMPTS
+    if outcome != "passed" and attempt < CHECK_MAX_ATTEMPTS:
+        call_session["retry_due"] = True
+        call_session["last_liveness_challenge_status"] = "pending"
+        return CHECK_RETRY
+    if outcome == "passed":
+        _record_liveness_outcome(call_session, True)
+        call_session["last_liveness_challenge_status"] = "passed"
+    elif outcome in ("failed", "timed_out"):
+        _record_liveness_outcome(call_session, False)
+        call_session["last_liveness_challenge_status"] = "failed"
+    else:
+        # Not a failure, but nothing verified it either: unverified (YELLOW)
+        # until a later check passes. The hold ends as for any final outcome.
+        _trust_evidence(call_session)["liveness_inconclusive"] = True
+        call_session["last_liveness_challenge_status"] = "insufficient"
+    call_session["last_check_outcome"] = (
+        check["check_id"] if isinstance(check, dict) else None, outcome,
+    )
+    call_session["check"] = None
+    call_session["retry_due"] = False
+    call_session["next_challenge_at"] = time.time() + _next_challenge_delay()
+    return outcome
+
+
+async def _sync_check_state(call_session):
+    """Mirror the call session's check onto its room member (server-side
+    only: nothing is sent to the rest of the room) and log a start, a
+    second attempt or an end. Idempotent."""
+    room_id, room, member = _own_member(call_session)
+    if member is None:
+        return
+    active = _active_check(call_session)
+    current = member.get("check_id") if member.get("check_in_progress") else None
+    if (
+        active is not None
+        and current == active["check_id"]
+        and member.get("check_attempt") == active["attempt"]
+    ):
+        return
+    if current is not None and (active is None or current != active["check_id"]):
+        ended = rooms.end_check(member)
+        outcome_id, outcome = call_session.get("last_check_outcome") or (None, None)
+        outcome = outcome if outcome_id == current and outcome in CHECK_OUTCOMES else "cancelled"
+        logger.info(
+            "CHECK_ENDED room=%s member=%s check=%s kind=%s outcome=%s",
+            room_id, member["member_id"], current, ended["check_kind"], outcome,
+        )
+    if active is not None:
+        rooms.start_check(
+            member, active["check_id"], active["kind"],
+            active["started_at"], active["deadline_at"], attempt=active["attempt"],
+        )
+        logger.info(
+            "CHECK_STARTED room=%s member=%s check=%s kind=%s attempt=%d",
+            room_id, member["member_id"], active["check_id"], active["kind"],
+            active["attempt"],
+        )
+    # The monitor holds or releases this participant's result at once.
+    await _refresh_trust_dashboard(call_session)
+
+
 def _expire_stale_challenge(call_session):
-    """Resolve, as failed, a challenge whose deadline passed while the
-    monitor socket was disconnected. Returns True if one was resolved."""
+    """Settle, as timed out, a facial attempt whose deadline has passed (also
+    one that lapsed while the monitor socket was away). Returns None when
+    nothing expired, else _resolve_check_attempt()'s result."""
     started_at = call_session.get("challenge_started_at")
     if started_at is None or time.time() - started_at < CHALLENGE_TIMEOUT_SECONDS:
-        return False
-    call_session["last_liveness_challenge_status"] = "failed"
-    _record_liveness_outcome(call_session, False)
+        return None
     _clear_challenge(call_session)
-    return True
+    return _resolve_check_attempt(call_session, "timed_out")
 
 
 def _challenge_due(call_session):
-    """Challenges run on a valid room session, independently of detector state."""
+    """Challenges run on a valid room session, independently of detector
+    state. A second attempt is due at once."""
     if (
         call_session.get("revoked")
         or call_session.get("challenge_prompt") is not None
@@ -4221,6 +5085,8 @@ def _challenge_due(call_session):
     room_id, room, member = _own_member(call_session)
     if room_id is None or room is None or member is None:
         return False
+    if call_session.get("retry_due") and call_session.get("check") is not None:
+        return True
     next_challenge_at = call_session.get("next_challenge_at")
     if next_challenge_at is None:
         next_challenge_at = time.time() + _next_challenge_delay()
@@ -4228,35 +5094,18 @@ def _challenge_due(call_session):
     return time.time() >= next_challenge_at
 
 
-async def _broadcast_member_state(call_session, state):
-    """Set this member's room state and tell the room, without requiring an
-    owning socket (used when the call token is revoked and its socket dies)."""
-    room_id, room, member = _own_member(call_session)
-    if member is None:
-        return
-    member["state"] = state
-    member["ws"] = None
-    member["last_seen"] = time.time()
-    room["last_activity"] = member["last_seen"]
-    await rooms.broadcast(room_id, _member_update_message(member),
-                          exclude_member_id=member["member_id"])
-
-
-async def _revoke_call_session(call_session, websocket, reason):
-    """A failed liveness challenge revokes this call token, not detector state."""
-    await websocket.send_json({
+def _liveness_status_message(call_session, liveness_status, reason=None):
+    message = {
         "type": "status",
         "state": _call_tracker(call_session).state,
         "score": None,
         "signals": None,
-        "liveness_status": "failed",
-        "liveness_reason": reason,
+        "liveness_status": liveness_status,
         "visual_deepfake_detection_status": "not_implemented",
-    })
-    await _broadcast_member_state(call_session, _call_tracker(call_session).state)
-    call_session["revoked"] = True
-    await _refresh_trust_dashboard(call_session)
-    await websocket.close(code=4403)
+    }
+    if reason is not None:
+        message["liveness_reason"] = reason
+    return message
 
 
 @app.websocket("/call/monitor")
@@ -4299,27 +5148,24 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
             await rooms.broadcast(room_id, _member_update_message(member),
                                   exclude_member_id=member["member_id"])
 
-    if expired_liveness_challenge:
-        await _revoke_call_session(
-            call_session,
-            websocket,
-            "challenge_timeout",
-        )
-        return
-    await websocket.send_json({
-        "type": "status",
-        "state": tracker.state,
-        "score": None,
-        "signals": None,
-        "liveness_status": call_session.get(
-            "last_liveness_challenge_status", "passed"
+    # A facial attempt that lapsed while away was settled above: a second
+    # attempt (if any) is issued by the loop below; a final failure is in
+    # this status. Nothing revokes the call.
+    await websocket.send_json(_liveness_status_message(
+        call_session,
+        call_session.get("last_liveness_challenge_status", "passed"),
+        reason=(
+            "challenge_timeout"
+            if expired_liveness_challenge == "timed_out" else None
         ),
-        "visual_deepfake_detection_status": "not_implemented",
-    })
+    ))
     if call_session.get("challenge_prompt"):
+        check = call_session.get("check") or {}
         await websocket.send_json(challenge_message(
             call_session["challenge_prompt"],
             started_at=call_session.get("challenge_started_at"),
+            check_id=check.get("check_id"),
+            attempt=check.get("attempt", 1),
         ))
     elif call_session.get("occlusion_challenge") is not None:
         challenge = call_session["occlusion_challenge"]
@@ -4334,6 +5180,9 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
 
     try:
         while True:
+            # Every path below that starts, resolves or expires a challenge
+            # comes back here, so the room's view of the check follows it.
+            await _sync_check_state(call_session)
             if _challenge_due(call_session):
                 await websocket.send_json(_issue_live_challenge(call_session))
                 continue
@@ -4387,13 +5236,13 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                     await websocket.send_json(result)
                     await _refresh_trust_dashboard(call_session)
                 elif call_session.get("challenge_started_at") is not None:
-                    _expire_stale_challenge(call_session)
-                    await _revoke_call_session(
-                        call_session,
-                        websocket,
-                        "challenge_timeout",
-                    )
-                    return
+                    resolution = _expire_stale_challenge(call_session)
+                    if resolution not in (None, CHECK_RETRY):
+                        await _update_room_member(call_session, websocket, tracker.state)
+                        await websocket.send_json(_liveness_status_message(
+                            call_session, "failed", reason="challenge_timeout",
+                        ))
+                        await _refresh_trust_dashboard(call_session)
                 continue
 
             if msg is None:
@@ -4544,32 +5393,22 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                         active_challenge_prompt, landmarks_seq
                     )
 
-                call_session["last_liveness_challenge_status"] = (
-                    "passed" if passed else "failed"
-                )
-                _record_liveness_outcome(call_session, passed)
                 _clear_challenge(call_session)
-                if not passed:
-                    await _revoke_call_session(
-                        call_session,
-                        websocket,
-                        "challenge_failed",
-                    )
-                    return
-
-                call_session["next_challenge_at"] = (
-                    time.time() + _next_challenge_delay()
+                resolution = _resolve_check_attempt(
+                    call_session, "passed" if passed else "failed",
                 )
+                if resolution == CHECK_RETRY:
+                    # The loop issues the second attempt (another prompt) now.
+                    continue
+                # Final: passed, or failed (badge red until a later check
+                # passes). The call goes on either way.
                 await _update_room_member(call_session, websocket, tracker.state)
                 await _refresh_trust_dashboard(call_session)
-                await websocket.send_json({
-                    "type": "status",
-                    "state": tracker.state,
-                    "score": None,
-                    "signals": None,
-                    "liveness_status": "passed",
-                    "visual_deepfake_detection_status": "not_implemented",
-                })
+                await websocket.send_json(_liveness_status_message(
+                    call_session,
+                    "passed" if passed else "failed",
+                    reason=None if passed else "challenge_failed",
+                ))
 
             else:
                 await websocket.send_json({"type": "error", "detail": "unknown_message_type"})

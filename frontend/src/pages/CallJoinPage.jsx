@@ -7,7 +7,8 @@ import {
   AlertIcon, ArrowRightIcon, CheckCircleIcon, CheckIcon, CopyIcon, VideoIcon, XCircleIcon,
 } from "../components/icons";
 import { callTheme } from "../utils/callTheme";
-import { callHeaders, clearCallToken, getJwt, jwtHeaders, setCallToken } from "../utils/callApi";
+import { callHeaders, clearCallToken, getJwt, setCallToken } from "../utils/callApi";
+import { authFetch } from "../utils/session";
 
 /*
  * Two screens before a call:
@@ -113,19 +114,17 @@ export default function CallJoinPage() {
       return;
     }
 
-    fetch("/call/join-verify", {
+    // A 401 here (login JWT rejected) never resolves: authFetch ends the
+    // session and redirects to /login.
+    authFetch("/call/join-verify", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...jwtHeaders() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gaze_session_id: gazeSessionId, frames: cameraFrames }),
     })
       .then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
       .then(({ status, data }) => {
         if (status === 404 || data.detail === "not_enrolled") {
           setNotEnrolled(true);
-          return;
-        }
-        if (status === 401) {
-          navigate("/login", { replace: true });
           return;
         }
         if (!data.ok || !data.call_token) {
@@ -137,7 +136,7 @@ export default function CallJoinPage() {
       })
       .catch(() => setError("Network error — could not reach the verification service."))
       .finally(() => setBusy(false));
-  }, [navigate]);
+  }, []);
 
   const handleGazeFail = useCallback((reason) => {
     console.warn(`[call-join] gaze step unavailable (${reason})`);

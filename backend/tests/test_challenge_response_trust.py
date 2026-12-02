@@ -64,55 +64,41 @@ def _drive_to_challenge(websocket):
     assert websocket.receive_json()["type"] == "challenge"
 
 
+def _refused_twice(websocket, response):
+    """Answer both attempts of the check with `response`; return the final
+    status. A refused attempt never closes the socket or revokes the call."""
+    websocket.send_json(response)
+    second = websocket.receive_json()
+    assert (second["type"], second["attempt"]) == ("challenge", 2)
+    websocket.send_json(response)
+    return websocket.receive_json()
+
+
 def test_passed_is_ignored_when_the_debug_gate_is_off(client, monkeypatch):
     monkeypatch.setenv("DEBUG_METRICS", "0")
     token = _call_token()
 
-    websocket = client.websocket_connect(f"/call/monitor?token={token}")
-    websocket.__enter__()
-    try:
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         _drive_to_challenge(websocket)
-
-        # The lie: passed=true with nothing to back it up.
-        websocket.send_json({"type": "challenge_response", "passed": True})
-
-        failure = websocket.receive_json()
+        # The lie: passed=true with nothing to back it up, twice.
+        failure = _refused_twice(websocket, {"type": "challenge_response", "passed": True})
         assert failure["state"] == "unknown"
         assert failure["liveness_status"] == "failed"
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            websocket.receive_json()
-        assert exc_info.value.code == 4403
-    finally:
-        try:
-            websocket.__exit__(None, None, None)
-        except Exception:
-            pass
 
-    assert main.CALL_TOKENS[token]["revoked"] is True
+    assert main.CALL_TOKENS[token]["revoked"] is False
 
 
 def test_empty_frames_fail_when_the_debug_gate_is_off(client, monkeypatch):
     monkeypatch.setenv("DEBUG_METRICS", "0")
     token = _call_token()
 
-    websocket = client.websocket_connect(f"/call/monitor?token={token}")
-    websocket.__enter__()
-    try:
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         _drive_to_challenge(websocket)
-
-        websocket.send_json({"type": "challenge_response", "frames": []})
-
-        failure = websocket.receive_json()
+        failure = _refused_twice(websocket, {"type": "challenge_response", "frames": []})
         assert failure["state"] == "unknown"
         assert failure["liveness_status"] == "failed"
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            websocket.receive_json()
-        assert exc_info.value.code == 4403
-    finally:
-        try:
-            websocket.__exit__(None, None, None)
-        except Exception:
-            pass
+
+    assert main.CALL_TOKENS[token]["revoked"] is False
 
 
 def test_passed_is_honoured_when_the_debug_gate_is_on(client, monkeypatch, caplog):

@@ -10,14 +10,11 @@ const BACKEND_HTTPS = "https://127.0.0.1:8000";
 const BACKEND_WSS = "wss://127.0.0.1:8000";
 
 // https://vitejs.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [react()],
   server: {
     host: true,
-    https: {
-   key: fs.readFileSync(certDir + "deepshield-key.pem"),
-  cert: fs.readFileSync(certDir + "deepshield.pem"),
-},
+    https: command === "serve" && !process.env.VITEST ? devCertificate() : undefined,
     port: 5173,
     // The backend uses a local development certificate, so disable upstream
     // certificate verification for these local HTTPS/WSS proxy connections.
@@ -74,4 +71,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

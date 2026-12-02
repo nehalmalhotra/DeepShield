@@ -13,7 +13,7 @@ import sessions
 from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
-PHONE = "9876543210"
+PHONE = "+919876543210"
 PROMPTS = ["blink_smile", "blink_nod"]
 Point = namedtuple("Point", "x y z")
 
@@ -52,6 +52,19 @@ class _MemoryCollection:
         return type("UpdateResult", (), {"matched_count": 1})()
 
 
+def _assert_current_template_marker(document):
+    """A new template records how it was made (finding G)."""
+    from api.face_utils import FACE_TEMPLATE_PROVENANCE
+
+    marker = document["face_encoding_provenance"]
+    assert {k: v for k, v in marker.items() if k != "recorded_at"} == FACE_TEMPLATE_PROVENANCE
+    assert marker["encoder"] == "dlib_resnet_128d"
+    assert marker["box_source"] == "mediapipe_face_mesh"
+    assert marker["landmark_model"] == "dlib_5_point_small"
+    assert marker["num_jitters"] == 1
+    assert isinstance(marker["recorded_at"], datetime)
+
+
 def _landmarks(eye_opening=0.04):
     points = [Point(0.5, 0.5, 0.0) for _ in range(478)]
     for index, x, y in (
@@ -59,7 +72,8 @@ def _landmarks(eye_opening=0.04):
         (10, 0.5, 0.25), (152, 0.5, 0.75),
         (1, 0.5, 0.5),
         (61, 0.4, 0.6), (291, 0.6, 0.6),
-        (13, 0.5, 0.60), (14, 0.5, 0.64),
+        # Lips 0.02 apart: closed for the identity-frame check (<= 0.025).
+        (13, 0.5, 0.60), (14, 0.5, 0.62),
     ):
         points[index] = Point(x, y, 0.0)
 
@@ -73,9 +87,17 @@ def _landmarks(eye_opening=0.04):
         (387, 0.67, 0.4 - half_opening),
         (373, 0.67, 0.4 + half_opening),
         (380, 0.63, 0.4 + half_opening),
+        # The lid points cv_engine.eye_openness reads (eye width 0.10):
+        # open at the default 0.04, closed for a blink-sized opening.
+        (159, 0.35, 0.4 - half_opening), (145, 0.35, 0.4 + half_opening),
+        (386, 0.65, 0.4 - half_opening), (374, 0.65, 0.4 + half_opening),
     ):
         points[index] = Point(x, y, 0.0)
     return points
+
+
+class _LabelledFrame(np.ndarray):
+    label = ""
 
 
 def _setup_enrollment(
@@ -112,13 +134,28 @@ def _setup_enrollment(
     frames = iter(embeddings or [])
     prompt_results = iter(liveness or [True] * len(prompt_names))
     decoded_frames = {}
+    step_embeddings = {}
 
     def decode_frame(data):
         if data not in decoded_frames:
             decoded_frames[data] = len(decoded_frames) + 1
-        return np.full(
-            (8, 8, 3), decoded_frames[data], dtype=np.uint8
+        frame = np.full(
+            (8, 8, 3), decoded_frames[data] % 256, dtype=np.uint8
+        ).view(_LabelledFrame)
+        frame.label = data
+        return frame
+
+    def encode(frame):
+        # One embedding per step attempt: every sampled frame of
+        # "prompt-I-attempt-A-frame-N" encodes to the same face.
+        label = getattr(frame, "label", "")
+        key = (
+            label.rsplit("-frame-", 1)[0]
+            if label.startswith("prompt-") and "-frame-" in label else label
         )
+        if key not in step_embeddings:
+            step_embeddings[key] = next(frames)
+        return step_embeddings[key]
 
     monkeypatch.setattr(main, "users_collection", collection)
     monkeypatch.setattr(main, "_decode_frame", decode_frame)
@@ -126,7 +163,7 @@ def _setup_enrollment(
     monkeypatch.setattr(main.cv_engine, "validate_prompt", lambda *_args: next(prompt_results))
     monkeypatch.setattr(main, "_compute_reaction_ms", lambda *_args: None)
     monkeypatch.setattr(main, "_debug_metrics_enabled", lambda: False)
-    stub_encoder(monkeypatch, lambda _frame: next(frames))
+    stub_encoder(monkeypatch, encode)
     return session_id, session, collection
 
 
@@ -142,9 +179,10 @@ def _verify(
 ):
     """Reveal step `index` (a new attempt) and submit an on-time capture.
     reveal=False re-submits against the previous reveal instead."""
+    # Two frames: a step needs ENROLL_IDENTITY_MIN_FRAMES identity frames.
     frame_data = frame_data or [
         f"prompt-{index}-attempt-{attempt_number}-frame-{frame_index}"
-        for frame_index in range(1)
+        for frame_index in range(2)
     ]
     frame_indices = list(range(len(frame_data)))
     kwargs = {
@@ -193,7 +231,7 @@ def test_verify_prompt_logs_processing_stages(monkeypatch, caplog):
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert result["ok"] is True
+    assert result["ok"] is True, result
     messages = [record.getMessage() for record in caplog.records]
     for stage in (
         "verify_prompt.frame_decode",
@@ -260,43 +298,37 @@ def test_partial_enrollment_does_not_commit_after_final_prompt_fails(monkeypatch
     assert all("landmarks" not in item and "features" not in item for item in evidence)
 
 
-def test_development_one_of_three_saves_face_only_and_keeps_identity_incomplete(
-    monkeypatch,
-):
+def test_development_partial_save_waits_for_two_face_checked_steps(monkeypatch):
+    """A development partial enrollment needs ENROLLMENT_MIN_FACE_EVIDENCE_STEPS
+    steps whose face was checked: one passed step saves nothing."""
     session_id, _session, collection = _setup_enrollment(
         monkeypatch,
         document={"phone": PHONE, "name": "Example", "member_id": "member-1"},
-        embeddings=[[0.0] * 128],
+        embeddings=[[0.0] * 128, [0.0] * 128],
         prompts=["blink_smile", "blink_nod", "blink_turn_left"],
     )
 
     try:
-        result = _verify(session_id, 0)
+        first = _verify(session_id, 0)
+        assert (first["ok"], first["detail"]) == (True, "Enrollment prompt passed"), first
+        assert "face_encoding" not in collection.document
+        second = _verify(session_id, 1)
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert result["ok"] is True
-    assert result["detail"] == "Development-only partial face enrollment saved"
+    assert second["ok"] is True, second
+    assert second["detail"] == "Development-only partial face enrollment saved"
     assert collection.document["face_encoding"] == pytest.approx([0.0] * 128)
+    _assert_current_template_marker(collection.document)
     assert collection.document["identity_verification"] == {
         "status": "incomplete",
-        "checks_passed": 1,
+        "checks_passed": 2,
         "checks_required": 3,
         "verified_at": None,
         "development_only": True,
     }
-    assert collection.document["enrollment_consent"]["version"] == (
-        main.ENROLLMENT_CONSENT_VERSION
-    )
     assert "behavioral_profile" not in collection.document
-    assert main._identity_verification_summary(collection.document) == {
-        "status": "incomplete",
-        "checks_passed": 1,
-        "checks_required": 3,
-        "call_eligible": True,
-        "call_checks_required": 1,
-        "development_partial_access": True,
-    }
+    assert main._identity_verification_summary(collection.document)["status"] == "incomplete"
 
 
 def test_development_two_of_three_updates_identity_without_replacing_existing_profile(
@@ -363,7 +395,7 @@ def test_production_does_not_persist_partial_face_enrollment(monkeypatch):
     finally:
         sessions.SESSIONS.pop(session_id, None)
 
-    assert result["ok"] is True
+    assert result["ok"] is True, result
     assert "face_encoding" not in collection.document
     assert "identity_verification" not in collection.document
     assert "behavioral_profile" not in collection.document
@@ -471,13 +503,14 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     assert final["ok"] is True
     assert replay["detail"] == "enrollment_already_completed"
     assert collection.document["face_encoding"] == pytest.approx([0.005] * 128)
+    _assert_current_template_marker(collection.document)
     assert "baseline" not in collection.document
     profile = collection.document["behavioral_profile"]
     assert profile["version"] == 1
     assert profile["status"] == "provisional"
     assert profile["sessions_count"] == 1
-    assert profile["total_observations"] == 2
-    assert profile["features"]["eye"]["normalized_ear"]["count"] == 2
+    assert profile["total_observations"] == 4   # 2 frames per step
+    assert profile["features"]["eye"]["normalized_ear"]["count"] == 4   # 2 frames per step
     assert profile["features"]["eye"]["normalized_ear"]["mean"] == pytest.approx(0.4)
     assert profile["quality"]["prompts_completed"] == 2
     assert profile["quality"]["successful_attempts"] == 2
@@ -504,6 +537,7 @@ def test_complete_enrollment_saves_face_and_provisional_behavioral_profile(monke
     )
     assert set(profile_update["$set"]) == {
         "face_encoding",
+        "face_encoding_provenance",
         "behavioral_profile",
         "identity_verification",
         "enrollment_consent",
@@ -567,6 +601,8 @@ def test_failed_reenrollment_preserves_existing_face_and_baseline(monkeypatch):
     assert first["ok"] is True
     assert final["ok"] is False
     assert collection.document["face_encoding"] == existing_encoding
+    # The kept (legacy) template gains no marker it was not made with.
+    assert "face_encoding_provenance" not in collection.document
     assert collection.document["baseline"] == existing_baseline
 
 
@@ -649,7 +685,7 @@ def test_successful_enrollment_excludes_failed_attempts_from_profile(monkeypatch
     assert [(item["prompt_index"], item["attempt_number"]) for item in attempts] == [
         (0, 2), (1, 1)
     ]
-    assert profile["quality"]["total_received_frames"] == 2
+    assert profile["quality"]["total_received_frames"] == 4   # 2 frames per step
     assert profile["quality"]["successful_attempts"] == 2
     evidence = {
         (item["prompt_index"], item["attempt_number"]): item
@@ -676,10 +712,11 @@ def test_duplicate_frames_are_not_counted_as_measurements(monkeypatch):
     profile = collection.document["behavioral_profile"]
     assert first["ok"] is True
     assert final["ok"] is True
-    assert profile["total_observations"] == 2
-    assert profile["features"]["eye"]["normalized_ear"]["count"] == 2
-    assert profile["quality"]["total_received_frames"] == 3
-    assert profile["quality"]["valid_frames"] == 2
+    # Step 0: two identical frames (one counted); step 1: two frames.
+    assert profile["total_observations"] == 3
+    assert profile["features"]["eye"]["normalized_ear"]["count"] == 3
+    assert profile["quality"]["total_received_frames"] == 4
+    assert profile["quality"]["valid_frames"] == 3
     assert profile["quality"]["duplicate_frames"] == 1
 
 
@@ -887,5 +924,5 @@ def test_reenrollment_appends_successful_session_without_erasing_history(monkeyp
     assert profile["sessions_count"] == 2
     assert len(profile["enrollment_sessions"]) == 2
     assert profile["enrollment_sessions"][0] == first_profile["enrollment_sessions"][0]
-    assert profile["total_observations"] == 4
+    assert profile["total_observations"] == 8   # 2 frames per step
     assert collection.document["member_id"] == "member-1"

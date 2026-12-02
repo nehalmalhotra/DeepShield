@@ -32,6 +32,19 @@ describe("trust badge mapping", () => {
     expect(trustBadgeKey(undefined, { identity_verification_status: "verified" })).toBe("grey");
   });
 
+  it("shows missing data as grey, and only real failures as red", () => {
+    for (const reason of ["BASELINE_PROVISIONAL", "NO_BASELINE", "insufficient_signals"]) {
+      const summary = { trust_dashboard: { badge: "red", reason }, verification_result: { status: "unverified", reason } };
+      expect(trustBadge(summary)).toEqual({ key: "grey", label: "Not enough data yet", pill: "pill-neutral" });
+    }
+    // An older server without trust_dashboard: the fused reason decides too.
+    expect(trustBadgeKey({ verification_result: { status: "unverified", reason: "BASELINE_PROVISIONAL" } })).toBe("grey");
+    for (const reason of ["liveness_challenge_failed", "face_mismatch", "identity_not_verified", "fused_score_below_threshold", "ID_MISMATCH"]) {
+      expect(trustBadge({ trust_dashboard: { badge: "red", reason } }).label).toBe("High risk");
+    }
+    expect(trustBadge({ trust_dashboard: { badge: "grey", reason: "verification_window_open" } }).label).toBe("Checking");
+  });
+
   it("colours single scores with the same thresholds", () => {
     expect(scoreTone(0.8)).toBe("green");
     expect(scoreTone(0.79)).toBe("yellow");

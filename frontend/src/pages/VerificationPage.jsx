@@ -6,6 +6,7 @@ import Stepper from "../components/Stepper";
 import { CheckIcon, CloseIcon } from "../components/icons";
 import { promptLabel } from "../utils/promptLabels";
 import { getEnrollmentCaptureSize } from "../utils/enrollmentCapture";
+import { authFetch } from "../utils/session";
 
 /* ─── Styles ──────────────────────────────────────────────────────────────── */
 const styles = `
@@ -43,6 +44,9 @@ const styles = `
                padding: 4px 10px; border-radius: var(--r-full); background: rgba(8,11,15,.68);
                backdrop-filter: blur(6px); color: #fff; font-size: var(--fs-12); font-weight: 500; }
   .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ds-danger); }
+  .cam-alert { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
+               padding: 6px 12px; border-radius: var(--r-full); background: rgba(8,11,15,.78);
+               color: #fff; font-size: var(--fs-12); font-weight: 500; white-space: nowrap; }
   .face-guide { position: absolute; left: 50%; top: 48%; width: 44%; height: 70%;
                 transform: translate(-50%, -50%); border-radius: 50%;
                 border: 2px dashed rgba(255,255,255,.28); pointer-events: none; }
@@ -126,6 +130,7 @@ const ACTION_FAILURE_MESSAGES = {
   // A no-face streak or heartbeat gap during the step: only this step
   // fails, and it is retried with a new action.
   continuity_lost: "We lost your face — let's try that step again.",
+  continuity_lost_multiple_faces: "Another face was in view. Make sure only you are in the frame, then try that step again.",
   continuity_broken: "Your face was out of view for too long, so this session ended.",
   "Face encoding failed: no_frontal_face": "Face the camera straight on at the start and end of the action.",
   "Face encoding failed: multiple_faces_detected": "Another face was in view. Make sure only you are in the frame.",
@@ -168,6 +173,8 @@ export default function VerificationPage() {
   const [consentError, setConsentError] = useState(null);
   const [challengeError, setChallengeError] = useState(null);
   const [monitoring, setMonitoring] = useState(false);
+  // Last heartbeat saw a second face large enough to count (server-decided).
+  const [multipleFaces, setMultipleFaces] = useState(false);
   const [index, setIndex] = useState(0);
   const [phase, setPhase] = useState(PHASE.INTRO);
   const [countdownVal, setCountdownVal] = useState(0);
@@ -212,10 +219,6 @@ export default function VerificationPage() {
   const streamRef = useRef(null);
   const capturingRef = useRef(false);
 
-  const authHeaders = () => ({
-    Authorization: `Bearer ${localStorage.getItem("ds_token") || ""}`,
-  });
-
   // Monitor capture streams one bounded frame at a time to the server.
   const monitorCanvasRef = useRef(null);
   const cameraReadyRef = useRef(false);
@@ -229,14 +232,11 @@ export default function VerificationPage() {
       return;
     }
 
-    fetch("/enroll/challenge", { headers: authHeaders() })
+    authFetch("/enroll/challenge")
       .then(async response => {
         const d = await response.json().catch(() => ({}));
         if (!response.ok) {
-          if (response.status === 401) {
-            navigate("/login", { replace: true });
-            return;
-          }
+          // 401 never gets here: authFetch ends the session and redirects.
           if (response.status === 404 && d.detail === "user_not_found") {
             setChallengeError("Your account profile was not found. Sign in again to restore your account before enrolling.");
             return;
@@ -371,12 +371,11 @@ export default function VerificationPage() {
         const requestId = createEnrollmentRequestId();
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 2500);
-        fetch("/enroll/monitor", {
+        authFetch("/enroll/monitor", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "X-Request-ID": requestId,
-            ...authHeaders(),
           },
           body: JSON.stringify({ session_id: sessionId, frame }),
           signal: controller.signal,
@@ -392,6 +391,8 @@ export default function VerificationPage() {
             // The server ended the session (continuity broke, face mismatch):
             // stop at once and offer a fresh session instead of more retries.
             if (data.session_dead) endSession(data.dead_reason || "session_dead");
+            // null = heartbeat not processed (server busy): keep the last value.
+            if (typeof data.multiple_faces === "boolean") setMultipleFaces(data.multiple_faces);
           })
           .catch(error => {
             console.error("Enrollment monitor upload failed:", {
@@ -407,7 +408,10 @@ export default function VerificationPage() {
         console.error("Enrollment monitor frame capture failed:", error);
       }
     }, 1000);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      setMultipleFaces(false);
+    };
   }, [monitoring, sessionId, endSession]);
 
   /* ── "Get ready" countdown, then late reveal, then capture at once ── */
@@ -421,7 +425,7 @@ export default function VerificationPage() {
     // A reveal must never fire twice (an effect re-run, StrictMode's double invoke).
     if (revealInFlightRef.current) return;
     revealInFlightRef.current = true;
-    fetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`, { headers: authHeaders() })
+    authFetch(`/enroll/reveal?session_id=${sessionId}&index=${index}`)
       .then(r => r.json())
       .then(d => {
         revealInFlightRef.current = false;
@@ -499,12 +503,11 @@ export default function VerificationPage() {
       reveal_received_monotonic_ms: revealMonotonicRef.current,
     };
 
-    fetch("/enroll/verify-prompt", {
+    authFetch("/enroll/verify-prompt", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Request-ID": requestId,
-        ...authHeaders(),
       },
       body: JSON.stringify(body),
     })
@@ -531,10 +534,16 @@ export default function VerificationPage() {
           `detail=${data.detail || ""} session_dead=${dead}`
         );
         setSessionDead(dead);
+        // A continuity break caused by a second face in view gets its own
+        // message, not "we lost your face".
+        const detail = data.detail === "continuity_lost"
+          && String(data.continuity_reason || "").startsWith("multiple_faces")
+          ? "continuity_lost_multiple_faces"
+          : (data.detail || "");
         setLastResult({
           ok,
           dead,
-          detail: (dead && data.dead_reason) ? data.dead_reason : (data.detail || ""),
+          detail: (dead && data.dead_reason) ? data.dead_reason : detail,
         });
         // Update the ref synchronously (source of truth for finalization)
         // alongside the state (source of truth for rendering) — see the
@@ -627,9 +636,9 @@ export default function VerificationPage() {
   // Development only (the server refuses it otherwise): the step is
   // recorded as failed and this session can no longer complete enrollment.
   const handleSkip = () => {
-    fetch("/enroll/skip-prompt", {
+    authFetch("/enroll/skip-prompt", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, prompt_index: index }),
     })
       .catch(() => {})
@@ -669,9 +678,9 @@ export default function VerificationPage() {
     setConsentBusy(true);
     setConsentError(null);
     try {
-      const response = await fetch("/enroll/consent", {
+      const response = await authFetch("/enroll/consent", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, consent: true }),
       });
       const data = await response.json().catch(() => ({}));
@@ -799,6 +808,9 @@ export default function VerificationPage() {
               <video ref={videoRef} style={{ display: "none" }} playsInline muted autoPlay />
               <div className="cam-label"><div className="live-dot" />Live camera</div>
               <div className="face-guide" aria-hidden="true" />
+              {multipleFaces && (
+                <div className="cam-alert" role="alert">Only you should be in view</div>
+              )}
             </div>
 
             <div className="panel">

@@ -23,7 +23,7 @@ from auth_jwt import issue_token
 from test_support import reveal_for_verify, stub_encoder, stub_mediapipe
 
 
-PHONE = "9000000071"
+PHONE = "+919000000071"
 
 
 def _session():
@@ -225,6 +225,9 @@ def test_missing_camera_frame_breaks_continuity_immediately(monkeypatch):
 def test_consecutive_missing_faces_fail_the_step_in_progress(monkeypatch):
     session_id, session = _session()
     client, headers = _client(monkeypatch, landmarks=lambda _frame: None)
+    # A prompt that excuses no missing face: a randomly drawn occlusion or
+    # head-turn/nod would excuse some of them and make this test flaky.
+    session["prompts"][0] = "blink_smile"
     try:
         sessions.reveal(session_id, 0)
         for _ in range(sessions.CONTINUITY_MAX_CONSECUTIVE_NO_FACE):

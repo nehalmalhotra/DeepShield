@@ -107,4 +107,32 @@ describe("TrustDashboard", () => {
     renderDashboard();
     expect(screen.getByText(/Overall = weighted average of available scores/)).toBeTruthy();
   });
+
+  it.each([
+    ["BASELINE_PROVISIONAL", "unverified", "red"],
+    ["NO_BASELINE", "unverified", "red"],
+    ["insufficient_signals", "checking", "grey"],
+  ])("shows %s as neutral grey 'Not enough data yet', never High risk", (reason, status, badge) => {
+    const waiting = {
+      "member-cara": {
+        // Live: behavioural baseline provisional, available weight 0.50 < 0.55.
+        trust_dashboard: dashboard({ overall: null, badge, label: "High risk", reason }),
+        verification_result: { status, reason },
+        behavioral_baseline_status: "provisional",
+      },
+    };
+    render(<TrustDashboard members={members} monitoring={waiting} selfMemberId="member-me" />);
+    const pill = screen.getByTestId("trust-badge-member-cara");
+    expect(pill.textContent).toBe("Not enough data yet");
+    expect(pill.dataset.badge).toBe("grey");
+    expect(pill.className).toContain("pill-neutral");
+    expect(pill.className).not.toContain("pill-danger");
+  });
+
+  it("keeps red High risk for a real failure", () => {
+    renderDashboard();
+    const pill = screen.getByTestId("trust-badge-member-bob");   // liveness_challenge_failed
+    expect(pill.textContent).toBe("High risk");
+    expect(pill.className).toContain("pill-danger");
+  });
 });

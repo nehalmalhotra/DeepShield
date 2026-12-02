@@ -5,8 +5,8 @@ import api.main as main
 import sessions
 from auth_jwt import issue_token
 
-PHONE_A = "9876543210"
-PHONE_B = "9123456780"
+PHONE_A = "+919876543210"
+PHONE_B = "+919123456780"
 
 
 @pytest.fixture()

@@ -70,6 +70,24 @@ def get_face_encoding(image_bgr):
 # face wider than this only costs resize/predictor time, never accuracy.
 MIN_ENCODING_FACE_WIDTH_PX = 150
 
+# get_face_encoding_at() settings: the 5-point "small" landmark model and a
+# single pass. Named so FACE_TEMPLATE_PROVENANCE below states what is used.
+ENCODING_LANDMARK_MODEL = "small"
+ENCODING_NUM_JITTERS = 1
+
+# Stored with every new face template (user["face_encoding_provenance"]) so
+# a later comparison knows how the template was made instead of inferring it
+# from the verification date. Bump "version" whenever anything here changes
+# meaning (a different encoder, box source, landmark model or jitter count):
+# templates from different versions are not directly comparable.
+FACE_TEMPLATE_PROVENANCE = {
+    "version": 1,
+    "encoder": "dlib_resnet_128d",           # face_recognition.face_encodings
+    "box_source": "mediapipe_face_mesh",     # cv_engine.face_box() of Face Mesh
+    "landmark_model": f"dlib_5_point_{ENCODING_LANDMARK_MODEL}",
+    "num_jitters": ENCODING_NUM_JITTERS,
+}
+
 
 def get_face_encoding_at(image_bgr, face_location):
     """Encode the face at a known (top, right, bottom, left) pixel box.
@@ -115,8 +133,8 @@ def get_face_encoding_at(image_bgr, face_location):
             encodings = face_recognition.face_encodings(
                 image_rgb,
                 known_face_locations=[(top, right, bottom, left)],
-                num_jitters=1,
-                model="small",
+                num_jitters=ENCODING_NUM_JITTERS,
+                model=ENCODING_LANDMARK_MODEL,
             )
     except (TypeError, ValueError, RuntimeError) as exc:
         raise FaceEncodingError("face_encoding_generation_failed") from exc

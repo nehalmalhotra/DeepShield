@@ -98,3 +98,45 @@ def test_evict_removes_rooms_past_ttl(monkeypatch):
     rooms.evict_expired()
 
     assert room_id not in rooms.ROOMS
+
+
+# ── Check in progress (step 3) ──────────────────────────────────────────────
+
+def test_a_member_starts_with_no_check_and_a_rejoin_keeps_its_check(monkeypatch):
+    monkeypatch.setattr(rooms.time, "time", lambda: 1000.0)
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "m-a", "9000000001", "A")
+    member = rooms.get_room(room_id)["members"]["m-a"]
+    assert member["check_in_progress"] is False
+
+    rooms.start_check(member, "chk-1", "occlusion", 1000.0, 1020.0)
+    rooms.join_room(room_id, "m-a", "9000000001", "A")
+    assert rooms.get_room(room_id)["members"]["m-a"]["check_id"] == "chk-1"
+
+
+def test_check_active_is_capped_at_the_deadline():
+    member = {}
+    rooms.start_check(member, "chk-1", "liveness", 100.0, 120.0)
+    assert rooms.check_active(member, now=119.9) is True
+    assert rooms.check_active(member, now=120.0) is False
+    assert member["check_in_progress"] is True  # expired, but never ended
+
+
+def test_end_check_returns_the_check_and_is_idempotent():
+    member = {}
+    rooms.start_check(member, "chk-1", "liveness", 100.0, 120.0)
+    ended = rooms.end_check(member)
+    assert ended["check_id"] == "chk-1" and ended["check_kind"] == "liveness"
+    assert member["check_in_progress"] is False and member["check_id"] is None
+    assert rooms.end_check(member) is None
+    assert rooms.check_active(None) is False
+
+
+def test_snapshot_never_shows_a_check(monkeypatch):
+    """Other members must not learn that a check is running."""
+    monkeypatch.setattr(rooms.time, "time", lambda: 1000.0)
+    room_id = rooms.create_room()
+    rooms.join_room(room_id, "m-a", "9000000001", "A")
+    rooms.start_check(rooms.get_room(room_id)["members"]["m-a"], "chk-1", "occlusion", 1000.0, 1020.0)
+    (entry,) = rooms.snapshot(room_id)
+    assert not [key for key in entry if key.startswith("check_")]

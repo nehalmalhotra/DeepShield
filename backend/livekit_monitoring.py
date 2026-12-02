@@ -13,6 +13,7 @@ import numpy as np
 from livekit import api as livekit_api
 from livekit import rtc
 
+import appearance
 import cv_engine
 import ml_signals
 import rooms
@@ -80,6 +81,11 @@ def _recheck_seconds():
 # the latest distance replaces the join distance. 0 disables it (the join
 # distance is then kept for the whole call). Default, not a calibrated value.
 FACE_RECHECK_SECONDS = _recheck_seconds()
+# Appearance checks (appearance/): only while one is enabled (a registered
+# check with a weight above 0), one decoded single-face frame every this many
+# seconds is added to a short buffer and the checks are scored on it.
+APPEARANCE_SAMPLE_SECONDS = 2.0
+APPEARANCE_LIVE_FRAMES = 5
 # Known-box dlib encoder (patchable in tests). One re-check at a time across
 # the whole server: the encoder process is shared with join verification
 # and enrollment, so a busy encoder skips the re-check instead of queueing.
@@ -751,21 +757,48 @@ def process_livekit_video_frame(
     }
 
 
-def _face_distance_to_template(frame, landmarks, enrolled_encoding):
-    """Distance from the enrolled template to the one frontal face in a
-    quality-approved frame, or None when the frame is not usable. Runs off
-    the event loop; the encoder itself runs in the dlib worker process."""
-    if frame is None or not landmarks or not cv_engine.is_identity_frontal(landmarks):
-        return None
+def _face_recheck_sample(frame, landmarks, enrolled_encoding):
+    """(distance or None, status, detail) for one in-call face re-check
+    frame. status: "measured", "no_frame", "not_frontal", "no_box",
+    "encoding_failed" or "invalid_distance"; detail has the frame and
+    face-box size (pixels) and the yaw/pitch proxies, for FACE_RECHECK.
+    Runs off the event loop; the encoder runs in the dlib worker process."""
+    detail = {"frame": None, "box": None, "yaw": None, "pitch": None}
+    if frame is None or not landmarks:
+        return None, "no_frame", detail
+    detail["frame"] = (int(frame.shape[1]), int(frame.shape[0]))
+    pose = cv_engine.head_pose_proxies(landmarks)
+    if pose is not None:
+        detail["yaw"], detail["pitch"] = pose
+    if not cv_engine.is_identity_frontal(landmarks):
+        return None, "not_frontal", detail
     box = cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
     if box is None:
-        return None
+        return None, "no_box", detail
+    top, right, bottom, left = box
+    detail["box"] = (right - left, bottom - top)
     try:
         encoding = validate_face_encoding(FACE_ENCODER(frame, box))
     except FaceEncodingError:
-        return None
+        return None, "encoding_failed", detail
     distance = _finite(sessions.l2_distance(enrolled_encoding, encoding))
-    return distance if distance is not None and distance >= 0 else None
+    if distance is None or distance < 0:
+        return None, "invalid_distance", detail
+    return distance, "measured", detail
+
+
+def _face_distance_to_template(frame, landmarks, enrolled_encoding):
+    """Distance from the enrolled template to the one frontal face in a
+    quality-approved frame, or None when the frame is not usable."""
+    return _face_recheck_sample(frame, landmarks, enrolled_encoding)[0]
+
+
+def _log_size(size):
+    return "N/A" if not size else f"{size[0]}x{size[1]}"
+
+
+def _log_value(value, digits=4):
+    return "N/A" if value is None else f"{value:.{digits}f}"
 
 
 def _record_rejected_frame(
@@ -796,6 +829,7 @@ class ParticipantPipeline:
         baseline_log_detail=None,
         enrollment_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT,
         enrolled_encoding=None,
+        appearance_features=None,
     ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
@@ -810,9 +844,22 @@ class ParticipantPipeline:
         # Enrolled face template, for the in-call face re-check only.
         self.enrolled_encoding = enrolled_encoding
         self.last_face_check_monotonic = None
+        # Appearance checks: the user's stored entries ({} for a legacy
+        # user) and the latest combined score (None = no judgement).
+        self.appearance_features = appearance_features or {}
+        self.appearance_enabled = appearance.any_enabled()
+        self.appearance_frames = []
+        self.appearance_score = None
+        self.last_appearance_monotonic = None
         self.last_dashboard = None
         self.last_dashboard_monotonic = None
         self.last_valid_monotonic = None
+        # Check in progress (rooms.start_check): the last fused result before
+        # it, the result held while it runs, and when the check paused the
+        # behavioural staleness clocks (monotonic).
+        self.last_fused = None
+        self.held_fused = None
+        self.check_paused_monotonic = None
         self._logged_deviation_reason = ()
         # Verification window and the last real behavioral assessment.
         self.track_started_monotonic = None
@@ -912,6 +959,24 @@ class ParticipantPipeline:
         self.last_dashboard = dashboard
         return dashboard
 
+    def appearance_due(self, now):
+        return self.appearance_enabled and (
+            self.last_appearance_monotonic is None
+            or now - self.last_appearance_monotonic >= APPEARANCE_SAMPLE_SECONDS
+        )
+
+    async def update_appearance(self, frame_bgr, landmarks, now):
+        """Add one frame to the appearance buffer and rescore it."""
+        self.appearance_frames = [
+            *self.appearance_frames,
+            {"image_bgr": frame_bgr, "landmarks": landmarks, "timestamp": now},
+        ][-APPEARANCE_LIVE_FRAMES:]
+        self.appearance_score = await asyncio.to_thread(
+            appearance.appearance_score,
+            list(self.appearance_frames),
+            self.appearance_features,
+        )
+
     def face_recheck_due(self, now):
         evidence = (self.member or {}).get("trust_evidence")
         return (
@@ -936,8 +1001,8 @@ class ParticipantPipeline:
             return
         _face_recheck_in_flight = True
         try:
-            distance = await asyncio.to_thread(
-                _face_distance_to_template, frame, landmarks, self.enrolled_encoding
+            distance, status, detail = await asyncio.to_thread(
+                _face_recheck_sample, frame, landmarks, self.enrolled_encoding
             )
         except Exception:
             logger.exception(
@@ -948,15 +1013,69 @@ class ParticipantPipeline:
             return
         finally:
             _face_recheck_in_flight = False
+        # One line per sample, measured or not: distance, threshold, the
+        # dashboard's face-match score, frame / face size and pose.
+        threshold = evidence.get("face_threshold")
+        score = verification_fusion.face_match_score(distance, threshold)
+        logger.info(
+            "FACE_RECHECK room=%s participant=%s status=%s distance=%s "
+            "threshold=%s face_match_score=%s frame=%s face_box=%s yaw=%s pitch=%s",
+            self.room_id, self.identity, status, _log_value(distance),
+            _log_value(threshold, 2), _log_value(score, 2),
+            _log_size(detail["frame"]), _log_size(detail["box"]),
+            _log_value(detail["yaw"], 3), _log_value(detail["pitch"], 3),
+        )
         if distance is None:
             return
         evidence["face_distance"] = distance
         evidence["face_source"] = "recheck"
         evidence["face_checked_at"] = time.time()
 
+    def check_phase(self):
+        """"active" while this participant's check runs, "expired" when its
+        deadline passed without it ending, else None."""
+        member = self.member or {}
+        if not member.get("check_in_progress"):
+            return None
+        return "active" if rooms.check_active(member) else "expired"
+
+    def track_check_pause(self, now):
+        """True while a check runs. Its duration is taken out of the
+        behavioural staleness clocks when it ends, so a check neither ages
+        out the last assessment nor reads as a camera gap. The 15 s
+        verification window (track_started_monotonic) is never touched."""
+        active = self.check_phase() == "active"
+        if active and self.check_paused_monotonic is None:
+            self.check_paused_monotonic = now
+        elif not active and self.check_paused_monotonic is not None:
+            paused = max(0.0, now - self.check_paused_monotonic)
+            self.check_paused_monotonic = None
+            if self.last_assessed_monotonic is not None:
+                self.last_assessed_monotonic += paused
+            if self.last_valid_monotonic is not None:
+                self.last_valid_monotonic += paused
+        return active
+
     def verification(self):
-        """Fused result over the signals available right now."""
+        """Fused result over the signals available right now.
+
+        While a check runs, the last result from before it is returned
+        unchanged, marked check_in_progress (the outgoing video is a held
+        frame, nothing new can be judged). Past the check's deadline
+        without a result, the check counts as a failed liveness attempt
+        until the server resolves it."""
         now = time.monotonic()
+        self.track_check_pause(now)
+        phase = self.check_phase()
+        if phase == "active":
+            if self.held_fused is None:
+                self.held_fused = self.last_fused or self._fuse(now)
+            return {**self.held_fused, "check_in_progress": True}
+        self.held_fused = None
+        self.last_fused = self._fuse(now, check_expired=phase == "expired")
+        return self.last_fused
+
+    def _fuse(self, now, check_expired=False):
         behavioral = None
         if (
             self.last_assessed_risk is not None
@@ -986,6 +1105,7 @@ class ParticipantPipeline:
                     self.room_id, self.identity
                 ),
                 "liveness": evidence_signals["liveness"],
+                "appearance": self.appearance_score,
             },
             window_elapsed,
             baseline_unavailable_reason=(
@@ -993,7 +1113,7 @@ class ParticipantPipeline:
                 if deviation_reason in verification_fusion.BASELINE_UNAVAILABLE_REASONS
                 else None
             ),
-            **overrides,
+            **{**overrides, **({"liveness_failed": True} if check_expired else {})},
         )
         if fused["status"] != self._logged_verification:
             self._logged_verification = fused["status"]
@@ -1019,10 +1139,17 @@ class ParticipantPipeline:
         return fused
 
     def deviation_reason(self):
+        # During a check the age stops at the check's start (no frames are
+        # analysed then, by design).
+        reference = (
+            self.check_paused_monotonic
+            if self.check_paused_monotonic is not None
+            else time.monotonic()
+        )
         age = (
             None
             if self.last_valid_monotonic is None
-            else time.monotonic() - self.last_valid_monotonic
+            else reference - self.last_valid_monotonic
         )
         return deviation_unavailable_reason(
             user_found=self.user_found,
@@ -1136,6 +1263,7 @@ class ParticipantPipeline:
             format=rtc.VideoBufferType.RGB24,
         )
         self.room_monitor.streams.add(stream)
+        received_size = None
         try:
             while self.track_sid == track.sid:
                 try:
@@ -1154,6 +1282,20 @@ class ParticipantPipeline:
                     }
                     await self.room_monitor.service.publish(self.summary())
                     continue
+                size = (
+                    getattr(frame_event.frame, "width", None),
+                    getattr(frame_event.frame, "height", None),
+                )
+                if all(isinstance(v, int) for v in size) and size != received_size:
+                    # The resolution LiveKit delivers (before any downscale
+                    # for analysis): on the first frame and on every change.
+                    logger.info(
+                        "TRACK_RESOLUTION room=%s participant=%s track=%s "
+                        "width=%d height=%d previous=%s",
+                        self.room_id, self.identity, track.sid, size[0], size[1],
+                        _log_size(received_size),
+                    )
+                    received_size = size
                 stale_timestamp = (
                     self.last_media_timestamp_us is not None
                     and frame_event.timestamp_us <= self.last_media_timestamp_us
@@ -1164,6 +1306,17 @@ class ParticipantPipeline:
                 if now - self.last_analysis_monotonic < ANALYSIS_INTERVAL_SECONDS:
                     continue
                 self.last_analysis_monotonic = now
+                if self.track_check_pause(now):
+                    # Check in progress: the participant's outgoing video is
+                    # a held frame. Nothing is analysed: no behaviour, no
+                    # GenConViT sample, no face re-check. The held result is
+                    # still published so the room sees the check.
+                    self.video_track_status = "subscribed"
+                    self.latest_frame_at = datetime.now(timezone.utc).isoformat()
+                    if now - self.last_publish_monotonic >= 1.0:
+                        self.last_publish_monotonic = now
+                        await self.room_monitor.service.publish(self.summary())
+                    continue
                 frame_hash = hashlib.sha256(frame_event.frame.data).hexdigest()
                 frame_id = f"{track.sid}:{frame_event.timestamp_us}"
                 timestamp_ms = now * 1000.0
@@ -1216,6 +1369,7 @@ class ParticipantPipeline:
                         }
                     else:
                         face_due = self.face_recheck_due(now)
+                        appearance_due = self.appearance_due(now)
                         frame_work_args = (
                             frame_event.frame,
                             self.behavioral_state,
@@ -1230,8 +1384,21 @@ class ParticipantPipeline:
                             deepfake_due,
                             face_tracker,
                             self.enrollment_aspect,
-                            face_due,
+                            face_due or appearance_due,
                         )
+                        if (
+                            appearance_due
+                            and result.get("valid")
+                            and result.get("face_frame_bgr") is not None
+                        ):
+                            self.last_appearance_monotonic = now
+                            self.room_monitor.spawn(
+                                self.update_appearance(
+                                    result["face_frame_bgr"],
+                                    result["face_landmarks"],
+                                    now,
+                                )
+                            )
                         if (
                             face_due
                             and result.get("valid")
@@ -1519,6 +1686,7 @@ class RoomMonitor:
             baseline_log_detail = []
             enrollment_aspect = FALLBACK_ENROLLMENT_FRAME_ASPECT
             enrolled_encoding = None
+            appearance_features = {}
         else:
             user_found = isinstance(user, dict)
             profile = user.get("behavioral_profile") if user_found else None
@@ -1544,6 +1712,9 @@ class RoomMonitor:
                 )
             except FaceEncodingError:
                 enrolled_encoding = None
+            # Legacy users have no appearance_features: {} and every
+            # baseline appearance check is skipped for them.
+            appearance_features = appearance.load_appearance_features(user)
 
         pipeline = ParticipantPipeline(
             self,
@@ -1555,6 +1726,7 @@ class RoomMonitor:
             baseline_log_detail=baseline_log_detail,
             enrollment_aspect=enrollment_aspect,
             enrolled_encoding=enrolled_encoding,
+            appearance_features=appearance_features,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())

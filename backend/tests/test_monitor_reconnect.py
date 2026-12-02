@@ -79,36 +79,42 @@ def test_reconnect_resumes_the_same_pending_challenge_without_detector_state(cli
     assert main.CALL_TOKENS[token]["challenge_prompt"] is not None
 
 
-def test_challenge_deadline_lapsing_while_disconnected_revokes_liveness_session(client, monkeypatch):
+def test_attempts_lapsing_while_disconnected_retry_then_fail_without_revoking(client, monkeypatch):
     monkeypatch.setattr(main, "CHALLENGE_INTERVAL_SECONDS", 120.0)
     monkeypatch.setattr(main, "CHALLENGE_TIMEOUT_SECONDS", 20.0)
     token = _call_token()
+    real_time = main.time.time
+    lapse = main.CHALLENGE_TIMEOUT_SECONDS + 1
 
     with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()
         websocket.receive_json()
         assert websocket.receive_json()["state"] == "unknown"
-        assert websocket.receive_json()["type"] == "challenge"
+        first = websocket.receive_json()
+        assert (first["type"], first["attempt"]) == ("challenge", 1)
 
-    # Disconnected past the challenge deadline.
-    real_time = main.time.time
-    monkeypatch.setattr(
-        main.time, "time", lambda: real_time() + main.CHALLENGE_TIMEOUT_SECONDS + 1,
-    )
+    # Disconnected past attempt 1's deadline: on reconnect attempt 2 follows.
+    monkeypatch.setattr(main.time, "time", lambda: real_time() + lapse)
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
+        websocket.receive_json()  # room_snapshot
+        websocket.receive_json()  # monitoring_snapshot
+        status = websocket.receive_json()
+        assert status["liveness_status"] == "pending"
+        second = websocket.receive_json()
+        assert (second["type"], second["attempt"]) == ("challenge", 2)
+        assert second["check_id"] == first["check_id"]
 
-    websocket = client.websocket_connect(f"/call/monitor?token={token}")
-    websocket.__enter__()
-    try:
+    # Disconnected past attempt 2's deadline too: the check failed.
+    monkeypatch.setattr(main.time, "time", lambda: real_time() + 2 * lapse)
+    with client.websocket_connect(f"/call/monitor?token={token}") as websocket:
         websocket.receive_json()  # room_snapshot
         websocket.receive_json()  # monitoring_snapshot
         status = websocket.receive_json()
         assert status["state"] == "unknown"
         assert status["liveness_status"] == "failed"
-    finally:
-        try:
-            websocket.__exit__(None, None, None)
-        except Exception:
-            pass
+        assert status["liveness_reason"] == "challenge_timeout"
 
-    assert main.CALL_TOKENS[token]["challenge_prompt"] is None
-    assert main.CALL_TOKENS[token]["revoked"] is True
+    record = main.CALL_TOKENS[token]
+    assert record["challenge_prompt"] is None
+    assert record["check"] is None
+    assert record["revoked"] is False

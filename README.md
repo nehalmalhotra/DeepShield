@@ -46,7 +46,7 @@ have anticipated, while matching the face and behavior they enrolled with?
 | ---- | ------------ |
 | **1. Phone OTP (simulated)** | The user enters a name and phone number and receives a 6-digit OTP (5-minute expiry, 3 attempts, 30-second resend cooldown). **There is no SMS provider:** in development the OTP is printed to the backend terminal and returned in the response. A verified OTP issues a JWT. |
 | **2. Consented enrollment** | The user must tick an explicit biometric-processing consent before any camera step. Enrollment is a 3-dot **gaze-following** challenge followed by **3 action prompts**, chosen at random from 31 face actions (blink, smile, head turn, nod, eyebrow raise, open mouth, and sequential, simultaneous or timed combinations) plus a hand-over-face **occlusion** prompt. The server runs MediaPipe Face Mesh (with iris landmarks) and MediaPipe Hands on the submitted frames to check each action. It computes dlib 128-D face encodings (via `face_recognition`) on frontal, single-face frames. When enrollment completes, the server stores a **face template** (the mean of the step encodings) and a **behavioral profile** built from Face Mesh landmark features (eye aspect ratio, mouth aspect ratio, blink timing, yaw/pitch/roll). |
-| **3. Join-time re-verification** | Before every call the user passes a fresh 2-dot gaze challenge (up to 5 attempts per dot), followed by `/call/join-verify`. Every gaze step and every join frame must match the enrolled template and each other (Euclidean distance < `JOIN_FACE_MATCH_THRESHOLD`, default 0.6). Users without an enrollment are refused (`not_enrolled`). Success issues a call token valid for 1 hour. |
+| **3. Join-time re-verification** | Before every call the user passes a fresh 3-dot gaze challenge (up to 2 tries, each a fresh 3-dot sequence; any missed dot ends that try), followed by `/call/join-verify`. Every gaze step and every join frame must match the enrolled template and each other (Euclidean distance < `JOIN_FACE_MATCH_THRESHOLD`, default 0.6). Users without an enrollment are refused (`not_enrolled`). Success issues a call token valid for 1 hour. |
 | **4. Room and media** | With the call token the user creates a room (6-character code) or joins one by code. The backend then issues a room-scoped LiveKit participant token (5-minute TTL; camera and microphone publish and subscribe only, with no room-admin rights). |
 | **5. In-call monitoring** | The backend joins each LiveKit room as a **hidden, subscribe-only participant** and analyzes each participant's camera track server-side, so client-submitted frames are never trusted for monitoring. Live landmark features are compared with that participant's enrolled baseline (behavioral consistency). If enabled, GenConViT adds an advisory visual signal. The two are fused into one result per participant (see [Detection signals](#detection-signals)). |
 | **6. In-call liveness challenges** | At random intervals (default 120 s, ±25%) the server issues a new challenge. Every third challenge is an occlusion prompt; the others are random action prompts. The user has 20 s to respond. **A failed or timed-out action challenge revokes the call token:** the monitor socket closes with code 4403, room routes reject the token, the room is notified, and the user must pass join verification again. A failed occlusion challenge is recorded as `insufficient` and does not revoke the token. |
@@ -143,7 +143,7 @@ deepshield/
 │   ├── scripts/             # Smoke test, latency benches, gaze log analysis
 │   └── tests/               # pytest suite
 ├── frontend/                # React 19 + Vite 8 SPA (login, enrollment, profile, call join, call room)
-├── certs/                   # mkcert development certificate for the Vite HTTPS dev server
+├── certs/                   # your local mkcert dev certificate for Vite HTTPS (generated, not committed)
 ├── cv/extractors/           # Early prototypes (blink, head pose, rPPG); NOT used by the backend
 ├── ml/inference/            # Early baseline-builder prototype; NOT used by the backend
 └── docs/                    # ws-protocol.md, audit and diagnosis notes
@@ -295,21 +295,35 @@ npm run dev
 
 The same commands work in bash. Open **https://localhost:5173**.
 
-- **HTTPS is required.** Browsers allow camera access (getUserMedia) only on a
-  secure origin. `frontend/vite.config.js` serves the dev server over HTTPS
-  with the certificate in `certs/` (`deepshield.pem`, `deepshield-key.pem`).
-  That certificate was generated with [mkcert](https://github.com/FiloSottile/mkcert)
-  on one team laptop and covers `localhost`, `127.0.0.1` and `192.168.137.1`.
-  On any other machine the browser warns that the certificate authority is not
-  trusted. Either accept the warning, or generate your own trusted
-  certificate:
+- **HTTPS is required, and you generate the certificate yourself.** Browsers
+  allow camera access (getUserMedia) only on a secure origin.
+  `frontend/vite.config.js` serves the dev server over HTTPS with
+  `certs/deepshield.pem` and `certs/deepshield-key.pem`, and refuses to start
+  without them. The private key is **not in the repository** (`.gitignore`
+  excludes `certs/*.pem` and other key files), so every machine creates its
+  own pair once, from the repository root, with
+  [mkcert](https://github.com/FiloSottile/mkcert)
+  (`winget install FiloSottile.mkcert`, `choco install mkcert`,
+  `brew install mkcert`, or a release binary):
 
   ```powershell
+  New-Item -ItemType Directory -Force certs
   mkcert -install
   mkcert -key-file certs/deepshield-key.pem -cert-file certs/deepshield.pem localhost 127.0.0.1 <your-LAN-IP>
   ```
 
-  These files are development-only. Never reuse them anywhere else.
+  ```bash
+  mkdir -p certs
+  mkcert -install
+  mkcert -key-file certs/deepshield-key.pem -cert-file certs/deepshield.pem localhost 127.0.0.1 <your-LAN-IP>
+  ```
+
+  `mkcert -install` adds a local root CA to this machine's trust store, so the
+  browser here trusts the certificate without a warning. Include every
+  address other devices will use (for Windows Mobile Hotspot, usually
+  `192.168.137.1`). These files are development-only: never commit them and
+  never reuse them anywhere else. A dev key was committed in the past and is
+  still in Git history, so do not trust or reuse that old certificate.
 - **The Vite proxy reaches the backend over plain HTTP.** The frontend calls
   relative paths (`/auth`, `/config`, `/profile`, `/enroll`, `/call`). Vite
   proxies them to `http://localhost:8000`, and the `/call/monitor` and
@@ -336,8 +350,8 @@ browser.
    prints the network URL.
 3. Find laptop A's LAN IP (`ipconfig` in PowerShell, `ip addr` or `ifconfig`
    in bash). If laptop A shares its connection through Windows Mobile Hotspot,
-   the address is usually `192.168.137.1`, which the committed certificate
-   already covers.
+   the address is usually `192.168.137.1`. Make sure the certificate you
+   generated in step 4 of the one-machine setup includes it.
 4. Allow inbound TCP 5173 on laptop A (PowerShell as Administrator):
 
    ```powershell
@@ -485,9 +499,9 @@ are optional. Booleans must be exactly `true` or `false`.
 | Fusion | `DEEPSHIELD_FUSION_WEIGHT_BEHAVIORAL` (0.8), `DEEPSHIELD_FUSION_WEIGHT_GENCONVIT` (0.2), `DEEPSHIELD_FUSION_MIN_AVAILABLE_WEIGHT` (0.5), `DEEPSHIELD_FUSION_VERIFIED_MIN_SCORE` (0.5), `DEEPSHIELD_VERIFICATION_WINDOW_SECONDS` (15), `DEEPSHIELD_FUSION_BEHAVIORAL_MAX_AGE_SECONDS` (5) | `verification_fusion.py` |
 | Verification CSV | `DEEPSHIELD_VERIFICATION_CSV` (true), `DEEPSHIELD_VERIFICATION_CSV_PATH` (`backend/logs/verification_results.csv`), `DEEPSHIELD_VERIFICATION_TRIAL_LABEL` (empty) | `verification_log.py` |
 | In-call challenges | `CHALLENGE_INTERVAL_SECONDS` (120), `CHALLENGE_TIMEOUT_SECONDS` (20), `OCCLUSION_CAPTURE_SECONDS` (8), `OCCLUSION_REQUIRED_CONSECUTIVE_FRAMES` (3), `OCCLUSION_RELEASE_CONSECUTIVE_FRAMES` (2) | `api/main.py` |
-| Enrollment | `ACTION_RESPONSE_WINDOW_MS` (4000), `ACTION_NETWORK_GRACE_MS` (1500), `HEAD_MOVE_FACE_LOSS_MAX_MS` (1000), `ENROLLMENT_OCCLUSION_REQUIRED_MS` (3000), `GAZE_JOIN_MAX_ATTEMPTS_PER_STEP` (5) | `sessions.py` |
+| Enrollment | `ACTION_RESPONSE_WINDOW_MS` (4000), `ACTION_NETWORK_GRACE_MS` (1500), `HEAD_MOVE_FACE_LOSS_MAX_MS` (1000), `ENROLLMENT_OCCLUSION_REQUIRED_MS` (3000), `GAZE_JOIN_MAX_SEQUENCES` (2), `GAZE_ENROLL_MAX_SEQUENCES` (3) | `sessions.py` |
 | Identity sampling | `IDENTITY_MAX_SAMPLES_PER_STEP` (6), `IDENTITY_MAX_ABS_YAW` (0.25), `IDENTITY_MAX_ABS_PITCH` (0.30) | `api/main.py`, `cv_engine.py` |
-| Gaze | `GAZE_MOVEMENT_MIN_X` (0.04), `GAZE_MOVEMENT_MIN_Y` (0.03), `GAZE_OPPOSITE_MOVEMENT_MAX_Y` (0.03), `GAZE_OFF_AXIS_MAX_DRIFT` (0.35), `GAZE_TARGET_AXIS_EPS` (0.5), `GAZE_BASELINE_FRAMES` (3), `MIN_FRAMES_FOR_GAZE_CHECK` (3) | `cv_engine.py` |
+| Gaze | `GAZE_MOVEMENT_MIN_X` (0.04), `GAZE_MOVEMENT_MIN_Y` (0.03), `GAZE_VERTICAL_MODE` (off), `GAZE_MIN_REACTION_MS` (120), `GAZE_MAX_REACTION_MS` (1000), `GAZE_OFF_AXIS_MAX_DRIFT` (0.35), `GAZE_TARGET_AXIS_EPS` (0.5), `GAZE_BASELINE_FRAMES` (3), `MIN_FRAMES_FOR_GAZE_CHECK` (3) | `cv_engine.py` |
 | Behavioral features | `BEHAVIORAL_CLOSED_EAR_THRESHOLD` (0.12), `BEHAVIORAL_OPEN_EAR_THRESHOLD` (0.20), `BEHAVIORAL_MIN_OBSERVATION_WINDOW_MS` (1000) | `validators/behavioralFeatures.py` |
 | Behavioral profile | `BEHAVIORAL_MIN_BASELINE_SESSIONS` (3, min 2), `BEHAVIORAL_MIN_SESSION_OBSERVATION_MS` (1000), `BEHAVIORAL_MAX_INVALID_FRAME_RATIO` (0.25), `BEHAVIORAL_MAX_DUPLICATE_FRAME_RATIO` (0.25), `BEHAVIORAL_MAX_CROSS_SESSION_CV` (0.50), `BEHAVIORAL_MAX_YAW_PITCH_STD` (0.25), `BEHAVIORAL_MAX_ROLL_CIRCULAR_STD_RAD` (0.35), plus per-feature `BEHAVIORAL_MIN_<FEATURE>_SESSIONS` and `BEHAVIORAL_MIN_<FEATURE>_OBSERVATIONS` for EAR, MAR, BLINK_DURATION, BLINK_INTERVAL, BLINK_FREQUENCY, YAW, PITCH, ROLL | `validators/behavioralProfile.py` |
 | Live deviation | `BEHAVIORAL_RISK_MIN_OBSERVATION_MS` (1000), `BEHAVIORAL_RISK_MIN_VALID_FRAMES` (5), `BEHAVIORAL_RISK_MAX_INVALID_RATIO` (0.25), `BEHAVIORAL_RISK_MAX_DUPLICATE_RATIO` (0.25), `BEHAVIORAL_RISK_MIN_COVERAGE` (0.60), `BEHAVIORAL_RISK_ELEVATED_THRESHOLD` (0.65), `BEHAVIORAL_RISK_MIN_DEVIATING_FEATURES` (2), `BEHAVIORAL_POSITIVE_RELATIVE_DEVIATION` (0.25), `BEHAVIORAL_YAW_PITCH_Z_THRESHOLD` (2.5), `BEHAVIORAL_YAW_PITCH_FLOOR_STD` (0.05), `BEHAVIORAL_ROLL_ANGLE_THRESHOLD_DEGREES` (15) | `validators/behavioralRisk.py` |

@@ -13,7 +13,7 @@ Contract for the browser call client. The in-call behavioral analysis source is 
 
 JWT claims: `phone` (string), `name` (string or null), `iat` (int, unix s), `exp` (int, unix s). Algorithm `JWT_ALGORITHM` (default `HS256`).
 
-A call token is bound to one authenticated room member. Visual deepfake detection is currently unavailable and does not produce a GREEN/YELLOW/RED result. A failed or timed-out facial liveness challenge revokes the call token; recovery requires a new `POST /call/join-verify`.
+A call token is bound to one authenticated room member. Visual deepfake detection is currently unavailable and does not produce a GREEN/YELLOW/RED result. A liveness check gets two attempts; when both fail, the participant's badge is red until a later check passes. A failed check never revokes the call token or ends the call.
 WebSocket payloads are subject to `MAX_WS_MESSAGE_BYTES`, per-token message
 limits, and per-token frame limits. Only explicit liveness-challenge images are
 accepted from the browser; ordinary browser monitoring frames are rejected.
@@ -42,18 +42,18 @@ On accept, the server sends, in order:
 3. `status` — always. Detector state starts and remains `unknown` until validated detector evidence exists.
 4. `challenge` or `occlusion_challenge` — if one was outstanding when the socket dropped.
 
-A facial challenge whose `timeout_seconds` elapsed while disconnected revokes the call token and sends a failed liveness status. An occlusion challenge times out to a separate `occlusion_result`; it does not independently revoke the call token.
+An attempt whose `timeout_seconds` elapsed while disconnected counts as a timed-out attempt: after a first attempt, the second attempt (item 4) is issued on connect; after the last one, the `status` carries `liveness_status: "failed"` with `liveness_reason: "challenge_timeout"` (an occlusion attempt reports through a separate `occlusion_result`). Nothing revokes the call token.
 
 ### Close codes
 
 | Code | Meaning | Client action |
 |---|---|---|
 | 4401 | Call token unknown, expired (past TTL), or missing | Re-run `POST /call/join-verify`. Message: "Session expired, re-verify" |
-| 4403 | Call token revoked by failed or timed-out facial liveness | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
+| 4403 | Call token revoked (no liveness outcome revokes a token; the code remains for tokens revoked by the server) | Re-run `POST /call/join-verify`. Message: "Verification failed — you must re-verify to rejoin" |
 | 1000 | Normal closure (client-initiated) | None |
 | other / abnormal | Transport failure | Reconnect with the same token, backoff 1 s, 2 s, 4 s, max 3 attempts, then treat as 4401 |
 
-4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time; 4403 is sent **after** accept when liveness fails.
+4401 and 4403 are sent **before** the handshake is accepted when the token is bad at connect time.
 
 ---
 
@@ -98,13 +98,11 @@ Every `frame` message receives `{"type":"error","detail":"client_frames_not_auth
 Outside the debug gate the result is server-decided: `frames` are run through the CV engine against the active prompt, and a response whose `frames` are absent, empty, or contain no detectable face resolves as **failed** regardless of `passed`.
 
 Join gaze sessions must contain at least `GAZE_JOIN_DOT_COUNT` dots (currently
-2), reveal and verify each dot in order, and pass every dot using server-side
+3), reveal and verify each dot in order, and pass every dot using server-side
 gaze analysis. The join gate consumes a valid session once. A client-supplied
 `passed` field is not part of the gaze verification request and is rejected.
 
-A facial challenge response is accepted only while a server-issued challenge is pending. Failure revokes the call token and closes the socket 4403; success updates liveness status only and does not set detector state to GREEN.
-
-Produces exactly one `status` reply.
+A facial challenge response is accepted only while a server-issued challenge is pending. Success updates liveness status only and does not set detector state to GREEN. A failed first attempt is answered with the second attempt's `challenge` (a different prompt, same `check_id`); a pass, or a failed last attempt, is answered with exactly one `status` reply. The socket stays open either way.
 
 ### `occlusion_frame`
 
@@ -127,7 +125,7 @@ An `occlusion_frame` is accepted only for the currently pending server-issued ch
 {"type": "occlusion_finish", "challenge_id": "server-issued-id"}
 ```
 
-`occlusion_finish` closes the active capture window for that challenge. A missing, stale, already completed, or mismatched challenge ID is rejected. Occlusion outcomes are informational and do not alone revoke a call token.
+`occlusion_finish` closes the active capture window for that challenge. A missing, stale, already completed, or mismatched challenge ID is rejected. No occlusion outcome revokes a call token.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
@@ -165,18 +163,22 @@ Any other `type` produces `{"type": "error", "detail": "unknown_message_type"}`.
 | `score` | number | yes | Always `null` until a validated visual detector exists. |
 | `signals` | object | yes | Always `null` until genuine detector signals exist. |
 | `liveness_status` | string | no | `"passed"` \| `"pending"` \| `"failed"` \| `"insufficient"`. Separate from visual detection. |
+| `liveness_reason` | string | — | Present only with a final `"failed"`: `"challenge_failed"` or `"challenge_timeout"`. |
 | `visual_deepfake_detection_status` | string | no | `"not_implemented"`. |
 
-Sent on connect and after liveness challenge responses. Liveness failure sends the final status before closing with 4403; it does not change `state` to red.
+Sent on connect and after a check's final facial attempt. A failed check does not change `state` and does not close the socket.
 
 ### `challenge`
 
 ```json
 {
   "type": "challenge",
+  "check_id": "server-issued-id",
+  "attempt": 1,
+  "max_attempts": 2,
   "prompt": "blink_smile",
   "timeout_seconds": 20.0,
-  "duration_seconds": 5.0,
+  "duration_seconds": 4.0,
   "remaining_seconds": 20.0
 }
 ```
@@ -184,9 +186,12 @@ Sent on connect and after liveness challenge responses. Liveness failure sends t
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"challenge"` |
+| `check_id` | string | no | Server-issued ID of this check. The same for both attempts and unchanged on a reconnect re-issue. Only the checked participant ever receives it. |
+| `attempt` | integer | no | 1, or 2 for the second attempt after a failed, timed-out or unjudgeable first one. |
+| `max_attempts` | integer | no | Attempts per check (2). |
 | `prompt` | string | no | Prompt key, one of §7. |
 | `timeout_seconds` | number | no | `CHALLENGE_TIMEOUT_SECONDS` (default 20.0). The full window: the server stops waiting this long after the challenge was **first issued**. Constant across re-issues. |
-| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else 5.0. |
+| `duration_seconds` | number | no | Seconds of video the client should record for this prompt. From the CV engine's `THRESHOLDS[prompt]["duration"]` where defined, else `CHALLENGE_CAPTURE_SECONDS` (default 4.0). |
 | `remaining_seconds` | number | no | **What to count down from.** Equals `timeout_seconds` on a first issue; on a reconnect re-issue it is `max(0, timeout_seconds - elapsed since the challenge was first issued)`. Never negative. |
 
 Issued to an authenticated member of a call room when `CHALLENGE_INTERVAL_SECONDS` (default 120 seconds, jittered by ±25%) have elapsed since room join or the previous challenge resolution. Scheduling is independent of detector state and behavioral risk. No second challenge is issued while either challenge type is pending.
@@ -198,6 +203,9 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 ```json
 {
   "type": "occlusion_challenge",
+  "check_id": "server-issued-check-id",
+  "attempt": 1,
+  "max_attempts": 2,
   "challenge_id": "server-issued-id",
   "prompt": "cover_left_eye",
   "instruction": "Cover your LEFT eye with your hand.",
@@ -211,7 +219,10 @@ Re-issued on reconnect while outstanding, with `prompt`, `timeout_seconds` and `
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"occlusion_challenge"` |
-| `challenge_id` | string | no | Unique server-issued ID, reused only when re-issuing this pending challenge after reconnect. |
+| `check_id` | string | no | The check's ID, the same for both attempts. Only the checked participant ever receives it. |
+| `attempt` | integer | no | 1, or 2 for the second attempt. |
+| `max_attempts` | integer | no | Attempts per check (2). |
+| `challenge_id` | string | no | Unique server-issued ID of this attempt, reused only when re-issuing it after reconnect. Frames and `occlusion_finish` carry this ID. |
 | `prompt` | string | no | One of the six occlusion action keys. |
 | `instruction` | string | no | Human-readable instruction for the selected action. |
 | `timeout_seconds` | number | no | Server deadline from initial issue. |
@@ -236,7 +247,7 @@ During frame capture the server sends `occlusion_progress` with status `waiting_
 
 ### `occlusion_result`
 
-The final status is `occlusion_verified`, `failed`, or `insufficient_camera_quality`, with a non-sensitive `reason_code` and the current call `state`.
+The attempt's status is `occlusion_verified`, `failed`, or `insufficient_camera_quality`, with a non-sensitive `reason_code`, the `attempt` number, whether it is `final`, and the current call `state`. When `final` is `false`, the second attempt's `occlusion_challenge` (a different action, with different wording) follows at once.
 
 ```json
 {
@@ -244,13 +255,59 @@ The final status is `occlusion_verified`, `failed`, or `insufficient_camera_qual
   "challenge_id": "server-issued-id",
   "status": "occlusion_verified",
   "reason_code": "challenge_passed",
+  "attempt": 1,
+  "final": true,
   "state": "unknown"
 }
 ```
 
 Neither message contains face or hand landmarks, raw frames, biometric baselines, or internal thresholds.
 
-Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious and one failed occlusion challenge does not disconnect the participant.
+Passing a hand/face challenge requires server-side spatial landmark overlap and the requested temporal sequence. Static-region actions require an initial clear view, consecutive target-region occlusion frames, and a release; movement actions require a directional hand path across the face. Poor-quality or insufficient frames are not treated as suspicious, and no occlusion outcome disconnects the participant.
+
+### Checks in progress
+
+While a participant's check runs (from issue until it ends or its deadline
+passes, whichever is first):
+
+- **Nothing reveals the check to the other members.** No message announces
+  it, `room_snapshot` carries no check fields, and their `monitoring_update`
+  / `trust_dashboard` entries carry no check flag: the others see only the
+  held video frame, like a brief network stall. The check state lives on the
+  server (the room member record) for the monitor's use.
+- The server-side LiveKit monitor **skips their frames**: no behavioural
+  analysis, no GenConViT sample, no face re-check. Their outgoing video may be
+  a held frame during the check, so nothing new can be judged from it. The
+  prompted action is verified only from the frames the participant sends on
+  this socket (`challenge_response`, `occlusion_frame`).
+- Their `verification_result` and `trust_dashboard` are **held** at the last
+  result from before the check, unchanged. The badge
+  neither decays nor escalates because of the check. The 15 s verification
+  window is not reset, and the check's duration is not counted against the
+  freshness of their last behavioural assessment.
+- The hold is capped at `deadline_at`. If the deadline passes and the check has
+  not ended (for example, this socket dropped), the hold stops and the check
+  counts as a failed liveness attempt (`liveness_challenge_failed`, badge
+  `red`) until the server resolves it.
+- A check has up to two attempts. A failed, timed-out or unjudgeable first
+  attempt is followed at once by a second with a prompt from a different
+  action family and different wording; the hold continues across both. Only
+  the final outcome counts: a pass records a passed liveness outcome, a
+  failed or timed-out last attempt a failed one (badge `red` until a later
+  check passes), an unjudgeable last attempt nothing. No outcome revokes the
+  call token.
+- The checked participant's client holds its **published** camera video on
+  the last frame from before the check (the LiveKit track's source is
+  replaced in place, so the publication and the monitor's window are kept)
+  and restores the live camera when the check ends, on its deadline, on any
+  error, on disconnect, and when the tab is hidden. It answers the check
+  from frames of its own raw camera, sent on this socket: the deliberate
+  exception to analysing the received track.
+- When it ends, the participant's result is recomputed and published at
+  once. Starts and ends are logged server-side (`CHECK_STARTED` /
+  `CHECK_ENDED` with the outcome: `"passed"`, `"failed"`, `"insufficient"`,
+  `"timed_out"` or `"cancelled"`), never sent to clients. A check's kind is
+  `"liveness"` (a `challenge`) or `"occlusion"` (an `occlusion_challenge`).
 
 ### `error`
 
@@ -261,7 +318,7 @@ Passing a hand/face challenge requires server-side spatial landmark overlap and 
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `type` | string | no | `"error"` |
-| `detail` | string | no | Includes `"unknown_message_type"`, `"client_frames_not_authoritative"`, and challenge validation errors. Non-fatal unless a liveness challenge fails. |
+| `detail` | string | no | Includes `"unknown_message_type"`, `"client_frames_not_authoritative"`, and challenge validation errors. Non-fatal. |
 
 ### `monitoring_snapshot`
 
@@ -301,18 +358,25 @@ not measured (`blink_frequency_per_minute` is `null`): the 5 fps analysis rate
 cannot sample blinks. `head_pose.yaw`/`pitch` are unitless face-geometry
 proxies; `head_pose.roll` is in degrees.
 
+While the participant's liveness check runs, `verification_result` and
+`trust_dashboard` are held unchanged (see "Checks in progress"); no field
+says so.
+
 `verification_result` is the single fused per-participant result shown to
 users:
 
 | Field | Type | Values |
 |---|---|---|
 | `status` | string | `"checking"`, `"verified"`, `"unverified"` |
-| `reason` | string | `"identity_not_verified"`, `"face_mismatch"`, `"liveness_challenge_failed"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
+| `reason` | string | `"identity_not_verified"`, `"face_mismatch"`, `"liveness_challenge_failed"`, `"liveness_check_inconclusive"`, `"verification_window_open"`, `"insufficient_signals"`, `"ID_MISMATCH"`, `"NO_BASELINE"`, `"BASELINE_PROVISIONAL"`, `"fused_score_passed"`, `"fused_score_below_threshold"` |
 
 Identity verification is a gate (not verified → `unverified`, no score is
 computed). So are two hard overrides: a join face mismatch (`face_mismatch`)
 and a latest liveness challenge that failed or timed out
-(`liveness_challenge_failed`). Otherwise the server takes a weighted mean over
+(`liveness_challenge_failed`). A last check that ended without enough camera
+evidence to judge (final attempt `insufficient`) records no failure but
+makes the result `unverified` with `liveness_check_inconclusive` and a
+`yellow` badge until a later check passes. Otherwise the server takes a weighted mean over
 the four signals that are available (face match 0.30, behavioral 0.35,
 GenConViT 0.15, liveness 0.20), renormalizing the weights over what is present
 and never substituting a value for a missing signal. At least 0.55 of weight
@@ -354,7 +418,7 @@ an update identical to the last one is not re-broadcast.
 | Field | Type | Notes |
 |---|---|---|
 | `overall` | number \| null | Weighted mean of the available signals, 2 decimals. `null` while `grey` or under a hard override. |
-| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
+| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), also when `unverified` because the last liveness check was inconclusive, `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
 | `label` | string | `"Verified"`, `"Uncertain"`, `"High risk"`, `"Checking"`. |
 | `reason` | string | The same code as `verification_result.reason`. |
 | `signals.<name>.score` | number \| null | Consistency in [0, 1], 2 decimals; `null` when unavailable. |
@@ -505,11 +569,10 @@ The only combined result is `monitoring_update.verification_result` with its
 counted as passing.
 
 Facial liveness challenges are scheduled independently of detector state and
-behavioral measurements. A failed/timed-out facial challenge revokes its call
-token; an occlusion challenge outcome does not alone revoke it. Both feed the
-dashboard's liveness score (a failed or timed-out one also makes the badge
-red until a later challenge passes); an occlusion result of
-`insufficient_camera_quality` counts as no evidence.
+behavioral measurements. No check outcome revokes a call token. Each check's
+final outcome feeds the dashboard's liveness score (a failed or timed-out
+one also makes the badge red until a later check passes); a final occlusion
+result of `insufficient_camera_quality` counts as no evidence.
 
 | Constant | Value | Source |
 |---|---|---|
@@ -517,6 +580,8 @@ red until a later challenge passes); an occlusion result of
 | `LOW_THRESHOLD` | 0.60 | `escalation.py` |
 | `CHALLENGE_INTERVAL_SECONDS` | 120.0 | env, default in `api/main.py` |
 | `CHALLENGE_TIMEOUT_SECONDS` | 20.0 | env, default in `api/main.py` |
+| `CHALLENGE_CAPTURE_SECONDS` | 4.0 | env, default in `api/main.py` |
+| `CHECK_MAX_ATTEMPTS` | 2 | `api/main.py` |
 | `CALL_TOKEN_TTL_SECONDS` | 3600 | `api/main.py` |
 | `MEMBER_STALE_SECONDS` | 30.0 | env, default in `rooms.py` |
 | `ROOM_TTL_SECONDS` | 7200.0 | env, default in `rooms.py` |
@@ -545,7 +610,9 @@ Behavioral risk remains a separate signal.
 
 ## 7. Prompt keys
 
-`duration_seconds` per prompt: the value below.
+`duration_seconds` per prompt: the value below. `move_closer` and
+`continuous_blink_5sec` are never issued in calls (they cannot be done inside
+the capture window); they remain enrollment prompts.
 
 | Prompt key | `duration_seconds` |
 |---|---|
@@ -554,17 +621,17 @@ Behavioral risk remains a separate signal.
 | `move_closer` | 5.0 |
 | `continuous_blink_5sec` | 5.0 |
 | `slow_smile` | 4.0 |
-| `blink_smile`, `blink_turn_left`, `blink_turn_right`, `blink_nod` | 5.0 |
-| `smile_turn_left`, `smile_turn_right`, `smile_nod` | 5.0 |
-| `nod_turn_left`, `nod_turn_right` | 5.0 |
-| `raise_eyebrows_left`, `raise_eyebrows_right` | 5.0 |
-| `raise_eyebrows_smile`, `raise_eyebrows_nod`, `raise_eyebrows_blink` | 5.0 |
-| `open_mouth_blink`, `open_mouth_smile` | 5.0 |
-| `open_mouth_turn_left`, `open_mouth_turn_right`, `open_mouth_nod` | 5.0 |
-| `nod_smile_together`, `blink_smile_together` | 5.0 |
-| `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 5.0 |
-| `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 5.0 |
-| `blink_raise_eyebrows_together` | 5.0 |
+| `blink_smile`, `blink_turn_left`, `blink_turn_right`, `blink_nod` | 4.0 |
+| `smile_turn_left`, `smile_turn_right`, `smile_nod` | 4.0 |
+| `nod_turn_left`, `nod_turn_right` | 4.0 |
+| `raise_eyebrows_left`, `raise_eyebrows_right` | 4.0 |
+| `raise_eyebrows_smile`, `raise_eyebrows_nod`, `raise_eyebrows_blink` | 4.0 |
+| `open_mouth_blink`, `open_mouth_smile` | 4.0 |
+| `open_mouth_turn_left`, `open_mouth_turn_right`, `open_mouth_nod` | 4.0 |
+| `nod_smile_together`, `blink_smile_together` | 4.0 |
+| `raise_eyebrows_smile_together`, `nod_open_mouth_together` | 4.0 |
+| `blink_open_mouth_together`, `raise_eyebrows_open_mouth_together` | 4.0 |
+| `blink_raise_eyebrows_together` | 4.0 |
 
 Clients must not hardcode this table: use `duration_seconds` from the `challenge` message.
 
@@ -584,7 +651,7 @@ Peers are grouped by the call session's **`room_id`**, not by call token. The pe
 | Code | Meaning |
 |---|---|
 | 4401 | Call token unknown, expired, or missing |
-| 4403 | Call token revoked by a `red` escalation (same meaning as on `/call/monitor`) |
+| 4403 | Call token revoked (same meaning as on `/call/monitor`) |
 | 4409 | Call token is valid but is not in a room — join one first |
 
 All three are sent before the handshake is accepted.
@@ -646,8 +713,9 @@ Enrollment monitor and prompt responses echo `X-Request-ID`; the backend logs th
 | POST | `/enroll/skip-prompt` | JWT | `{"session_id": str, "prompt_index": int}` | `{"ok": false, "detail": "skipped", "commit_blocked": true}` — **404 unless APP_ENV=development**; the step counts as failed and the session can never complete an enrollment (full or partial) |
 | POST | `/enroll/verify-prompt` | JWT | `{"session_id": str, "prompt_index": int, "frames": [str], "timestamps": [float], "monotonic_timestamps": [float], "reveal_received_monotonic_ms": float, "attempt_number": int, "monitor_frames": [str], "monitor_timestamps": [float], "reveal_shown_at": float\|null}` | `{"ok": bool, "detail": str, "liveness_ok": bool, "face_match": bool, "distance": float?, "session": {...}?, "attempt": int, "max_attempts": int, "attempts_remaining": int, "session_dead": bool, "dead_reason": str\|null}` — one verify per reveal; `distance` only when the record already had a `face_encoding`; `session` only when the session id resolved; monitor fields remain for older clients |
 | GET | `/enroll/gaze-challenge?dot_count&enrollment_session_id?` | JWT | — | `{"session_id": str, "dot_count": int}` — when linked to enrollment, requires recorded owner consent |
-| GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "attempt": int?, "max_attempts": int?, "error": str?, "dead_reason": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; each reveal of an unpassed dot is one attempt (max 2); `error` is `invalid_session` \| `session_expired` \| `invalid_index` \| `challenge_order_required` \| `gaze_attempts_exhausted` \| `gaze_session_dead` |
-| POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float]}` | `{"ok": bool, "detail": str, "attempt": int, "max_attempts": int, "attempts_remaining": int, "session_dead": bool, "dead_reason": str\|null, "identity_pending": true?}` — one verify per reveal; `identity_pending` means this step's face check is still running in the background (its outcome shows up as `dead_reason` on the next reveal/verify, and `/call/join-verify` waits for it) |
+| GET | `/enroll/gaze-calibration` | JWT | — | `{"session_id": str, "dot_count": 32, "calibration": true}` — **development only** (`APP_ENV=development` and `GAZE_VERTICAL_MODE=shadow`, else 404 `calibration_unavailable`). A calibration run: 32 dots, 8 each straight up, down, left and right, shuffled, revealed and verified with the two routes below. Each dot is shown once, passed or not (a second reveal of it returns `error: "calibration_dot_done"`), with no attempt limit and no face check; its `GAZE_*` log lines say `calibration=true`. Never accepted by `/call/join-verify` |
+| GET | `/enroll/gaze-reveal?session_id&index` | JWT | — | `{"x": float\|null, "y": float\|null, "revealed_at": float\|null, "sequence": int?, "max_sequences": int?, "sequences_remaining": int?, "error": str?, "reason": str?, "next_index": int?, "dead_reason": str?}` — `x`/`y` each in -1..1 in raw unmirrored frame space, `revealed_at` unix **milliseconds**; retries are per sequence (join 2, enrollment 3): a reveal left unanswered for more than 5 s fails the sequence and returns `error: "gaze_sequence_failed"`, `reason: "reveal_abandoned"`, `next_index: 0`; the last dot of a sequence is never judged in the same direction as all the earlier ones; `error` is `invalid_session` \| `session_expired` \| `invalid_index` \| `challenge_order_required` \| `gaze_sequence_failed` \| `gaze_session_dead` \| `calibration_dot_done` |
+| POST | `/enroll/gaze-verify` | JWT | `{"session_id": str, "index": int, "frames": [str], "timestamps": [float], "target_shown_at": float}` — `timestamps` (one per frame, client `Date.now()` ms, strictly increasing) and `target_shown_at` (same clock, within them) are **required**: `target_shown_at` is when the target dot appeared after the centre fixation dot, and frames before it are the gaze baseline | `{"ok": bool, "detail": str, "sequence": int, "max_sequences": int?, "sequences_remaining": int?, "sequence_failed": bool, "next_index": int?, "session_dead": bool, "dead_reason": str\|null, "identity_pending": true?}` — one verify per reveal; a counted miss sets `sequence_failed` and `next_index: 0` (a fresh sequence with new targets, or `session_dead` with `attempts_exhausted` after the last one); `face_the_camera` (not counted) keeps the sequence and `next_index` on the same dot; `sequences_remaining` includes the sequence the client continues with; `identity_pending` means this step's face check is still running in the background (its outcome shows up as `dead_reason` on the next reveal/verify, and `/call/join-verify` waits for it) |
 | POST | `/call/join-verify` | JWT | `{"gaze_session_id": str, "frames": [str]}` | `{"ok": true, "call_token": str}` |
 | GET | `/call/me` | CALL | — | `{"name": str\|null, "phone_masked": str, "member_id": str, "room_id": str\|null, "state": "unknown", "score": null, "challenge_pending": bool, "liveness_status": str, "visual_deepfake_detection_status": "not_implemented", "revoked": bool}` |
 | POST | `/call/rooms` | CALL | — | `{"room_id": str}` |
@@ -687,6 +755,8 @@ Non-error failures that return **200** with `ok: false`:
 | `/enroll/gaze-verify` | `face_mismatch` / `face_inconsistent_across_steps` / `gaze_identity_unverified` (as `dead_reason`) | Join gaze session only, found by the background face check: a sampled frame is not the enrolled face, a step is a different face from another step, or a passed step's samples could not be encoded. Kills the session |
 | `/enroll/gaze-verify` | `no_face_detected` / `multiple_faces_detected` / `not_enrolled` | Join gaze session only: under 80% of frames show exactly one face, a sampled frame has no face for dlib, any frame shows several faces, or the account has no enrolled face. Costs the attempt |
 | `/enroll/gaze-verify` | `gaze_session_dead` / `gaze_attempts_exhausted` | The session used both attempts on a dot or failed a face check; request a new `/enroll/gaze-challenge` |
+| `/enroll/gaze-verify` | `invalid_timing` | The capture's timing is missing or implausible: no `target_shown_at`, timestamps missing, not increasing or not around `target_shown_at`, the target shown before the server revealed it, a timestamp in the future, an upload long after its capture (`GAZE_MAX_UPLOAD_DELAY_MS`), or a capture longer than `GAZE_MAX_CAPTURE_MS`. Each client/server clock comparison allows `GAZE_CLOCK_SKEW_MS` (3000). Costs the attempt; the exact reason is logged server-side (`GAZE_TIMING`) |
+| `/enroll/gaze-verify` | `face_the_camera` | The head was turned too far (median \|yaw\| over `GAZE_MAX_ABS_YAW`) to judge the eyes. **Not counted** as an attempt; reveal again |
 
 ### Route-specific notes
 
@@ -695,6 +765,7 @@ Non-error failures that return **200** with `ok: false`:
 
 - `POST /call/rooms/{room_id}/leave` is idempotent: 200 `{"ok": true}` for an unknown room, and for a caller who was never a member.
 - `GET /call/me` returns 200 with `revoked: true` for a revoked call token. Every other CALL route returns 401 for one.
+- Gaze check known limits: (1) head pose is not compensated beyond rejecting a face turned past `GAZE_MAX_ABS_YAW`; the measure is the iris position within the eye, so a head turned partly toward the dot reduces the measured movement. (2) Vertical gaze is not judged by default (`GAZE_VERTICAL_MODE=off`): every target is judged on horizontal movement and straight up/down targets are not shown, because live vertical readings were not consistent. `shadow` (development only) shows all 8 directions, judges x only and passes straight up/down unjudged; `on` judges both axes. The vertical measure (iris offset from the eye-corner line) is logged in every mode; `backend/scripts/analyze_gaze_vertical.py` reports from those logs whether it can be turned on. (3) Eye movement starting less than `GAZE_MIN_REACTION_MS` (120) or more than `GAZE_MAX_REACTION_MS` (1000) after the target appeared fails the attempt; timed captures only.
 - `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
 - Gaze attempts: each dot index allows 2 attempts (one reveal, then at most one verify). After that, or after a face check fails on a join gaze session, the session is dead and the client must request a new challenge with new random targets. Every reveal and verify is logged as a `GAZE_REVEAL` / `GAZE_ATTEMPT` line on the `deepshield.gaze` logger.
 - Join gaze sessions (not linked to an enrollment session) bind every step to the enrolled face, in every mode: `LIVENESS_TEST_MODE` relaxes only action-prompt thresholds. Per step, MediaPipe counts faces on every frame: any frame with several faces fails the attempt, and at least 80% of frames must show exactly one face (frames with no face are tolerated below that). dlib then encodes 3 evenly spaced single-face frames, plus both frames around every face-box jump between consecutive single-face frames (centre shift over 25% of the earlier box width, or area change over 40%), at MediaPipe's face box (no dlib detector, `num_jitters=1`, image downscaled so the face is 150 px wide). This runs in a background worker while the next dot is shown; any sample beyond `JOIN_FACE_MATCH_THRESHOLD` of the enrolled encoding, or a step mean beyond the threshold of another step, kills the session. `/call/join-verify` waits for every pending check before claiming the session, re-checks the steps, requires every join frame to show exactly one face, and encodes 3 evenly spaced join frames (plus jump neighbours) that must each match the enrolled face, with their mean matching every step.

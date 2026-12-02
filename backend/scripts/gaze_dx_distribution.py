@@ -24,7 +24,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-ATTEMPT = re.compile(r"GAZE_ATTEMPT .*?session=(\S+) index=(\d+) attempt=(\S+)")
+# attempt= in logs before per-sequence retries, sequence= after.
+ATTEMPT = re.compile(r"GAZE_ATTEMPT .*?session=(\S+) index=(\d+) (?:attempt|sequence)=(\S+)")
 DEBUG = re.compile(r"GAZE\[(\d+)\] baseline=\(")
 FIELD = re.compile(r"\b(dx|dy|x_required|y_required|gaze_passed|reason|gaze_reason)=(\S+)")
 

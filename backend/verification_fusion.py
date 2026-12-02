@@ -25,6 +25,9 @@ a genuine, enrolled participant":
 - genconvit: the GenConViT advisory consistency (shown as "deepfake").
 - liveness: mean of the last LIVENESS_HISTORY_N challenge outcomes
   (join gaze pass and in-call passes = 1, failures/timeouts = 0).
+- appearance: the appearance checks' combined score (appearance/,
+  docs/CONTRACTS.md). Weight 0 by default, so it has no effect until both
+  it and a check's own weight are set; not on the Trust Dashboard yet.
 
 The badge (badge_for) and the rounded per-signal scores (public_dashboard)
 are shared with every member of the room for the Trust Dashboard. Raw face
@@ -57,6 +60,7 @@ FUSION_WEIGHTS = {
     "behavioral": _read_float("DEEPSHIELD_FUSION_WEIGHT_BEHAVIORAL", 0.35, 0.0, 1.0),
     "genconvit": _read_float("DEEPSHIELD_FUSION_WEIGHT_GENCONVIT", 0.15, 0.0, 1.0),
     "liveness": _read_float("DEEPSHIELD_FUSION_WEIGHT_LIVENESS", 0.20, 0.0, 1.0),
+    "appearance": _read_float("DEEPSHIELD_FUSION_WEIGHT_APPEARANCE", 0.0, 0.0, 1.0),
 }
 # Below this much available weight there is not enough evidence. At 0.55 no
 # single signal decides, and neither do face match + liveness alone (0.50),
@@ -105,6 +109,10 @@ REASON_SCORE_PASSED = "fused_score_passed"
 REASON_SCORE_BELOW_THRESHOLD = "fused_score_below_threshold"
 REASON_FACE_MISMATCH = "face_mismatch"
 REASON_LIVENESS_FAILED = "liveness_challenge_failed"
+# The last liveness check ended without enough camera evidence to judge it
+# (final attempt "insufficient"): not a failure, but not verified either.
+# Unverified with a YELLOW badge until a later check passes.
+REASON_LIVENESS_INCONCLUSIVE = "liveness_check_inconclusive"
 # Same codes as the deviation reasons in livekit_monitoring.py.
 REASON_ID_MISMATCH = "ID_MISMATCH"
 REASON_NO_BASELINE = "NO_BASELINE"
@@ -123,6 +131,7 @@ REASONS = frozenset({
     REASON_SCORE_BELOW_THRESHOLD,
     REASON_FACE_MISMATCH,
     REASON_LIVENESS_FAILED,
+    REASON_LIVENESS_INCONCLUSIVE,
 })
 
 GREEN = "green"
@@ -163,6 +172,7 @@ def fuse_verification(
     baseline_unavailable_reason=None,
     join_face_mismatch=False,
     liveness_failed=False,
+    liveness_inconclusive=False,
     weights=None,
     min_available_weight=None,
     verified_min_score=None,
@@ -229,6 +239,8 @@ def fuse_verification(
         return result(UNVERIFIED, REASON_FACE_MISMATCH)
     if liveness_failed:
         return result(UNVERIFIED, REASON_LIVENESS_FAILED)
+    if liveness_inconclusive:
+        return result(UNVERIFIED, REASON_LIVENESS_INCONCLUSIVE)
 
     elapsed = _unit_free_seconds(window_elapsed_seconds)
     if elapsed is None or elapsed < window_seconds:
@@ -299,6 +311,9 @@ def evidence_inputs(evidence):
         {
             "join_face_mismatch": evidence.get("join_face_mismatch") is True,
             "liveness_failed": latest == 0.0,
+            "liveness_inconclusive": (
+                latest != 0.0 and evidence.get("liveness_inconclusive") is True
+            ),
         },
     )
 
@@ -306,13 +321,16 @@ def evidence_inputs(evidence):
 def badge_for(fused, green_min=None):
     """GREEN / YELLOW / RED / GREY for a fused result. Pure.
 
-    CHECKING -> GREY; UNVERIFIED (identity gate, hard overrides, no usable
-    baseline, score below BADGE_YELLOW_MIN) -> RED; VERIFIED -> GREEN at or
-    above BADGE_GREEN_MIN, else YELLOW.
+    CHECKING -> GREY; UNVERIFIED because the last liveness check was
+    inconclusive -> YELLOW; any other UNVERIFIED (identity gate, hard
+    overrides, no usable baseline, score below BADGE_YELLOW_MIN) -> RED;
+    VERIFIED -> GREEN at or above BADGE_GREEN_MIN, else YELLOW.
     """
     fused = fused or {}
     green_min = BADGE_GREEN_MIN if green_min is None else green_min
     if fused.get("status") == UNVERIFIED:
+        if fused.get("reason") == REASON_LIVENESS_INCONCLUSIVE:
+            return YELLOW
         return RED
     score = _unit(fused.get("score"))
     if fused.get("status") != VERIFIED or score is None:
@@ -350,6 +368,8 @@ def public_dashboard(fused, badge, updated_at=None):
         "label": BADGE_LABELS[badge],
         "reason": fused.get("reason"),
         "signals": signals,
+        # No check_in_progress here: while a participant answers a liveness
+        # check the dashboard keeps their held result and reveals nothing.
         "updated_at": updated_at,
     }
 

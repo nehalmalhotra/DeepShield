@@ -13,6 +13,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from gaze_config import GAZE_VERTICAL_MODE
 from validators import landmarkUtils
 from validators import thresholds as liveness_thresholds
 from validators.livenessEngine import LivenessEngine
@@ -379,9 +380,6 @@ def _positive_int_env(name, default):
 
 GAZE_MOVEMENT_MIN_X = _positive_float_env("GAZE_MOVEMENT_MIN_X", 0.04)
 GAZE_MOVEMENT_MIN_Y = _positive_float_env("GAZE_MOVEMENT_MIN_Y", 0.03)
-GAZE_OPPOSITE_MOVEMENT_MAX_Y = _positive_float_env(
-    "GAZE_OPPOSITE_MOVEMENT_MAX_Y", 0.03,
-)
 GAZE_OFF_AXIS_MAX_DRIFT = _positive_float_env("GAZE_OFF_AXIS_MAX_DRIFT", 0.35)
 
 # A target coordinate at/near 0 (GAZE_TARGET_POOL values are exactly one of
@@ -403,81 +401,164 @@ GAZE_OUTLIER_MAX_DEVIATION = _positive_float_env("GAZE_OUTLIER_MAX_DEVIATION", 0
 # Need at least this many usable (landmarked, eyes open) frames to evaluate.
 MIN_FRAMES_FOR_GAZE_CHECK = _positive_int_env("MIN_FRAMES_FOR_GAZE_CHECK", 3)
 
-# A blink collapses the lid gap, and estimate_gaze() then clamps to ±1.0
-# (live: frame 0 of a step read y=-1.0 and dragged the baseline to -0.44).
-# Real eye movement never gets near ±1 (measured |dx| <= ~0.14), so a
-# clamped axis, or a lid gap below the blink threshold, marks a closed-eye
-# frame: it is left out of the baseline AND the movement peaks.
+# With a timed capture (the client shows a centre fixation dot first, see
+# gaze_check_detail), at least this many open-eye frames from before the
+# target appeared must make up the baseline.
+GAZE_MIN_BASELINE_FRAMES = _positive_int_env("GAZE_MIN_BASELINE_FRAMES", 2)
+
+# Reaction timing (timed captures only). Eyes cannot start toward a target
+# sooner than ~120 ms after it appears (human saccade latency is ~150-250
+# ms, and a frame's timestamp is when the client drew it, after camera
+# latency, so measured latency only reads longer). An attempt whose eye
+# movement starts earlier was not a reaction to the dot: it fails as
+# reaction_too_fast. Onset is the first post-target frame whose displacement
+# along the judged axis reaches GAZE_REACTION_ONSET_FRACTION of that
+# attempt's own peak displacement. Relative to the peak, baseline noise
+# (live: +-0.01 around target onset, which a fixed 0.02 cut read as the
+# start, 6 ms after the target) does not count as the start of the move.
+GAZE_MIN_REACTION_MS = _positive_float_env("GAZE_MIN_REACTION_MS", 120.0)
+GAZE_REACTION_ONSET_FRACTION = _positive_float_env("GAZE_REACTION_ONSET_FRACTION", 0.5)
+# The other end of the reaction window: eyes that only start toward the dot
+# more than this long after it appeared were not reacting to it (a replayed
+# or delayed video that drifts into the right side late, or a user who looked
+# around until they found it). Such an attempt fails as reaction_too_slow.
+# The client shows the target for 2 s; a live reaction is ~150-400 ms plus
+# camera latency.
+GAZE_MAX_REACTION_MS = _positive_float_env("GAZE_MAX_REACTION_MS", 1000.0)
+if GAZE_MAX_REACTION_MS <= GAZE_MIN_REACTION_MS:
+    raise RuntimeError("GAZE_MAX_REACTION_MS must be greater than GAZE_MIN_REACTION_MS")
+
+# A face turned further than this (median |yaw| proxy over the capture,
+# landmarkUtils.getYaw units) cannot be judged: iris-in-eye position is
+# eye-in-head, and a turned head changes it without any gaze change. Such
+# an attempt is not counted (the user is asked to face the camera). Live
+# neutral frames sit at |yaw| <= 0.05. Known limit: smaller head movements
+# are not compensated.
+GAZE_MAX_ABS_YAW = _positive_float_env("GAZE_MAX_ABS_YAW", 0.2)
+
+# Width / height of a gaze capture when the caller does not know it (the
+# gaze client asks for 640x480). Normalized landmark x is a fraction of the
+# width and y of the height; distances across both axes need the aspect.
+DEFAULT_FRAME_ASPECT = 4.0 / 3.0
+
+# An eye is closed when its lid gap is below this fraction of its own width
+# (corner to corner), both in pixel units. Scale-free: the same eye reads
+# the same at any distance from the camera. The old absolute gap
+# (normalized y, threshold ~0.025 effective) called normal open eyes closed
+# (live open gaps 0.025-0.037 at 480 px = 12-18 px). For a face filling a
+# typical webcam frame an eye is ~38-55 px wide, so those open eyes read
+# ~0.22-0.46 here, while a blink (lids within 2-4 px) reads under ~0.10.
+GAZE_CLOSED_EYE_RATIO = _positive_float_env("GAZE_CLOSED_EYE_RATIO", 0.14)
+
+# A blink can make the iris landmarks jump to the eye corners, clamping
+# estimate_gaze() x to +-1.0; real eye movement never gets near that
+# (measured |dx| <= ~0.14). A clamped x also marks a closed-eye frame.
 GAZE_CLOSED_EYE_SENTINEL = 0.999
 
 
-def _eye_gaze(landmarks, iris_idxs, outer_idx, inner_idx, top_idx, bottom_idx):
-    """Gaze offset for a single eye, each axis in roughly [-1, 1]."""
-    iris_pts = [landmarks[i] for i in iris_idxs]
+def _scaled(point, aspect):
+    """(x, y) with x rescaled to height units, so both axes are in the same
+    (pixel-proportional) unit."""
+    return point[0] * aspect, point[1]
+
+
+def _eye_metrics(landmarks, iris_idxs, outer_idx, inner_idx, top_idx, bottom_idx, aspect):
+    """(gx, gy, openness) for one eye.
+
+    gx: iris position between the eye corners, -1 (image-left corner) to
+    +1 (image-right corner). A ratio along x only, so the frame aspect does
+    not matter.
+
+    gy: the iris centre's offset from the line through the two eye corners,
+    along that line's normal (positive = image-down), divided by the eye's
+    width. The corners are fixed to the skull, unlike the lids, which follow
+    the eye up and down and cancelled most of the old lid-based measure.
+
+    openness: lid gap / eye width, both in pixel units (GAZE_CLOSED_EYE_RATIO).
+    """
+    iris_pts = [_scaled(landmarks[i], aspect) for i in iris_idxs]
     iris_x = sum(p[0] for p in iris_pts) / len(iris_pts)
     iris_y = sum(p[1] for p in iris_pts) / len(iris_pts)
 
-    outer, inner = landmarks[outer_idx], landmarks[inner_idx]
-    x_min, x_max = min(outer[0], inner[0]), max(outer[0], inner[0])
+    first, second = _scaled(landmarks[outer_idx], aspect), _scaled(landmarks[inner_idx], aspect)
+    left, right = (first, second) if first[0] <= second[0] else (second, first)
+    width = math.hypot(right[0] - left[0], right[1] - left[1])
+    if width < 1e-9:
+        return 0.0, 0.0, 0.0
 
-    top, bottom = landmarks[top_idx], landmarks[bottom_idx]
-    y_min, y_max = min(top[1], bottom[1]), max(top[1], bottom[1])
+    gx = ((iris_x - left[0]) / (right[0] - left[0]) - 0.5) * 2.0 if right[0] - left[0] > 1e-9 else 0.0
 
-    gx = 0.0 if (x_max - x_min) < 1e-6 else ((iris_x - x_min) / (x_max - x_min) - 0.5) * 2.0
-    gy = 0.0 if (y_max - y_min) < 1e-6 else ((iris_y - y_min) / (y_max - y_min) - 0.5) * 2.0
+    unit_x, unit_y = (right[0] - left[0]) / width, (right[1] - left[1]) / width
+    normal_x, normal_y = -unit_y, unit_x          # (0, 1) for a level eye: image-down
+    mid_x, mid_y = (left[0] + right[0]) / 2.0, (left[1] + right[1]) / 2.0
+    gy = ((iris_x - mid_x) * normal_x + (iris_y - mid_y) * normal_y) / width
 
-    return gx, gy
+    top, bottom = _scaled(landmarks[top_idx], aspect), _scaled(landmarks[bottom_idx], aspect)
+    openness = math.hypot(top[0] - bottom[0], top[1] - bottom[1]) / width
+    return gx, gy, openness
 
 
-def estimate_gaze(landmarks):
-    """Return (gaze_x, gaze_y), each roughly in [-1, 1], estimating where
-    the eyes point: -1 = looking left/up, +1 = looking right/down, 0 =
-    center.
+def _both_eyes(landmarks, aspect):
+    right = _eye_metrics(
+        landmarks, RIGHT_EYE_IRIS, RIGHT_EYE_OUTER, RIGHT_EYE_INNER,
+        RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM, aspect,
+    )
+    left = _eye_metrics(
+        landmarks, LEFT_EYE_IRIS, LEFT_EYE_OUTER, LEFT_EYE_INNER,
+        LEFT_EYE_TOP, LEFT_EYE_BOTTOM, aspect,
+    )
+    return right, left
 
-    Computed as the iris center (mean of that eye's iris landmarks) mapped
-    to its position between the eye's corner/lid landmarks, averaged across
-    both eyes. Coordinates are in the RAW (unmirrored) captured-frame space
-    — the same space extract_landmarks() operates in.
+
+def estimate_gaze(landmarks, frame_aspect=None):
+    """Return (gaze_x, gaze_y), averaged over both eyes and clamped to
+    [-1, 1]: -1 = looking left/up, +1 = looking right/down, 0 = centre.
+
+    gaze_x is the iris position between the eye corners (about +-0.1-0.3 for
+    genuine eye movement); gaze_y is the iris offset from the eye-corner
+    line in eye widths (see _eye_metrics). Coordinates are in the RAW
+    (unmirrored) captured-frame space, the space extract_landmarks() returns.
+    frame_aspect is the capture's width / height (DEFAULT_FRAME_ASPECT when
+    unknown); it only affects gaze_y.
     """
     if landmarks is None or len(landmarks) < _TOTAL_LANDMARKS_WITH_IRIS:
         return (0.0, 0.0)
-
-    right_gx, right_gy = _eye_gaze(
-        landmarks, RIGHT_EYE_IRIS, RIGHT_EYE_OUTER, RIGHT_EYE_INNER, RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM
-    )
-    left_gx, left_gy = _eye_gaze(
-        landmarks, LEFT_EYE_IRIS, LEFT_EYE_OUTER, LEFT_EYE_INNER, LEFT_EYE_TOP, LEFT_EYE_BOTTOM
-    )
-
-    gaze_x = (right_gx + left_gx) / 2.0
-    gaze_y = (right_gy + left_gy) / 2.0
-
-    gaze_x = max(-1.0, min(1.0, gaze_x))
-    gaze_y = max(-1.0, min(1.0, gaze_y))
-
+    aspect = frame_aspect or DEFAULT_FRAME_ASPECT
+    (right_gx, right_gy, _), (left_gx, left_gy, _) = _both_eyes(landmarks, aspect)
+    gaze_x = max(-1.0, min(1.0, (right_gx + left_gx) / 2.0))
+    gaze_y = max(-1.0, min(1.0, (right_gy + left_gy) / 2.0))
     return (gaze_x, gaze_y)
 
 
+def eye_openness(landmarks, frame_aspect=None):
+    """Mean lid gap / eye width of both eyes (GAZE_CLOSED_EYE_RATIO), or
+    None without iris-refined landmarks."""
+    if landmarks is None or len(landmarks) < _TOTAL_LANDMARKS_WITH_IRIS:
+        return None
+    (_, _, right), (_, _, left) = _both_eyes(landmarks, frame_aspect or DEFAULT_FRAME_ASPECT)
+    return (right + left) / 2.0
+
+
 def eye_lid_gap(landmarks):
-    """Mean vertical lid gap of both eyes: the same signal (and units) as
-    landmarkUtils.getEAR(), which BLINK_EAR_THRESHOLD is calibrated for."""
+    """Mean raw vertical lid gap (normalized y) of both eyes: the old,
+    distance-dependent closed-eye signal, kept for debug logs only."""
     return (
         abs(landmarks[RIGHT_EYE_TOP][1] - landmarks[RIGHT_EYE_BOTTOM][1])
         + abs(landmarks[LEFT_EYE_TOP][1] - landmarks[LEFT_EYE_BOTTOM][1])
     ) / 2.0
 
 
-def is_closed_eye_gaze(landmarks, gaze=None):
-    """True for a frame whose gaze estimate is a blink artifact. Landmarks
-    without the iris points cannot be judged (estimate_gaze reads them as
-    centred) and are never called closed."""
+def is_closed_eye_gaze(landmarks, gaze=None, frame_aspect=None):
+    """True for a frame whose eyes are closed (a blink): lid gap under
+    GAZE_CLOSED_EYE_RATIO of the eye's width, or an iris clamped to a
+    corner. Landmarks without the iris points cannot be judged and are
+    never called closed."""
     if landmarks is None or len(landmarks) < _TOTAL_LANDMARKS_WITH_IRIS:
         return False
-    gaze_x, gaze_y = gaze if gaze is not None else estimate_gaze(landmarks)
+    gaze_x, _gaze_y = gaze if gaze is not None else estimate_gaze(landmarks, frame_aspect)
     return (
         abs(gaze_x) >= GAZE_CLOSED_EYE_SENTINEL
-        or abs(gaze_y) >= GAZE_CLOSED_EYE_SENTINEL
-        or eye_lid_gap(landmarks) < liveness_thresholds.BLINK_EAR_THRESHOLD
+        or eye_openness(landmarks, frame_aspect) < GAZE_CLOSED_EYE_RATIO
     )
 
 
@@ -499,63 +580,6 @@ def _peak_axis_drift(baseline_val, values):
     return max(abs(v - baseline_val) for v in values)
 
 
-def gaze_check_detail(
-    landmarks_sequence, target_x, target_y, tolerance=GAZE_OFF_AXIS_MAX_DRIFT,
-):
-    """Shared implementation behind check_gaze_at_target() — computes the
-    baseline, the peak baseline-relative displacement per axis, and the
-    pass/fail decision, and returns all of it (not just the bool) so
-    callers that want to log *why* (e.g. main.py's DEBUG_METRICS gaze
-    summary) can do so without recomputing anything or risking it drifting
-    out of sync with the actual decision.
-
-    Grades on DIRECTION + RELATIVE MOVEMENT from baseline, NOT absolute
-    distance to the target's raw ±1.0 coordinate — estimate_gaze() only
-    ever swings roughly ±0.1-0.3 for genuine eye movement (it measures iris
-    position relative to the eye corners, not gaze angle in scene space),
-    so a target-distance check could never be satisfied. Instead: the first
-    GAZE_BASELINE_FRAMES frames establish a neutral baseline gaze, then for
-    each axis the target actually calls for (sign of target_x / target_y;
-    GAZE_TARGET_POOL values are exactly -1.0/0.0/1.0), the peak
-    baseline-relative displacement in that direction must reach that axis's
-    own minimum (GAZE_MOVEMENT_MIN_X horizontally, GAZE_MOVEMENT_MIN_Y
-    vertically — vertical range is physically smaller, eyelids occlude the
-    iris) — the target's absolute value is never required. An axis the
-    target doesn't call for (~0) needs no movement, but its peak drift is
-    still capped by `tolerance` so a large off-axis wander doesn't quietly
-    pass (e.g. drifting far up while "passing" a pure-left target). A fixed
-    stare fails because its peak displacement from its own baseline never
-    reaches the required axis's minimum.
-
-    Returns a dict: passed, baseline (x, y) or None, dx, dy (peak
-    displacements, or None if never computed), x_required, y_required,
-    reason (short diagnostic string), closed_eye_frames (left out, see
-    GAZE_CLOSED_EYE_SENTINEL) and the thresholds used.
-
-    Closed-eye frames and outlier frames (further than
-    GAZE_OUTLIER_MAX_DEVIATION from the capture's median gaze) are dropped
-    BEFORE the baseline is taken. The baseline is the per-axis median of the
-    first GAZE_BASELINE_FRAMES remaining frames, and the
-    MIN_FRAMES_FOR_GAZE_CHECK minimum counts those remaining frames only.
-    """
-    gazes = []
-    closed_eye_frames = 0
-    for landmarks in landmarks_sequence:
-        if landmarks is None:
-            continue
-        gaze = estimate_gaze(landmarks)
-        if is_closed_eye_gaze(landmarks, gaze):
-            closed_eye_frames += 1
-        else:
-            gazes.append(gaze)
-    detail = _gaze_check_from_gazes(gazes, target_x, target_y, tolerance)
-    if detail["reason"] == "insufficient_frames" and closed_eye_frames:
-        detail["reason"] = "insufficient_open_eye_frames"
-    detail["closed_eye_frames"] = closed_eye_frames
-    detail["ear_threshold"] = liveness_thresholds.BLINK_EAR_THRESHOLD
-    return detail
-
-
 def _median(values):
     ordered = sorted(values)
     middle = len(ordered) // 2
@@ -564,109 +588,338 @@ def _median(values):
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def drop_gaze_outliers(gazes, max_deviation=None):
-    """(kept gazes, outlier count): frames further than max_deviation on
-    either axis from the capture's per-axis median gaze are dropped."""
+def _gaze_outlier_keep_mask(gazes, max_deviation=None):
+    """One bool per gaze: False for a frame further than max_deviation on
+    either axis from the per-axis median of `gazes`."""
     if max_deviation is None:
         max_deviation = GAZE_OUTLIER_MAX_DEVIATION
     if not gazes:
-        return [], 0
+        return []
     median_x = _median([gaze[0] for gaze in gazes])
     median_y = _median([gaze[1] for gaze in gazes])
-    kept = [
-        gaze for gaze in gazes
-        if abs(gaze[0] - median_x) <= max_deviation
+    return [
+        abs(gaze[0] - median_x) <= max_deviation
         and abs(gaze[1] - median_y) <= max_deviation
+        for gaze in gazes
     ]
+
+
+def drop_gaze_outliers(gazes, max_deviation=None):
+    """(kept gazes, outlier count): frames further than max_deviation on
+    either axis from the per-axis median of `gazes` are dropped."""
+    keep = _gaze_outlier_keep_mask(gazes, max_deviation)
+    kept = [gaze for gaze, ok in zip(gazes, keep) if ok]
     return kept, len(gazes) - len(kept)
 
 
-def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance):
-    """gaze_check_detail() on open-eye (gaze_x, gaze_y) estimates.
+def _median_abs_yaw(landmarks_sequence):
+    yaws = [
+        abs(pose[0])
+        for pose in (head_pose_proxies(lm) for lm in landmarks_sequence if lm is not None)
+        if pose is not None
+    ]
+    return _median(yaws) if yaws else None
 
-    Outlier frames (see GAZE_OUTLIER_MAX_DEVIATION) are dropped first; the
-    baseline is then the per-axis MEDIAN of the first GAZE_BASELINE_FRAMES
-    remaining frames, so one stray frame cannot drag it."""
-    gazes, outlier_frames = drop_gaze_outliers(list(gazes))
-    common = {
+
+def gaze_check_detail(
+    landmarks_sequence, target_x, target_y, tolerance=GAZE_OFF_AXIS_MAX_DRIFT,
+    timestamps=None, target_shown_at=None, frame_aspect=None,
+):
+    """Whether the eyes moved toward the target from where they started,
+    with every number behind the decision (callers log it).
+
+    Grades DIRECTION + RELATIVE MOVEMENT from a baseline, never distance to
+    the target's raw +-1 coordinate (genuine eye movement swings
+    estimate_gaze() only ~0.1-0.3). For each axis the target calls for (sign
+    of target_x / target_y; GAZE_TARGET_POOL values are exactly -1/0/1) the
+    peak baseline-relative displacement in that direction must reach that
+    axis's minimum (GAZE_MOVEMENT_MIN_X / _Y). An axis the target does not
+    call for needs no movement but its drift is capped by `tolerance`. A
+    fixed stare fails: it never moves from its own baseline.
+
+    Vertical movement depends on gaze_config.GAZE_VERTICAL_MODE:
+    - off: every target is judged on x alone; a target needing no x
+      movement (the centre, straight up/down) fails as unsupported_target.
+    - shadow: the same x judging; a straight up/down target always passes
+      (reason shadow_vertical_only). The centre is still unsupported.
+    - on: both axes; a target's vertical part needs GAZE_MOVEMENT_MIN_Y
+      toward it, and a target with no vertical part caps y drift.
+    In every mode the vertical measure is returned for logs: dy (peak
+    toward the target's vertical side, or drift), dy_signed (median of the
+    judged frames minus the baseline, positive = image-down), dy_peak_up and
+    dy_peak_down.
+
+    Reaction timing (timed capture only): reaction_ms is when the eyes
+    started toward the target, in ms after it appeared, measured on x when
+    the target has a horizontal part, else on y. An attempt that would pass
+    fails as reaction_too_fast when reaction_ms < GAZE_MIN_REACTION_MS and
+    as reaction_too_slow when reaction_ms > GAZE_MAX_REACTION_MS (never a
+    shadow_vertical_only pass, which is not judged).
+
+    Baseline:
+    - Timed capture (timestamps aligned with landmarks_sequence, and the
+      client's target_shown_at on the same clock): the baseline is every
+      open-eye frame captured BEFORE the target appeared (the client shows
+      a centre fixation dot then), and only frames from then on are judged.
+      Outliers are judged within each phase, against that phase's median.
+    - Otherwise (legacy client): the first GAZE_BASELINE_FRAMES open-eye
+      frames, outliers judged against the whole capture's median.
+
+    A face turned beyond GAZE_MAX_ABS_YAW fails as face_not_frontal with
+    counted=False: the caller must not count the attempt.
+
+    Closed-eye frames (is_closed_eye_gaze) are dropped before anything
+    else. Returns a dict: passed, counted, reason, baseline (x, y) or None,
+    dx, dy, x_required, y_required, closed_eye_frames, outlier_frames,
+    baseline_source, median_abs_yaw and the thresholds used.
+    """
+    aspect = frame_aspect or DEFAULT_FRAME_ASPECT
+    timed = (
+        timestamps is not None
+        and target_shown_at is not None
+        and len(timestamps) == len(landmarks_sequence)
+    )
+    gazes, phases, elapsed = [], [], []
+    closed_eye_frames = 0
+    openness = []
+    for position, landmarks in enumerate(landmarks_sequence):
+        if landmarks is None:
+            continue
+        ratio = eye_openness(landmarks, aspect)
+        if ratio is not None:
+            openness.append(ratio)
+        gaze = estimate_gaze(landmarks, aspect)
+        if is_closed_eye_gaze(landmarks, gaze, aspect):
+            closed_eye_frames += 1
+            continue
+        gazes.append(gaze)
+        phases.append(
+            ("baseline" if timestamps[position] < target_shown_at else "target")
+            if timed else None
+        )
+        elapsed.append(timestamps[position] - target_shown_at if timed else None)
+
+    median_yaw = _median_abs_yaw(landmarks_sequence)
+    if median_yaw is not None and median_yaw > GAZE_MAX_ABS_YAW:
+        detail = _gaze_result(
+            False, "face_not_frontal", None, None, None, None, None, tolerance,
+            0, "pre_target" if timed else "leading_frames",
+        )
+        detail["counted"] = False
+    else:
+        detail = _gaze_check_from_gazes(
+            gazes, target_x, target_y, tolerance,
+            phases=phases if timed else None,
+            elapsed=elapsed if timed else None,
+        )
+        if detail["reason"] == "insufficient_frames" and closed_eye_frames:
+            detail["reason"] = "insufficient_open_eye_frames"
+    detail["target"] = (target_x, target_y)
+    detail["closed_eye_frames"] = closed_eye_frames
+    detail["closed_eye_ratio"] = GAZE_CLOSED_EYE_RATIO
+    # Lid gap / eye width over every landmarked frame (closed ones too), so
+    # logs show where real open and closed eyes sit against the threshold.
+    detail["eye_openness_min"] = min(openness) if openness else None
+    detail["eye_openness_median"] = _median(openness) if openness else None
+    detail["eye_openness_max"] = max(openness) if openness else None
+    detail["median_abs_yaw"] = median_yaw
+    detail["max_abs_yaw"] = GAZE_MAX_ABS_YAW
+    detail["frame_aspect"] = aspect
+    return detail
+
+
+def _gaze_result(passed, reason, baseline, dx, dy, x_required, y_required,
+                 tolerance, outlier_frames, baseline_source, **measured):
+    """measured: dy_signed, dy_peak_up, dy_peak_down, reaction_ms,
+    reaction_axis, baseline_frame_count, target_frame_count (None when not
+    reached)."""
+    result = {
+        "passed": passed,
+        "counted": True,
+        "reason": reason,
+        "baseline": baseline,
+        "dx": dx,
+        "dy": dy,
+        "x_required": x_required,
+        "y_required": y_required,
         "x_threshold": GAZE_MOVEMENT_MIN_X,
         "y_threshold": GAZE_MOVEMENT_MIN_Y,
-        "opposite_y_threshold": GAZE_OPPOSITE_MOVEMENT_MAX_Y,
         "off_axis_tolerance": tolerance,
         "axis_epsilon": GAZE_TARGET_AXIS_EPS,
         "baseline_frames": GAZE_BASELINE_FRAMES,
         "minimum_frames": MIN_FRAMES_FOR_GAZE_CHECK,
         "outlier_frames": outlier_frames,
         "outlier_max_deviation": GAZE_OUTLIER_MAX_DEVIATION,
+        "baseline_source": baseline_source,
+        "vertical_mode": GAZE_VERTICAL_MODE,
+        "min_reaction_ms": GAZE_MIN_REACTION_MS,
+        "max_reaction_ms": GAZE_MAX_REACTION_MS,
+        "dy_signed": None,
+        "dy_peak_up": None,
+        "dy_peak_down": None,
+        "reaction_ms": None,
+        "reaction_axis": None,
+        "baseline_frame_count": None,
+        "target_frame_count": None,
     }
-    if len(gazes) < MIN_FRAMES_FOR_GAZE_CHECK:
-        return {"passed": False, "baseline": None, "dx": None, "dy": None,
-                "x_required": None, "y_required": None, "reason": "insufficient_frames",
-                **common}
+    result.update(measured)
+    return result
 
-    baseline_n = min(GAZE_BASELINE_FRAMES, len(gazes))
-    baseline_x = _median([g[0] for g in gazes[:baseline_n]])
-    baseline_y = _median([g[1] for g in gazes[:baseline_n]])
 
-    evaluation_gazes = gazes[baseline_n:] or gazes
-    if not evaluation_gazes:
-        return {"passed": False, "baseline": (baseline_x, baseline_y), "dx": None, "dy": None,
-                "x_required": None, "y_required": None, "reason": "no_evaluation_frames",
-                **common}
+def gaze_reaction_onset(values, elapsed, baseline_val, sign, fraction=None):
+    """Milliseconds after the target appeared at which the eyes started
+    toward it on one axis, or None (no movement toward it, or no timing).
 
+    `values` are the post-target frames in order. The start is the first of
+    them displaced toward the target (`sign`) by at least `fraction`
+    (GAZE_REACTION_ONSET_FRACTION) of the largest such displacement."""
+    if fraction is None:
+        fraction = GAZE_REACTION_ONSET_FRACTION
+    if not values or elapsed is None or len(elapsed) != len(values):
+        return None
+    displacement = [(value - baseline_val) * sign for value in values]
+    peak = max(displacement)
+    if peak <= 0:
+        return None
+    onset = next(
+        position for position, value in enumerate(displacement)
+        if value >= fraction * peak
+    )
+    return elapsed[onset]
+
+
+def _gaze_check_from_gazes(gazes, target_x, target_y, tolerance, phases=None,
+                           elapsed=None):
+    """gaze_check_detail() on open-eye (gaze_x, gaze_y) estimates.
+
+    phases: None (legacy: the first GAZE_BASELINE_FRAMES frames are the
+    baseline) or one "baseline"/"target" label per gaze (timed capture).
+    elapsed: with phases, one value per gaze: ms since the target appeared."""
+    gazes = list(gazes)
+    evaluation_elapsed = None
+    if phases is None:
+        source = "leading_frames"
+        gazes, outlier_frames = drop_gaze_outliers(gazes)
+        if len(gazes) < MIN_FRAMES_FOR_GAZE_CHECK:
+            return _gaze_result(False, "insufficient_frames", None, None, None,
+                                None, None, tolerance, outlier_frames, source)
+        baseline_n = min(GAZE_BASELINE_FRAMES, len(gazes))
+        baseline_gazes = gazes[:baseline_n]
+        evaluation_gazes = gazes[baseline_n:] or gazes
+    else:
+        source = "pre_target"
+        if elapsed is None or len(elapsed) != len(gazes):
+            elapsed = [None] * len(gazes)
+        baseline_gazes, baseline_outliers = drop_gaze_outliers(
+            [g for g, phase in zip(gazes, phases) if phase == "baseline"]
+        )
+        target = [(g, t) for g, phase, t in zip(gazes, phases, elapsed) if phase == "target"]
+        keep = _gaze_outlier_keep_mask([g for g, _t in target])
+        evaluation_gazes = [g for (g, _t), ok in zip(target, keep) if ok]
+        evaluation_elapsed = [t for (_g, t), ok in zip(target, keep) if ok]
+        if any(t is None for t in evaluation_elapsed):
+            evaluation_elapsed = None
+        outlier_frames = baseline_outliers + len(target) - len(evaluation_gazes)
+        counts = {
+            "baseline_frame_count": len(baseline_gazes),
+            "target_frame_count": len(evaluation_gazes),
+        }
+        if len(baseline_gazes) < GAZE_MIN_BASELINE_FRAMES:
+            return _gaze_result(False, "insufficient_baseline_frames", None, None, None,
+                                None, None, tolerance, outlier_frames, source, **counts)
+        if len(evaluation_gazes) < MIN_FRAMES_FOR_GAZE_CHECK:
+            return _gaze_result(False, "insufficient_frames", None, None, None,
+                                None, None, tolerance, outlier_frames, source, **counts)
+
+    baseline_x = _median([g[0] for g in baseline_gazes])
+    baseline_y = _median([g[1] for g in baseline_gazes])
+    baseline = (baseline_x, baseline_y)
     gx_values = [gx for gx, _ in evaluation_gazes]
     gy_values = [gy for _, gy in evaluation_gazes]
 
+    # The vertical measure, logged in every mode (positive = image-down).
+    measured = {
+        "dy_signed": _median(gy_values) - baseline_y,
+        "dy_peak_down": _peak_axis_displacement(baseline_y, gy_values, 1.0),
+        "dy_peak_up": _peak_axis_displacement(baseline_y, gy_values, -1.0),
+        "baseline_frame_count": len(baseline_gazes),
+        "target_frame_count": len(evaluation_gazes),
+    }
+
+    mode = GAZE_VERTICAL_MODE
     x_required = abs(target_x) > GAZE_TARGET_AXIS_EPS
-    y_required = target_y > GAZE_TARGET_AXIS_EPS
-    y_is_up_target = target_y < -GAZE_TARGET_AXIS_EPS
-    if y_is_up_target and not x_required:
-        return {
-            "passed": False, "baseline": (baseline_x, baseline_y),
-            "dx": None, "dy": None, "x_required": False, "y_required": False,
-            "reason": "unsupported_up_target",
-            **common,
-        }
+    has_y = abs(target_y) > GAZE_TARGET_AXIS_EPS
+    y_required = mode == "on" and has_y
+    x_sign = 1.0 if target_x > 0 else -1.0
+    y_sign = 1.0 if target_y > 0 else -1.0
+
+    # Reaction on x when the target has a horizontal part (the reliable
+    # axis), else on y.
+    if x_required:
+        measured["reaction_axis"] = "x"
+        measured["reaction_ms"] = gaze_reaction_onset(
+            gx_values, evaluation_elapsed, baseline_x, x_sign,
+        )
+    elif has_y:
+        measured["reaction_axis"] = "y"
+        measured["reaction_ms"] = gaze_reaction_onset(
+            gy_values, evaluation_elapsed, baseline_y, y_sign,
+        )
+
+    if not x_required and (not has_y or mode == "off"):
+        return _gaze_result(False, "unsupported_target", baseline, None, None,
+                            False, False, tolerance, outlier_frames, source, **measured)
 
     if x_required:
-        dx = _peak_axis_displacement(baseline_x, gx_values, 1.0 if target_x > 0 else -1.0)
+        dx = _peak_axis_displacement(baseline_x, gx_values, x_sign)
         x_ok = dx >= GAZE_MOVEMENT_MIN_X
     else:
         dx = _peak_axis_drift(baseline_x, gx_values)
         x_ok = dx <= tolerance
 
-    if y_required:
-        dy = _peak_axis_displacement(baseline_y, gy_values, 1.0 if target_y > 0 else -1.0)
-        y_ok = dy >= GAZE_MOVEMENT_MIN_Y
-    elif y_is_up_target:
-        dy = _peak_axis_displacement(baseline_y, gy_values, 1.0)
-        y_ok = dy < GAZE_OPPOSITE_MOVEMENT_MAX_Y
+    if has_y:
+        dy = _peak_axis_displacement(baseline_y, gy_values, y_sign)
     else:
         dy = _peak_axis_drift(baseline_y, gy_values)
-        y_ok = dy <= tolerance
 
-    passed = x_ok and y_ok
+    if not x_required and mode == "shadow":
+        # Straight up/down in shadow: shown to collect measurements, not judged.
+        return _gaze_result(True, "shadow_vertical_only", baseline, dx, dy,
+                            False, False, tolerance, outlier_frames, source, **measured)
+
+    if y_required:
+        y_ok = dy >= GAZE_MOVEMENT_MIN_Y
+    elif mode == "on":
+        y_ok = dy <= tolerance
+    else:
+        y_ok = True                       # vertical not judged
+
+    reaction_ms = measured["reaction_ms"]
+    too_fast = reaction_ms is not None and reaction_ms < GAZE_MIN_REACTION_MS
+    too_slow = reaction_ms is not None and reaction_ms > GAZE_MAX_REACTION_MS
+    passed = x_ok and y_ok and not too_fast and not too_slow
     reason = (
         "pass" if passed
         else "no_x_movement" if not x_ok
-        else "opposite_y_movement" if y_is_up_target
-        else "no_y_movement"
+        else "no_y_movement" if not y_ok
+        else "reaction_too_fast" if too_fast
+        else "reaction_too_slow"
     )
-
-    return {"passed": passed, "baseline": (baseline_x, baseline_y), "dx": dx, "dy": dy,
-            "x_required": x_required, "y_required": y_required, "reason": reason,
-            **common}
+    return _gaze_result(passed, reason, baseline, dx, dy, x_required, y_required,
+                        tolerance, outlier_frames, source, **measured)
 
 
 def check_gaze_at_target(
     landmarks_sequence, target_x, target_y,
-    tolerance=GAZE_OFF_AXIS_MAX_DRIFT,
+    tolerance=GAZE_OFF_AXIS_MAX_DRIFT, **timing,
 ):
     """Given frames captured while a dot was shown at normalized position
     (target_x, target_y) in [-1,1], return True if the gaze moved the right
     way from its own neutral baseline. See gaze_check_detail() for the full
     reasoning and diagnostic detail this delegates to."""
-    return gaze_check_detail(landmarks_sequence, target_x, target_y, tolerance)["passed"]
+    return gaze_check_detail(
+        landmarks_sequence, target_x, target_y, tolerance, **timing,
+    )["passed"]
 
 
 # ── Face box from Face Mesh landmarks (for dlib known_face_locations) ───────

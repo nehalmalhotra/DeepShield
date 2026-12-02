@@ -26,6 +26,7 @@ from uuid import uuid4
 from validators.behavioralFeatures import BehavioralFeatureExtractor
 from validators.liveBehavioralAccumulator import LiveBehavioralAccumulator
 from validators.thresholds import THRESHOLDS
+from gaze_config import GAZE_VERTICAL_MODE
 
 SESSION_TIMEOUT_SECONDS = 600
 
@@ -95,6 +96,14 @@ ACTION_LOGGER = stderr_logger("deepshield.liveness_action")
 # ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS.
 CONTINUITY_GAP_MS = 4000
 CONTINUITY_MAX_CONSECUTIVE_NO_FACE = 5
+# This many heartbeats in a row with a counted second face (one at least
+# ENROLLMENT_SECOND_FACE_MIN_AREA_RATIO of the primary, see main.py) are a
+# continuity break too: the step in progress fails and is retried, the
+# session goes on. One such heartbeat alone is tolerated as a false
+# detection. Between steps nothing fails, but the client is told.
+CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES = _positive_int_env(
+    "CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES", 2,
+)
 ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS = _positive_float_env(
     "ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS", 15,
 )
@@ -102,7 +111,12 @@ ENROLLMENT_CONTINUITY_MAX_GAP_SECONDS = _positive_float_env(
 CONTINUITY_STEP_DETAIL = "continuity_lost"
 # dead_reason of an enrollment session whose continuity broke for good.
 CONTINUITY_DEAD_REASON = "continuity_broken"
-IDENTITY_MAX_DISTANCE = 0.6
+# Euclidean distance between 128-D dlib face encodings below which two faces
+# count as the same person (enrollment steps, gaze steps, monitor samples).
+# 0.6 is face_recognition's default, kept until calibration says otherwise
+# (docs/metrics/face_threshold_calibration.md). JOIN_FACE_MATCH_THRESHOLD
+# (api/main.py) defaults to this value.
+IDENTITY_MAX_DISTANCE = _positive_float_env("FACE_MATCH_THRESHOLD", 0.6)
 # A face mismatch fails the step; this many mismatched steps in a row
 # (no matched step in between) end the session.
 ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES = 3
@@ -678,23 +692,30 @@ def _active_step_indices(session):
     return sorted(active)
 
 
-def record_step_face_match(session, index, attempt, matched, distance, source):
+def record_step_face_match(session, index, attempt, matched, distance, source,
+                           detail=None):
     """Count a step's face-identity result and log its distance.
 
     A mismatch fails only that step; ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
     mismatched steps in a row end the session (dead_reason=face_mismatch).
-    A matched step resets the count. Returns the session's dead reason.
+    A matched step resets the count. matched=None is a skipped check (too
+    few identity-quality frames): it neither counts nor resets. `detail`
+    is appended to the log line (per-sample distances, the worst sample).
+    Returns the session's dead reason.
     """
     with _GAZE_SESSION_CLAIM_LOCK:
-        if matched:
+        if matched is None:
+            pass
+        elif matched:
             session["consecutive_face_mismatches"] = 0
         else:
             session["consecutive_face_mismatches"] = (
                 session.get("consecutive_face_mismatches", 0) + 1
             )
-        strikes = session["consecutive_face_mismatches"]
+        strikes = session.get("consecutive_face_mismatches", 0)
         ended = (
-            not matched and strikes >= ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
+            matched is False
+            and strikes >= ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES
         )
         if ended:
             session["identity_inconsistent"] = True
@@ -703,30 +724,44 @@ def record_step_face_match(session, index, attempt, matched, distance, source):
         dead_reason = session.get("dead_reason")
     ENROLL_LOGGER.info(
         "ENROLL_FACE_MATCH session=%s index=%d attempt=%s source=%s result=%s "
-        "distance=%s threshold=%.2f consecutive_mismatches=%d/%d session_ended=%s",
+        "distance=%s threshold=%.2f consecutive_mismatches=%d/%d session_ended=%s%s",
         gaze_session_tag(session.get("session_id")), index,
         attempt if attempt is not None else "-", source,
-        "match" if matched else "mismatch",
+        "skipped" if matched is None else "match" if matched else "mismatch",
         "N/A" if distance is None else f"{distance:.4f}",
         IDENTITY_MAX_DISTANCE, strikes, ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES,
-        ended,
+        ended, f" {detail}" if detail else "",
     )
     return dead_reason
 
 
-def identity_reference_distance(session, encoding, exclude_index=None):
-    """Largest distance from `encoding` to the session's identity references:
-    the heartbeat samples and every other step's staged encoding (None when
-    there are none yet)."""
-    references = list(session.get("monitor_encodings", [])) + [
+def identity_references(session, exclude_index=None):
+    """The session's identity references: the heartbeat samples and every
+    other step's staged encoding."""
+    return list(session.get("monitor_encodings", [])) + [
         staged for position, staged in enumerate(
             session.get("candidate_encodings", [])
         )
         if position != exclude_index and staged is not None
     ]
+
+
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def identity_reference_distance(session, encoding, exclude_index=None):
+    """Median distance from `encoding` to the session's identity references
+    (None when there are none yet). The median, not the largest: one poor
+    reference must not fail every later comparison (live session 7577519e)."""
+    references = identity_references(session, exclude_index)
     if not references:
         return None
-    return max(l2_distance(reference, encoding) for reference in references)
+    return _median([l2_distance(reference, encoding) for reference in references])
 
 
 def skip_action(session, index):
@@ -864,7 +899,7 @@ def _excuse_missing_face(session, timestamp_ms):
     return False
 
 
-def check_monitor_continuity(session, timestamps, face_present_flags):
+def check_monitor_continuity(session, timestamps, face_present_flags, face_counts=None):
     """Update session continuity flag from a batch of monitor frames.
 
     timestamps: list of ms (float) or None, one per monitor frame.
@@ -872,10 +907,25 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
     or not), or None for a heartbeat that ARRIVED but was not processed
     (server busy / rate limited): it proves the client is still sending, so
     it counts against the gap, but says nothing about the face.
+    face_counts: optional, one per monitor frame: the face count as
+    enrollment counts it (2 = a second face large enough to matter), or
+    None when unknown. CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES such
+    heartbeats in a row break step continuity like a no-face streak.
     """
     consecutive_no_face = session.setdefault("monitor_consecutive_no_face", 0)
+    consecutive_multiple = session.setdefault("monitor_consecutive_multiple_faces", 0)
 
     for i, present in enumerate(face_present_flags):
+        count = face_counts[i] if face_counts is not None and i < len(face_counts) else None
+        if present is not None and count is not None:
+            # Only a processed heartbeat says anything about extra faces.
+            consecutive_multiple = consecutive_multiple + 1 if count >= 2 else 0
+        if consecutive_multiple >= CONTINUITY_MAX_CONSECUTIVE_MULTIPLE_FACES:
+            _break_step_continuity(
+                session, f"multiple_faces count={consecutive_multiple}"
+            )
+            consecutive_multiple = 0
+
         ts = timestamps[i] if i < len(timestamps) else None
         previous_ts = session["last_monitor_ts"]
 
@@ -918,6 +968,7 @@ def check_monitor_continuity(session, timestamps, face_present_flags):
             consecutive_no_face = 0
 
     session["monitor_consecutive_no_face"] = consecutive_no_face
+    session["monitor_consecutive_multiple_faces"] = consecutive_multiple
     if session.get("last_monitor_ts") is not None:
         session["face_loss_windows"] = [
             window for window in session.get("face_loss_windows", [])
@@ -976,13 +1027,34 @@ def stage_candidate_encoding(session, prompt_index, encoding):
     session["candidate_encodings"][prompt_index] = encoding
 
 
+# Steps whose face was checked (a staged encoding) needed before an
+# enrollment is saved. A step may pass without one when too few of its
+# frames were good enough to check identity (identity=insufficient_frames).
+ENROLLMENT_MIN_FACE_EVIDENCE_STEPS = 2
+
+
+def face_evidence_steps(session, exclude_index=None):
+    return [
+        position for position, encoding in enumerate(session.get("candidate_encodings", []))
+        if encoding is not None and position != exclude_index
+    ]
+
+
 def get_candidate_encodings(session):
+    """The staged step encodings, or None with fewer than
+    ENROLLMENT_MIN_FACE_EVIDENCE_STEPS of them."""
     encodings = session.get("candidate_encodings", [])
     if len(encodings) != len(session["prompts"]):
         return None
-    if not encodings or any(encoding is None for encoding in encodings):
+    staged = [encoding for encoding in encodings if encoding is not None]
+    if len(staged) < min(ENROLLMENT_MIN_FACE_EVIDENCE_STEPS, len(encodings)):
         return None
-    return list(encodings)
+    return staged
+
+
+def step_in_progress(session):
+    """True while any enrollment step is revealed and not yet answered."""
+    return bool(_active_step_indices(session))
 
 
 def record_prompt_result(
@@ -1043,34 +1115,176 @@ def session_flags(session):
 # ════════════════════════════════════════════════════════════════════════════
 
 # 3x3 grid: corners + center + edge-midpoints, normalized to [-1, 1].
-GAZE_TARGET_POOL = [
+# Every target asks for a movement away from the centre the eyes start on
+# (the client shows a centre fixation dot first). The centre itself is not a
+# target: a still image "passes" it with zero movement. Straight up/down
+# targets are shown only in GAZE_VERTICAL_MODE shadow (where they always
+# pass, to collect vertical measurements) and on (where corners are also
+# judged on both axes); in off every target is judged on x alone.
+GAZE_HORIZONTAL_TARGETS = [
     (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0),  # corners
-    (0.0, 0.0),                                           # center
-    (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0),                 # edge midpoints
+    (-1.0, 0.0), (1.0, 0.0),                             # side midpoints
 ]
-
-GAZE_ENROLL_DOT_COUNT = 3
-GAZE_JOIN_DOT_COUNT = 2
-
-# A reveal repeated this soon while its verify is still outstanding returns
-# the same target for free (the client shows a dot for 1.5 s, then uploads).
-# Later than this the old reveal is abandoned: a new target, a new attempt.
-GAZE_REVEAL_REPEAT_MS = 5000
-
-# Join gaze gets this many attempts per dot. Enrollment gaze is unlimited.
-# One attempt is one reveal (a fresh random target) followed by at most one
-# verify against it. A join session is dead when a dot uses all its attempts.
-GAZE_JOIN_MAX_ATTEMPTS_PER_STEP = _positive_int_env(
-    "GAZE_JOIN_MAX_ATTEMPTS_PER_STEP", 5,
+GAZE_VERTICAL_ONLY_TARGETS = [(0.0, -1.0), (0.0, 1.0)]   # top, bottom midpoints
+GAZE_TARGET_POOL = GAZE_HORIZONTAL_TARGETS + (
+    GAZE_VERTICAL_ONLY_TARGETS if GAZE_VERTICAL_MODE != "off" else []
 )
 
+GAZE_ENROLL_DOT_COUNT = 3
+# A join gaze session needs at least this many dots (the client shows 3).
+GAZE_JOIN_DOT_COUNT = 3
 
-def gaze_attempt_limit(session):
-    """Enrollment gaze is unlimited; join gaze has a configurable per-dot cap."""
-    return (
-        None if session.get("enrollment_session_id")
-        else GAZE_JOIN_MAX_ATTEMPTS_PER_STEP
+# Development calibration run (GAZE_VERTICAL_MODE=shadow, APP_ENV=development
+# only; api/main.py /enroll/gaze-calibration): this many dots in each of the
+# four straight directions, in a shuffled order. Every dot is shown once,
+# passed or not, and judged and logged like a normal attempt (calibration=true).
+GAZE_CALIBRATION_DIRECTIONS = [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)]
+GAZE_CALIBRATION_DOTS_PER_DIRECTION = 8
+
+
+def gaze_calibration_targets(rng=None):
+    """32 targets, 8 each of up, down, left, right, shuffled."""
+    targets = [
+        target for target in GAZE_CALIBRATION_DIRECTIONS
+        for _ in range(GAZE_CALIBRATION_DOTS_PER_DIRECTION)
+    ]
+    (rng or random).shuffle(targets)
+    return targets
+
+
+def is_gaze_calibration(session):
+    return bool(session) and session.get("calibration") is True
+
+
+def gaze_log_calibration(session):
+    """The calibration= value on GAZE_* log lines."""
+    return "true" if is_gaze_calibration(session) else "false"
+
+# A reveal repeated this soon while its verify is still outstanding returns
+# the same target for free (the client shows a dot for 2.5 s, then uploads).
+# Later than this the old reveal is abandoned: that dot failed.
+GAZE_REVEAL_REPEAT_MS = 5000
+
+# Retries are per SEQUENCE, not per dot. A sequence is one run through every
+# dot of the session, each with a random target picked when it is revealed.
+# Any counted failure (a missed dot, a bad capture, a reveal left
+# unanswered) ends the sequence; the next try is a fresh sequence from dot 1
+# with new random targets, so a failed dot is never retried on its own until
+# it happens to come up in the one direction a replay knows. An attempt that
+# could not be judged for a reason outside the gaze itself (counted=False:
+# the face was turned away) does not end the sequence: the same dot is shown
+# again with a new target. A session is dead once its last allowed sequence
+# fails. Calibration runs are not limited (every dot is shown once, passed
+# or not).
+GAZE_JOIN_MAX_SEQUENCES = _positive_int_env("GAZE_JOIN_MAX_SEQUENCES", 2)
+GAZE_ENROLL_MAX_SEQUENCES = _positive_int_env("GAZE_ENROLL_MAX_SEQUENCES", 3)
+if (os.getenv("GAZE_JOIN_MAX_ATTEMPTS_PER_STEP") or "").strip():
+    raise RuntimeError(
+        "GAZE_JOIN_MAX_ATTEMPTS_PER_STEP was replaced by GAZE_JOIN_MAX_SEQUENCES "
+        "and GAZE_ENROLL_MAX_SEQUENCES (retries are per 3-dot sequence now)"
     )
+
+
+def gaze_sequence_limit(session):
+    """Sequences a gaze session may use: GAZE_ENROLL_MAX_SEQUENCES for
+    enrollment, GAZE_JOIN_MAX_SEQUENCES for join, None (unlimited) for a
+    development calibration run."""
+    if is_gaze_calibration(session):
+        return None
+    if session.get("enrollment_session_id"):
+        return GAZE_ENROLL_MAX_SEQUENCES
+    return GAZE_JOIN_MAX_SEQUENCES
+
+
+def gaze_sequence_number(session):
+    """1-based number of the sequence in progress (or the last one used)."""
+    value = session.get("gaze_sequence")
+    return value if type(value) is int and value >= 1 else 1
+
+
+def gaze_sequences_remaining(session):
+    """Sequences still usable, the one in progress included; 0 once the
+    session is dead, None when unlimited."""
+    limit = gaze_sequence_limit(session)
+    if limit is None:
+        return None
+    if session.get("dead_reason") is not None:
+        return 0
+    return max(0, limit - gaze_sequence_number(session) + 1)
+
+
+def gaze_sequence_label(session):
+    """"2/3" style label for logs ("2/unlimited" for calibration)."""
+    return f"{gaze_sequence_number(session)}/{gaze_sequence_limit(session) or 'unlimited'}"
+
+
+def gaze_judged_direction(target):
+    """The direction the judge actually checks for a target: the sign of x,
+    plus the sign of y only when GAZE_VERTICAL_MODE is on. Off and shadow
+    judge x alone, so (-1,-1), (-1,0) and (-1,1) are all "left" there, and a
+    straight up/down target (shadow only, never judged) is (0, 0)."""
+    x, y = target
+    horizontal = (x > 0) - (x < 0)
+    vertical = (y > 0) - (y < 0) if GAZE_VERTICAL_MODE == "on" else 0
+    return horizontal, vertical
+
+
+def _pick_gaze_target(session, index, rng=None):
+    """A random target for `index` of the sequence in progress.
+
+    Never the target this index showed last (in this sequence or the one
+    before), and the last dot of a sequence is never judged in the same
+    direction as every earlier dot, so no sequence is left-left-left: a
+    replay that only ever looks one way fails every sequence.
+    """
+    rng = rng or random
+    last_targets = session["last_revealed_target"]
+    pool = list(GAZE_TARGET_POOL)
+    dot_count = len(last_targets)
+    if dot_count > 1 and index == dot_count - 1:
+        earlier = {
+            gaze_judged_direction(target)
+            for target in last_targets[:index] if target is not None
+        }
+        if len(earlier) == 1:
+            pool = [t for t in pool if gaze_judged_direction(t) not in earlier] or pool
+    previous = last_targets[index]
+    choices = [t for t in pool if t != previous] or pool
+    return rng.choice(choices)
+
+
+def _end_gaze_sequence_locked(session, reason):
+    """The sequence in progress failed (caller holds the claim lock).
+
+    With a sequence left, every dot is reset for a fresh one from dot 1;
+    otherwise the session dies as attempts_exhausted. Returns "RESTARTED",
+    "EXHAUSTED" or "DEAD" (already dead for another reason).
+    """
+    failed_sequence = gaze_sequence_number(session)
+    limit = gaze_sequence_limit(session)
+    if session.get("dead_reason") is not None:
+        outcome = "DEAD"
+    elif limit is not None and failed_sequence >= limit:
+        session["dead_reason"] = "attempts_exhausted"
+        outcome = "EXHAUSTED"
+    else:
+        count = len(session.get("gaze_results") or [])
+        session["gaze_sequence"] = failed_sequence + 1
+        session["gaze_results"] = [None] * count
+        session["gaze_revealed_at"] = [None] * count
+        session["gaze_verified_at"] = [None] * count
+        session["gaze_step_encodings"] = [None] * count
+        session["gaze_awaiting_verify"] = [False] * count
+        session["gaze_dot_tries"] = [0] * count
+        # last_revealed_target is kept: the new sequence avoids repeating it.
+        outcome = "RESTARTED"
+    GAZE_LOGGER.info(
+        "GAZE_SEQUENCE session=%s sequence=%d/%s result=FAILED reason=%s next=%s "
+        "dead_reason=%s",
+        gaze_session_tag(session.get("session_id")), failed_sequence,
+        limit or "unlimited", reason, outcome, session.get("dead_reason") or "-",
+    )
+    return outcome
 
 
 def gaze_session_tag(session_id):
@@ -1084,7 +1298,7 @@ def _gaze_list(session, key):
     count = len(session.get("gaze_results") or [])
     values = session.get(key)
     if not isinstance(values, list) or len(values) != count:
-        default = {"gaze_attempts": 0, "gaze_awaiting_verify": False}.get(key)
+        default = {"gaze_dot_tries": 0, "gaze_awaiting_verify": False}.get(key)
         values = [default] * count
         session[key] = values
     return values
@@ -1102,35 +1316,42 @@ def kill_gaze_session(session, reason):
         return session["dead_reason"]
 
 
-def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
+def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT,
+                        calibration_targets=None):
     """Create a dedicated gaze-challenge session. Returns (session_id, session).
 
-    Targets are NOT pre-sampled up front (that let a failed retry always
-    reveal the exact same position — see reveal_gaze()'s replay-resistance
-    note). Instead each index's position is chosen lazily, the first time
-    reveal_gaze() is called for it, and re-rolled on every subsequent
-    reveal until that dot PASSES. `last_revealed_target[i]` holds whatever
-    was most recently revealed for index i (None until first reveal) and
-    is what verification checks against — the full sequence is still never
-    returned to the client up front.
+    Targets are NOT pre-sampled up front. Each index's position is chosen
+    when reveal_gaze() is first called for it in a sequence (and again after
+    an uncounted try), so the full sequence is never known ahead of time,
+    not even server-side. `last_revealed_target[i]` holds whatever was most
+    recently revealed for index i (None until first reveal) and is what
+    verification checks against.
     """
     evict_expired_sessions()
+    if calibration_targets is not None:
+        # A calibration run: one planned target per dot, in this order.
+        dot_count = len(calibration_targets)
     if type(dot_count) is not int or dot_count < 1:
         raise ValueError("dot_count must be a positive integer")
-    dot_count = min(dot_count, len(GAZE_TARGET_POOL))
+    if calibration_targets is None:
+        dot_count = min(dot_count, len(GAZE_TARGET_POOL))
 
     session_id = uuid4().hex
     session = {
         "kind": "gaze",
+        "session_id": session_id,
         "phone": phone,
         "created": time.time(),
         "dot_count": dot_count,
+        # Sequence in progress (1-based); see GAZE_JOIN_MAX_SEQUENCES.
+        "gaze_sequence": 1,
         "last_revealed_target": [None] * dot_count,
         "gaze_revealed_at": [None] * dot_count,
         "gaze_verified_at": [None] * dot_count,
         "gaze_results": [None] * dot_count,
-        # Attempts used per index; limits depend on enrollment vs join.
-        "gaze_attempts": [0] * dot_count,
+        # Reveals of each index in the current sequence (an uncounted try
+        # re-reveals the same index). For logs only; limits are per sequence.
+        "gaze_dot_tries": [0] * dot_count,
         # True between a reveal and the one verify allowed against it.
         "gaze_awaiting_verify": [False] * dot_count,
         # Mean face encoding of each PASSED step's frames, for the join's
@@ -1138,6 +1359,11 @@ def create_gaze_session(phone=None, dot_count=GAZE_ENROLL_DOT_COUNT):
         "gaze_step_encodings": [None] * dot_count,
         "dead_reason": None,
     }
+    if calibration_targets is not None:
+        session["calibration"] = True
+        session["calibration_targets"] = [
+            (float(x), float(y)) for x, y in calibration_targets
+        ]
     with _GAZE_SESSION_CLAIM_LOCK:
         SESSIONS[session_id] = session
     return session_id, session
@@ -1147,21 +1373,27 @@ def is_gaze_session(session):
     return bool(session) and session.get("kind") == "gaze"
 
 
+def gaze_sequence_fields(session):
+    """sequence, plus max_sequences and sequences_remaining when limited:
+    what reveal and verify responses tell the client."""
+    fields = {"sequence": gaze_sequence_number(session)}
+    limit = gaze_sequence_limit(session)
+    if limit is not None:
+        fields["max_sequences"] = limit
+        fields["sequences_remaining"] = gaze_sequences_remaining(session)
+    return fields
+
+
 def reveal_gaze(session_id, index):
     """Late-reveal the target for `index`, resolved/stored server-side.
 
-    Replay resistance: every reveal for an index that hasn't PASSED yet
-    picks a FRESH random target from GAZE_TARGET_POOL, excluding whatever
-    position was immediately previously revealed for that same index — so
-    a failed dot's retry never shows the exact same spot twice, closing
-    the hole where an attacker who fails once could just learn/replay a
-    fixed position. Once the index has passed, its position is fixed in
-    history: further reveal_gaze() calls for it (e.g. a stale client
-    re-fetch) just return the already-recorded target rather than
-    re-rolling a dot the user has already satisfied.
-
-    Each re-rolling reveal is one attempt. Join gaze is capped per dot;
-    enrollment gaze retries are unlimited.
+    A dot that has not passed in this sequence gets a fresh random target
+    (_pick_gaze_target). A dot already passed returns its recorded target
+    (a stale client re-fetch costs nothing). A repeat within
+    GAZE_REVEAL_REPEAT_MS of a reveal still waiting for its verify returns
+    the same target. A reveal left unanswered longer than that is a failed
+    dot: the sequence ends (see GAZE_JOIN_MAX_SEQUENCES) and this call
+    reports gaze_sequence_failed (or the dead session) instead of a target.
     """
     session = SESSIONS.get(session_id)
     if not is_gaze_session(session):
@@ -1179,9 +1411,9 @@ def reveal_gaze(session_id, index):
         dead_reason = session.get("dead_reason")
         if dead_reason is not None:
             GAZE_LOGGER.info(
-                "GAZE_REVEAL session=%s index=%d result=REFUSED "
+                "GAZE_REVEAL session=%s index=%d sequence=%s result=REFUSED "
                 "error=gaze_session_dead dead_reason=%s",
-                tag, index, dead_reason,
+                tag, index, gaze_sequence_label(session), dead_reason,
             )
             return {
                 "x": None,
@@ -1192,20 +1424,28 @@ def reveal_gaze(session_id, index):
             }
 
         results = session["gaze_results"]
-        if any(result is not True for result in results[:index]):
+        calibration = is_gaze_calibration(session)
+        if calibration and results[index] is not None:
+            # A calibration dot is shown once; it is never retried.
+            return {"x": None, "y": None, "revealed_at": None,
+                    "error": "calibration_dot_done"}
+        if (
+            any(result is None for result in results[:index]) if calibration
+            else any(result is not True for result in results[:index])
+        ):
             return {
                 "x": None,
                 "y": None,
                 "revealed_at": None,
                 "error": "challenge_order_required",
+                **gaze_sequence_fields(session),
             }
-        attempts = _gaze_list(session, "gaze_attempts")
+        tries = _gaze_list(session, "gaze_dot_tries")
         awaiting = _gaze_list(session, "gaze_awaiting_verify")
         now_ms = time.time() * 1000
         previous_revealed_at = session["gaze_revealed_at"][index]
         if results[index]:
-            # Already passed — position is fixed in history, don't re-roll it
-            # and don't charge an attempt for a stale client re-fetch.
+            # Already passed — position is fixed in history, don't re-roll it.
             target_x, target_y = last_targets[index]
         elif (
             awaiting[index]
@@ -1213,132 +1453,134 @@ def reveal_gaze(session_id, index):
             and now_ms - previous_revealed_at <= GAZE_REVEAL_REPEAT_MS
         ):
             # A repeat of a reveal that is still waiting for its verify (a
-            # double click, a client retry): the SAME target and attempt, no
-            # new roll and no charge. It discloses nothing new, and the one
-            # verify this reveal allows still decides the attempt.
+            # double click, a client retry): the SAME target, no new roll.
+            # It discloses nothing new, and the one verify this reveal
+            # allows still decides the dot.
             target_x, target_y = last_targets[index]
-            attempt = attempts[index]
             GAZE_LOGGER.info(
-                "GAZE_REVEAL session=%s index=%d attempt=%d/%s result=REPEATED "
-                "target=(%.1f,%.1f)",
-                tag, index, attempt, gaze_attempt_limit(session) or "unlimited",
+                "GAZE_REVEAL session=%s index=%d sequence=%s dot_try=%d "
+                "result=REPEATED target=(%.1f,%.1f)",
+                tag, index, gaze_sequence_label(session), tries[index],
                 target_x, target_y,
             )
             return {
                 "x": target_x,
                 "y": target_y,
                 "revealed_at": previous_revealed_at,
-                "attempt": attempt,
                 "repeated": True,
-                **(
-                    {"max_attempts": gaze_attempt_limit(session)}
-                    if gaze_attempt_limit(session) is not None else {}
-                ),
+                **gaze_sequence_fields(session),
             }
-        else:
-            attempt_limit = gaze_attempt_limit(session)
-            if attempt_limit is not None and attempts[index] >= attempt_limit:
-                session["dead_reason"] = "attempts_exhausted"
-                GAZE_LOGGER.info(
-                    "GAZE_REVEAL session=%s index=%d attempt=%d/%d "
-                    "result=REFUSED error=gaze_attempts_exhausted",
-                    tag, index, attempts[index] + 1, attempt_limit,
-                )
+        elif awaiting[index] and not calibration:
+            # The target was shown and never answered: a failed dot. Asking
+            # again must not be a free look at a new target.
+            outcome = _end_gaze_sequence_locked(session, "reveal_abandoned")
+            GAZE_LOGGER.info(
+                "GAZE_REVEAL session=%s index=%d result=REFUSED "
+                "error=gaze_sequence_failed reason=reveal_abandoned next=%s",
+                tag, index, outcome,
+            )
+            if session.get("dead_reason") is not None:
                 return {
                     "x": None,
                     "y": None,
                     "revealed_at": None,
-                    "error": "gaze_attempts_exhausted",
-                    "dead_reason": "attempts_exhausted",
+                    "error": "gaze_session_dead",
+                    "dead_reason": session["dead_reason"],
                 }
-            attempts[index] += 1
+            return {
+                "x": None,
+                "y": None,
+                "revealed_at": None,
+                "error": "gaze_sequence_failed",
+                "reason": "reveal_abandoned",
+                "next_index": 0,
+                **gaze_sequence_fields(session),
+            }
+        else:
+            tries[index] += 1
             awaiting[index] = True
-            previous = last_targets[index]
-            choices = [t for t in GAZE_TARGET_POOL if t != previous] or list(GAZE_TARGET_POOL)
-            target_x, target_y = random.choice(choices)
+            if calibration:
+                target_x, target_y = session["calibration_targets"][index]
+            else:
+                target_x, target_y = _pick_gaze_target(session, index)
             last_targets[index] = (target_x, target_y)
 
         revealed_at = now_ms
         session["gaze_revealed_at"][index] = revealed_at
-        attempt = attempts[index]
+        dot_try = tries[index]
+        sequence_label = gaze_sequence_label(session)
+        fields = gaze_sequence_fields(session)
 
     GAZE_LOGGER.info(
-        "GAZE_REVEAL session=%s index=%d attempt=%d/%s target=(%.1f,%.1f)",
-        tag, index, attempt, gaze_attempt_limit(session) or "unlimited",
-        target_x, target_y,
+        "GAZE_REVEAL session=%s index=%d sequence=%s dot_try=%d target=(%.1f,%.1f) "
+        "judged_direction=%+d,%+d calibration=%s",
+        tag, index, sequence_label, dot_try, target_x, target_y,
+        *gaze_judged_direction((target_x, target_y)),
+        gaze_log_calibration(session),
     )
     return {
         "x": target_x,
         "y": target_y,
         "revealed_at": revealed_at,
-        "attempt": attempt,
-        **(
-            {"max_attempts": gaze_attempt_limit(session)}
-            if gaze_attempt_limit(session) is not None else {}
-        ),
+        **fields,
     }
 
 
 def begin_gaze_verify(session, index):
     """Consume the one verify the latest reveal of `index` allows.
 
-    Returns (attempt_number, None) or (None, error). A verify with no
+    Returns (sequence_number, None) or (None, error). A verify with no
     outstanding reveal is refused, so a client can no longer re-post frames
     against the same revealed target over and over.
     """
     with _GAZE_SESSION_CLAIM_LOCK:
         if session.get("dead_reason") is not None:
             return None, "gaze_session_dead"
-        attempts = _gaze_list(session, "gaze_attempts")
         awaiting = _gaze_list(session, "gaze_awaiting_verify")
         if not 0 <= index < len(awaiting):
             return None, "invalid_index"
         if not awaiting[index]:
-            attempt_limit = gaze_attempt_limit(session)
-            if attempt_limit is not None and attempts[index] >= attempt_limit:
-                session["dead_reason"] = "attempts_exhausted"
-                return None, "gaze_attempts_exhausted"
             return None, "not_revealed"
         awaiting[index] = False
-        return attempts[index], None
+        return gaze_sequence_number(session), None
 
 
-def record_gaze_result(session, index, passed, step_encoding=None):
-    """Store the pass/fail outcome for one dot.
+def record_gaze_result(session, index, passed, step_encoding=None, counted=True,
+                       reason=None):
+    """Store the outcome of one dot's verify.
 
     `step_encoding` is the mean face encoding of the step's frames; it is
-    kept only for a pass. A join failure on the index's last attempt kills
-    the session. Returns the session's dead_reason (None while alive).
+    kept only for a pass. counted=False (the attempt could not be judged:
+    the face was turned away) records nothing: the dot stays open and its
+    next reveal shows a new target, without using up a sequence. A counted
+    failure ends the sequence (_end_gaze_sequence_locked, `reason` is
+    logged); a calibration dot just records its result. Returns the
+    session's dead_reason (None while alive).
     """
     with _GAZE_SESSION_CLAIM_LOCK:
         results = session.get("gaze_results")
-        if results is not None and 0 <= index < len(results):
-            result = bool(passed)
-            results[index] = result
-            # A recorded outcome answers the outstanding reveal, so the next
-            # reveal is a real retry (new target), never a free repeat.
-            _gaze_list(session, "gaze_awaiting_verify")[index] = False
-            verified_at = session.setdefault(
-                "gaze_verified_at",
-                [None] * len(results),
-            )
-            if len(verified_at) == len(results):
-                verified_at[index] = time.time() * 1000 if result else None
-            step_encodings = _gaze_list(session, "gaze_step_encodings")
-            step_encodings[index] = (
-                [float(value) for value in step_encoding]
-                if result and step_encoding is not None
-                else None
-            )
-            attempts = _gaze_list(session, "gaze_attempts")
-            attempt_limit = gaze_attempt_limit(session)
-            if (
-                not result
-                and attempt_limit is not None
-                and attempts[index] >= attempt_limit
-                and session.get("dead_reason") is None
-            ):
-                session["dead_reason"] = "attempts_exhausted"
+        if results is None or not 0 <= index < len(results):
+            return session.get("dead_reason")
+        # An outcome answers the outstanding reveal, so the next reveal is a
+        # real new try (new target), never a free repeat.
+        _gaze_list(session, "gaze_awaiting_verify")[index] = False
+        calibration = is_gaze_calibration(session)
+        if not counted and not calibration:
+            return session.get("dead_reason")
+        result = bool(passed)
+        if not result and not calibration:
+            _end_gaze_sequence_locked(session, reason or "dot_failed")
+            return session.get("dead_reason")
+        results[index] = result
+        verified_at = session.setdefault("gaze_verified_at", [None] * len(results))
+        if len(verified_at) == len(results):
+            verified_at[index] = time.time() * 1000 if result else None
+        step_encodings = _gaze_list(session, "gaze_step_encodings")
+        step_encodings[index] = (
+            [float(value) for value in step_encoding]
+            if result and step_encoding is not None
+            else None
+        )
         return session.get("dead_reason")
 
 
@@ -1353,13 +1595,16 @@ def gaze_identity_jobs(session):
         return list(session.get("gaze_identity_jobs") or [])
 
 
-def store_gaze_step_encoding(session, index, encoding, max_distance, store):
+def store_gaze_step_encoding(session, index, encoding, max_distance, store,
+                             sequence=None):
     """Atomically check a step's mean face encoding against every other
     finished step, then (when `store`, i.e. the attempt passed) keep it.
 
     Steps finish in the background in any order; whichever of two steps
     finishes second compares itself with the first, so every pair is
     checked. A distance at or beyond `max_distance` kills the session.
+    A check from an earlier `sequence` than the one in progress still
+    compares (and can kill), but never stores into the new sequence.
     Returns (consistent, max_step_distance or None).
     """
     with _GAZE_SESSION_CLAIM_LOCK:
@@ -1375,7 +1620,11 @@ def store_gaze_step_encoding(session, index, encoding, max_distance, store):
                 session["dead_reason"] = "face_inconsistent_across_steps"
             return False, worst
         results = session.get("gaze_results") or []
-        if store and 0 <= index < len(results) and results[index] is True:
+        same_sequence = sequence is None or sequence == gaze_sequence_number(session)
+        if (
+            store and same_sequence
+            and 0 <= index < len(results) and results[index] is True
+        ):
             step_encodings[index] = [float(value) for value in encoding]
         return True, worst
 
@@ -1395,6 +1644,8 @@ def gaze_session_passed_for_join(session):
         return False
     if session.get("dead_reason") is not None:
         return False
+    if is_gaze_calibration(session):
+        return False                  # a development calibration run, never a join
     dot_count = session.get("dot_count")
     if (
         type(dot_count) is not int

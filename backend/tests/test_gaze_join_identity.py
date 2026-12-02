@@ -1,4 +1,5 @@
-"""Join gaze steps are bound to the enrolled face, and retries are capped.
+"""Join gaze steps are bound to the enrolled face, and retries are capped
+(per 3-dot sequence: GAZE_JOIN_MAX_SEQUENCES, 2).
 
 Driven through the real /enroll/gaze-challenge, /enroll/gaze-reveal,
 /enroll/gaze-verify and /call/join-verify endpoints. Only the CV leaves are
@@ -17,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import count
 import logging
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -125,7 +127,7 @@ def gaze_env(monkeypatch):
     monkeypatch.setattr(
         main.cv_engine,
         "gaze_check_detail",
-        lambda _landmarks, _x, _y: {
+        lambda _landmarks, _x, _y, **_timing: {
             "passed": state["passed"],
             "baseline": (0.0, 0.0),
             "dx": 0.12 if state["passed"] else 0.02,
@@ -135,7 +137,6 @@ def gaze_env(monkeypatch):
             "reason": "pass" if state["passed"] else "no_x_movement",
             "x_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_X,
             "y_threshold": main.cv_engine.GAZE_MOVEMENT_MIN_Y,
-            "opposite_y_threshold": main.cv_engine.GAZE_OPPOSITE_MOVEMENT_MAX_Y,
             "off_axis_tolerance": main.cv_engine.GAZE_OFF_AXIS_MAX_DRIFT,
             "axis_epsilon": main.cv_engine.GAZE_TARGET_AXIS_EPS,
         },
@@ -148,13 +149,25 @@ def gaze_env(monkeypatch):
     main.CALL_TOKENS.clear()
 
 
+def timed_capture(session_id, index, frame_count, step_ms=20.0, baseline_frames=2):
+    """(timestamps, target_shown_at) of a plausible client capture: it starts
+    just after the server revealed this dot, the target appears after
+    `baseline_frames` fixation frames, and it ends before "now"."""
+    revealed = sessions.SESSIONS[session_id]["gaze_revealed_at"][index]
+    start = (revealed if revealed is not None else time.time() * 1000) + 5.0
+    timestamps = [start + step_ms * i for i in range(frame_count)]
+    position = min(baseline_frames, max(frame_count - 1, 0))
+    shown = timestamps[position] - step_ms / 2 if frame_count > 1 else timestamps[0]
+    return timestamps, shown
+
+
 class _GazeDriver:
     def __init__(self, client, users):
         self.client = client
         self.users = users
 
     def enrolled_user(self):
-        phone = str(next(_PHONES))
+        phone = "+91" + str(next(_PHONES))
         now = datetime.now(timezone.utc)
         self.users.documents[phone] = {
             "phone": phone,
@@ -198,14 +211,17 @@ class _GazeDriver:
         return session.get("dead_reason")
 
     def verify(self, phone, session_id, index, person, frames=4, settle=True):
+        frames = [person] * frames if isinstance(person, str) else person
+        timestamps, shown = timed_capture(session_id, index, len(frames))
         result = self.client.post(
             "/enroll/gaze-verify",
             headers=self.headers(phone),
             json={
                 "session_id": session_id,
                 "index": index,
-                "frames": [person] * frames if isinstance(person, str) else person,
-                "timestamps": [],
+                "frames": frames,
+                "timestamps": timestamps,
+                "target_shown_at": shown,
             },
         ).json()
         if settle:
@@ -238,7 +254,7 @@ def test_same_person_on_every_step_passes_join(gaze_env):
     for index in range(3):
         result = driver.step(phone, session_id, index, "A")
         assert result["ok"] is True, result
-        assert result["attempt"] == 1
+        assert result["sequence"] == 1
         assert result["final"] is None
 
     joined = driver.join(phone, session_id)
@@ -250,14 +266,14 @@ def test_a_double_clicked_ready_costs_nothing_and_join_still_passes(gaze_env, ca
     driver, _ = gaze_env
     caplog.set_level(logging.INFO, logger="deepshield.gaze")
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
+    session_id = driver.challenge(phone)
 
-    for index in range(2):
+    for index in range(3):
         first = driver.reveal(phone, session_id, index)
         repeat = driver.reveal(phone, session_id, index)
-        assert (repeat["x"], repeat["y"], repeat["attempt"]) == (first["x"], first["y"], 1)
+        assert (repeat["x"], repeat["y"], repeat["sequence"]) == (first["x"], first["y"], 1)
         result = driver.verify(phone, session_id, index, "A")
-        assert (result["ok"], result["attempt"], result["attempts_remaining"]) == (True, 1, 4)
+        assert (result["ok"], result["sequence"], result["sequences_remaining"]) == (True, 1, 2)
         # The duplicate verify a double click used to send is refused, and
         # neither kills the session nor changes the passed dot.
         late = driver.verify(phone, session_id, index, "A")
@@ -299,17 +315,21 @@ def test_identity_logs_say_when_the_template_predates_the_mediapipe_encoder(
 def test_same_person_passes_after_one_gaze_retry(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
+    session_id = driver.challenge(phone)
 
+    assert driver.step(phone, session_id, 0, "A")["ok"] is True
     gaze["passed"] = False
-    missed = driver.step(phone, session_id, 0, "A")
+    missed = driver.step(phone, session_id, 1, "A")
     assert missed["ok"] is False
-    assert missed["attempts_remaining"] == 4
+    # The miss ends sequence 1; the retry is a fresh sequence from dot 0.
+    assert (missed["sequence"], missed["sequence_failed"], missed["next_index"]) == (1, True, 0)
+    assert missed["sequences_remaining"] == 1
     assert missed["session_dead"] is False
 
     gaze["passed"] = True
-    assert driver.step(phone, session_id, 0, "A")["ok"] is True
-    assert driver.step(phone, session_id, 1, "A")["ok"] is True
+    for index in range(3):
+        result = driver.step(phone, session_id, index, "A")
+        assert (result["ok"], result["sequence"]) == (True, 2)
     assert driver.join(phone, session_id)["ok"] is True
 
 
@@ -396,11 +416,13 @@ def test_join_rechecks_step_to_step_distance(gaze_env):
     join-verify refuses steps that are not all the same face."""
     driver, _ = gaze_env
     phone = driver.enrolled_user()
-    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=3)
     sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, True, step_encoding=PEOPLE["A_PLUS"])
     sessions.reveal_gaze(session_id, 1)
     sessions.record_gaze_result(session, 1, True, step_encoding=PEOPLE["A_MINUS"])
+    sessions.reveal_gaze(session_id, 2)
+    sessions.record_gaze_result(session, 2, True, step_encoding=PEOPLE["A_PLUS"])
 
     assert driver.join(phone, session_id) == {
         "ok": False, "detail": "gaze_steps_different_faces",
@@ -410,8 +432,8 @@ def test_join_rechecks_step_to_step_distance(gaze_env):
 def test_join_refuses_steps_without_face_evidence(gaze_env):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
-    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
-    for index in range(2):
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=3)
+    for index in range(3):
         sessions.reveal_gaze(session_id, index)
         sessions.record_gaze_result(session, index, True)
 
@@ -423,9 +445,9 @@ def test_join_refuses_steps_without_face_evidence(gaze_env):
 def test_join_frames_must_match_the_gaze_steps(gaze_env):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
-    assert driver.step(phone, session_id, 0, "A_PLUS")["ok"] is True
-    assert driver.step(phone, session_id, 1, "A_PLUS")["ok"] is True
+    session_id = driver.challenge(phone)
+    for index in range(3):
+        assert driver.step(phone, session_id, index, "A_PLUS")["ok"] is True
 
     joined = driver.join(phone, session_id, person="A_MINUS")
     assert joined == {"ok": False, "detail": "join_face_differs_from_gaze_steps"}
@@ -438,9 +460,9 @@ def test_join_frames_must_match_the_gaze_steps(gaze_env):
 def test_join_frames_need_exactly_one_face_each(gaze_env, person, detail):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
-    driver.step(phone, session_id, 0, "A")
-    driver.step(phone, session_id, 1, "A")
+    session_id = driver.challenge(phone)
+    for index in range(3):
+        driver.step(phone, session_id, index, "A")
 
     joined = driver.join(phone, session_id, person=["A", person, "A", "A", "A"])
     assert joined == {"ok": False, "detail": detail}
@@ -459,47 +481,39 @@ def test_step_frames_need_exactly_one_face(gaze_env, person, detail):
     result = driver.verify(phone, session_id, 0, ["A", person, "A"])
     assert result["ok"] is False
     assert result["detail"] == detail
-    # Not fatal on its own: it costs one attempt.
+    # Not fatal on its own: it ends this sequence, one is left.
     assert result["session_dead"] is False
     assert result["final"] is None
-    assert result["attempts_remaining"] == 4
+    assert (result["sequence_failed"], result["sequences_remaining"]) == (True, 1)
 
 
-# ── join retry cap ─────────────────────────────────────────────────────────
+# ── join retry cap: 2 sequences ────────────────────────────────────────────
 
-def test_five_failed_attempts_kill_the_session(gaze_env):
+def test_two_failed_sequences_kill_the_session(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
-    gaze["passed"] = False
 
-    for attempt in range(1, 5):
-        result = driver.step(phone, session_id, 0, "A")
-        assert (result["attempt"], result["session_dead"]) == (attempt, False)
-        assert result["attempts_remaining"] == 5 - attempt
-    fifth = driver.step(phone, session_id, 0, "A")
-    assert (fifth["attempt"], fifth["session_dead"]) == (5, True)
-    assert fifth["attempts_remaining"] == 0
-    assert fifth["dead_reason"] == "attempts_exhausted"
+    # Sequence 1 fails on its last dot, sequence 2 on its first.
+    assert driver.step(phone, session_id, 0, "A")["ok"] is True
+    assert driver.step(phone, session_id, 1, "A")["ok"] is True
+    gaze["passed"] = False
+    first = driver.step(phone, session_id, 2, "A")
+    assert (first["sequence"], first["sequence_failed"], first["session_dead"]) == (1, True, False)
+    assert (first["sequences_remaining"], first["next_index"]) == (1, 0)
+    assert driver.reveal(phone, session_id, 2)["error"] == "challenge_order_required"
+
+    second = driver.step(phone, session_id, 0, "A")
+    assert (second["sequence"], second["session_dead"]) == (2, True)
+    assert second["sequences_remaining"] == 0
+    assert second["dead_reason"] == "attempts_exhausted"
+    assert "next_index" not in second
 
     gaze["passed"] = True
     assert driver.reveal(phone, session_id, 0)["error"] == "gaze_session_dead"
     assert driver.verify(phone, session_id, 0, "A")["detail"] == "gaze_session_dead"
     assert sessions.SESSIONS[session_id]["dead_reason"] == "attempts_exhausted"
-
-
-def test_sixth_reveal_of_a_failing_index_is_refused(gaze_env):
-    driver, gaze = gaze_env
-    phone = driver.enrolled_user()
-    session_id = driver.challenge(phone)
-    gaze["passed"] = False
-
-    for attempt in range(1, 5):
-        assert driver.reveal(phone, session_id, 0)["attempt"] == attempt
-        assert driver.verify(phone, session_id, 0, "A")["session_dead"] is False
-    assert driver.reveal(phone, session_id, 0)["attempt"] == 5
-    assert driver.verify(phone, session_id, 0, "A")["session_dead"] is True
-    assert driver.reveal(phone, session_id, 0)["error"] == "gaze_session_dead"
+    assert driver.join(phone, session_id)["ok"] is False
 
 
 def test_one_reveal_allows_only_one_verify(gaze_env):
@@ -516,20 +530,20 @@ def test_one_reveal_allows_only_one_verify(gaze_env):
     assert replay["detail"] == "not_revealed"
 
 
-def test_new_challenge_after_a_dead_session_has_fresh_attempts(gaze_env):
+def test_new_challenge_after_a_dead_session_has_fresh_sequences(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
-    dead = driver.challenge(phone, dot_count=2)
+    dead = driver.challenge(phone)
     gaze["passed"] = False
-    for _ in range(4):
-        assert driver.step(phone, dead, 0, "A")["session_dead"] is False
+    assert driver.step(phone, dead, 0, "A")["session_dead"] is False
     assert driver.step(phone, dead, 0, "A")["session_dead"] is True
 
     gaze["passed"] = True
-    fresh = driver.challenge(phone, dot_count=2)
+    fresh = driver.challenge(phone)
     assert fresh != dead
-    assert driver.step(phone, fresh, 0, "A")["attempt"] == 1
+    assert driver.step(phone, fresh, 0, "A")["sequence"] == 1
     assert driver.step(phone, fresh, 1, "A")["ok"] is True
+    assert driver.step(phone, fresh, 2, "A")["ok"] is True
     assert driver.join(phone, fresh)["ok"] is True
 
 
@@ -549,16 +563,31 @@ def test_every_attempt_and_identity_check_is_logged(gaze_env, caplog):
     attempts = [m for m in messages if "GAZE_ATTEMPT" in m]
     reveals = [m for m in messages if "GAZE_REVEAL" in m]
     identities = [m for m in messages if "GAZE_IDENTITY" in m]
+    sequences = [m for m in messages if "GAZE_SEQUENCE" in m]
     assert len(attempts) == len(reveals) == len(identities) == 3
-    assert "index=0 attempt=1/5 result=FAIL" in attempts[0]
+    assert "index=0 sequence=1/2 dot_try=1 result=FAIL" in attempts[0]
+    assert "sequence_result=FAILED_RESTARTED next_sequence=2/2" in attempts[0]
+    assert sequences == [
+        "GAZE_SEQUENCE session=%s sequence=1/2 result=FAILED reason=no_x_movement "
+        "next=RESTARTED dead_reason=-" % session_id[:8]
+    ]
     assert "dx=0.0200" in attempts[0]
-    assert "index=0 attempt=2/5 result=PASS" in attempts[1]
+    assert "index=0 sequence=2/2 dot_try=1 result=PASS" in attempts[1]
+    assert "sequence_result=CONTINUES" in attempts[1]
     assert "identity=pending" in attempts[1]
-    assert "index=0 attempt=2/5 attempt_passed=True status=matched" in identities[1]
-    assert "index=1 attempt=1/5 attempt_passed=True status=face_mismatch" in identities[2]
+    assert "index=0 sequence=1/2 attempt_passed=False" in identities[0]
+    assert "index=0 sequence=2/2 attempt_passed=True status=matched" in identities[1]
+    assert "index=1 sequence=2/2 attempt_passed=True status=face_mismatch" in identities[2]
+    assert "index=0 sequence=2/2 dot_try=1 target=" in reveals[1]
+    assert "judged_direction=" in reveals[0]
     assert "x_min=0.0400 y_min=0.0300" in attempts[0]
-    assert "y_opposite_max=0.0300 off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
+    assert "off_axis_max=0.3500 axis_eps=0.5000" in attempts[0]
+    assert "vertical_mode=off" in attempts[0] and "min_reaction_ms=120" in attempts[0]
+    assert "max_reaction_ms=1000" in attempts[0]
+    revealed = reveals[0].split("target=")[1].split()[0]
+    assert f"target={revealed} " in attempts[0]
     assert "baseline_frames=3 min_frames=3" in attempts[0]
+    assert "eye_openness_min=N/A" in attempts[0] and "closed_eye_ratio=0.1400" in attempts[0]
     assert "dead_reason=face_mismatch" in identities[2]
     assert phone not in " ".join(messages)
 
@@ -580,26 +609,27 @@ def test_test_mode_still_enforces_the_join_identity_chain(gaze_env, monkeypatch)
     driver, _ = gaze_env
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
     phone = driver.enrolled_user()
-    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=2)
+    session_id, session = sessions.create_gaze_session(phone=phone, dot_count=3)
     sessions.reveal_gaze(session_id, 0)
     sessions.record_gaze_result(session, 0, True, step_encoding=PEOPLE["A_PLUS"])
     sessions.reveal_gaze(session_id, 1)
     sessions.record_gaze_result(session, 1, True, step_encoding=PEOPLE["A_MINUS"])
+    sessions.reveal_gaze(session_id, 2)
+    sessions.record_gaze_result(session, 2, True, step_encoding=PEOPLE["A_PLUS"])
 
     assert driver.join(phone, session_id) == {
         "ok": False, "detail": "gaze_steps_different_faces",
     }
 
 
-def test_test_mode_still_caps_join_retries_at_five(gaze_env, monkeypatch):
+def test_test_mode_still_caps_join_retries_at_two_sequences(gaze_env, monkeypatch):
     driver, gaze = gaze_env
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", True)
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
     gaze["passed"] = False
 
-    for _ in range(4):
-        assert driver.step(phone, session_id, 0, "A")["session_dead"] is False
+    assert driver.step(phone, session_id, 0, "A")["session_dead"] is False
     assert driver.step(phone, session_id, 0, "A")["session_dead"] is True
 
 
@@ -633,13 +663,13 @@ def test_no_face_frames_are_tolerated_down_to_80_percent(gaze_env, no_face_frame
     if not ok:
         assert result["detail"] == "no_face_detected"
         assert result["session_dead"] is False
-        assert result["attempts_remaining"] == 4
+        assert result["sequences_remaining"] == 1
 
 
 def test_a_frame_with_several_faces_fails_the_attempt_but_not_the_session(gaze_env):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
+    session_id = driver.challenge(phone)
 
     driver.reveal(phone, session_id, 0)
     crowded = driver.verify(phone, session_id, 0, ["A"] * 9 + ["crowd"])
@@ -647,9 +677,9 @@ def test_a_frame_with_several_faces_fails_the_attempt_but_not_the_session(gaze_e
     assert crowded["session_dead"] is False
     assert crowded["final"] is None
 
-    # The retry on the same session can still pass and join.
-    assert driver.step(phone, session_id, 0, "A")["ok"] is True
-    assert driver.step(phone, session_id, 1, "A")["ok"] is True
+    # The retry (the next sequence) on the same session can still pass and join.
+    for index in range(3):
+        assert driver.step(phone, session_id, index, "A")["ok"] is True
     assert driver.join(phone, session_id)["ok"] is True
 
 
@@ -692,9 +722,9 @@ def test_dlib_runs_on_three_evenly_spaced_single_face_frames_per_step(gaze_env):
 def test_join_encodes_three_evenly_spaced_of_five_frames(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
-    driver.step(phone, session_id, 0, "A")
-    driver.step(phone, session_id, 1, "A")
+    session_id = driver.challenge(phone)
+    for index in range(3):
+        driver.step(phone, session_id, index, "A")
 
     gaze["dlib_calls"].clear()
     joined = driver.join(phone, session_id, person=[f"A#{i}" for i in range(5)])
@@ -715,14 +745,15 @@ def test_dlib_gets_mediapipes_face_box_in_dlib_order(gaze_env):
 def test_a_step_returns_before_its_face_check_and_join_waits_for_it(gaze_env):
     driver, gaze = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
+    session_id = driver.challenge(phone)
     gate = gaze["dlib_gate"] = threading.Event()
 
     first = driver.step(phone, session_id, 0, "A", settle=False)
     assert first["ok"] is True and first["identity_pending"] is True
     assert gaze["dlib_calls"] == []          # dlib has not run yet
-    # The next dot can be revealed and verified meanwhile.
+    # The next dots can be revealed and verified meanwhile.
     assert driver.step(phone, session_id, 1, "A", settle=False)["ok"] is True
+    assert driver.step(phone, session_id, 2, "A", settle=False)["ok"] is True
 
     result = {}
     joiner = threading.Thread(target=lambda: result.update(driver.join(phone, session_id)))
@@ -821,15 +852,15 @@ def test_a_gaze_step_with_no_frontal_frame_is_a_retryable_miss(gaze_env):
     result = driver.verify(phone, session_id, 0, ["A@turned"] * 4)
 
     assert (result["ok"], result["detail"]) == (False, "no_frontal_face")
-    assert result["final"] is None and result["attempts_remaining"] == 4
+    assert result["final"] is None and result["sequences_remaining"] == 1
     assert state["dlib_calls"] == []
 
 
 def test_join_frames_are_sampled_frontal_only(gaze_env):
     driver, state = gaze_env
     phone = driver.enrolled_user()
-    session_id = driver.challenge(phone, dot_count=2)
-    for index in range(2):
+    session_id = driver.challenge(phone)
+    for index in range(3):
         assert driver.step(phone, session_id, index, "A")["ok"] is True
     state["dlib_calls"].clear()
 
