@@ -65,7 +65,7 @@ describe("TrustDashboard", () => {
     expect(within(cards[0]).getByText("(you)")).toBeTruthy();
   });
 
-  it("shows the overall score, badge and the four weighted signals", () => {
+  it("shows the overall score, badge and the four signals, without their weights", () => {
     renderDashboard();
     const me = within(screen.getByTestId("trust-card-member-me"));
     expect(screen.getByTestId("trust-overall-member-me").textContent).toBe("87");
@@ -74,8 +74,9 @@ describe("TrustDashboard", () => {
 
     const face = within(screen.getByTestId("trust-signal-member-me-face_match"));
     expect(face.getByText("Face match")).toBeTruthy();
-    expect(face.getByText("weight 30%")).toBeTruthy();
     expect(face.getByText("80%")).toBeTruthy();
+    // The fusion weights are not shown next to any signal.
+    expect(me.queryByText(/weight/i)).toBeNull();
     expect(me.getByText("Behavioural match")).toBeTruthy();
     expect(me.getByText("Deepfake-free score")).toBeTruthy();
     expect(me.getByText("Liveness")).toBeTruthy();

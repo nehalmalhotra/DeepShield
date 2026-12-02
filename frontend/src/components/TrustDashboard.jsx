@@ -50,7 +50,6 @@ export const trustDashboardStyles = `
                 display: flex; flex-direction: column; gap: var(--sp-3); }
   .td-signal-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
   .td-signal-name { font-size: 13px; color: var(--ds-text); }
-  .td-signal-weight { margin-left: 6px; font-size: 11px; color: var(--ds-faint); }
   .td-signal-value { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
                      color: var(--ds-text); white-space: nowrap; }
   .td-signal-value.is-empty { font-weight: 400; color: var(--ds-muted); }
@@ -137,14 +136,10 @@ export function TrustCard({ member, summary, isSelf }) {
           const signal = dashboard?.signals?.[key];
           const score = signal?.available ? signal.score : null;
           const value = percent(score);
-          const weight = percent(signal?.weight);
           return (
             <li key={key} data-testid={`trust-signal-${member.member_id}-${key}`}>
               <div className="td-signal-row">
-                <span className="td-signal-name">
-                  {label}
-                  {weight !== null && <span className="td-signal-weight">weight {weight}%</span>}
-                </span>
+                <span className="td-signal-name">{label}</span>
                 <span className={`td-signal-value ${value === null ? "is-empty" : ""}`}>
                   {value === null ? unavailableText(key, summary) : `${value}%`}
                 </span>
