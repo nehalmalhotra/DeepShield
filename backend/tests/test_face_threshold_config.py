@@ -1,33 +1,62 @@
-"""The face-match threshold is configuration, not a literal (default 0.6)."""
+"""The face-match threshold is configuration, not a literal (default 0.6).
+
+Both thresholds are read once, at import (sessions.py, api/main.py), so each
+case runs in a fresh interpreter. That interpreter must see ONLY the values
+the case sets: the two variables are removed from the inherited environment,
+and api/main.py's load_dotenv() is wrapped so a developer's backend/.env
+(which may set JOIN_FACE_MATCH_THRESHOLD) cannot fill them in either. Every
+other .env setting still loads as usual.
+"""
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-import api.main as main
-import sessions
-
 BACKEND = Path(__file__).resolve().parents[1]
+THRESHOLD_KEYS = ("FACE_MATCH_THRESHOLD", "JOIN_FACE_MATCH_THRESHOLD")
 
+_CHILD = """
+import json, os, sys
+import dotenv
 
-def test_defaults_are_0_6_and_join_follows_the_shared_value():
-    assert sessions.IDENTITY_MAX_DISTANCE == 0.6
-    assert main.JOIN_FACE_MATCH_THRESHOLD == 0.6
+KEYS = {keys!r}
+pinned = {{key: os.environ[key] for key in KEYS if key in os.environ}}
+_load = dotenv.load_dotenv
+
+def load_dotenv_without_thresholds(*args, **kwargs):
+    result = _load(*args, **kwargs)
+    for key in KEYS:
+        os.environ.pop(key, None)
+    os.environ.update(pinned)
+    return result
+
+dotenv.load_dotenv = load_dotenv_without_thresholds
+import api.main as m  # loads .env (wrapped), then imports sessions
+import sessions
+print(json.dumps([sessions.IDENTITY_MAX_DISTANCE, m.JOIN_FACE_MATCH_THRESHOLD]))
+"""
 
 
 def _thresholds(env):
-    code = (
-        "import sessions, api.main as m;"
-        "print(sessions.IDENTITY_MAX_DISTANCE, m.JOIN_FACE_MATCH_THRESHOLD)"
-    )
+    inherited = {
+        key: value for key, value in os.environ.items() if key not in THRESHOLD_KEYS
+    }
     out = subprocess.run(
-        [sys.executable, "-c", code], cwd=BACKEND, capture_output=True, text=True,
-        env={**os.environ, "APP_ENV": "development", **env}, timeout=120,
+        [sys.executable, "-c", _CHILD.format(keys=THRESHOLD_KEYS)],
+        cwd=BACKEND, capture_output=True, text=True,
+        env={**inherited, "APP_ENV": "development", **env}, timeout=120,
     )
     assert out.returncode == 0, out.stderr[-2000:]
-    return tuple(float(v) for v in out.stdout.split()[-2:])
+    return tuple(json.loads(out.stdout.strip().splitlines()[-1]))
+
+
+def test_defaults_are_0_6_and_join_follows_the_shared_value():
+    assert _thresholds({}) == (0.6, 0.6)
 
 
 def test_both_thresholds_come_from_the_environment():
     assert _thresholds({"FACE_MATCH_THRESHOLD": "0.55"}) == (0.55, 0.55)
-    assert _thresholds({"FACE_MATCH_THRESHOLD": "0.55", "JOIN_FACE_MATCH_THRESHOLD": "0.5"}) == (0.55, 0.5)
+    assert _thresholds(
+        {"FACE_MATCH_THRESHOLD": "0.55", "JOIN_FACE_MATCH_THRESHOLD": "0.5"}
+    ) == (0.55, 0.5)

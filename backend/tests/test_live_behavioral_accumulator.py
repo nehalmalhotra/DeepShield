@@ -1,3 +1,6 @@
+import itertools
+import threading
+import time
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
@@ -185,26 +188,64 @@ def test_rolling_window_expires_old_samples():
     assert len(snapshot["live_features"]["ear"]) == 1
 
 
+class _ClockReading:
+    """A frame timestamp read when process() converts it, i.e. inside the
+    accumulator's lock, the way a real frame clock is read at processing
+    time. Any thread arrival order then yields strictly increasing
+    timestamps, so the test does not depend on the scheduler's order."""
+
+    def __init__(self, clock):
+        self.clock = clock
+
+    def __float__(self):
+        return next(self.clock)
+
+
 def test_concurrent_processing_is_serialized():
     accumulator = LiveBehavioralAccumulator()
     call = {"live_behavioral_accumulator": accumulator}
+    clock = itertools.count(100.0, 10.0)
+
+    # Every accepted frame passes through _remember inside the critical
+    # section. Count how many threads are in there at once; the short sleep
+    # makes an overlap near-certain if process() were not serialized.
+    inside = {"now": 0, "max": 0}
+    inside_guard = threading.Lock()
+    remember = accumulator._remember
+
+    def tracked_remember(*args, **kwargs):
+        with inside_guard:
+            inside["now"] += 1
+            inside["max"] = max(inside["max"], inside["now"])
+        try:
+            time.sleep(0.001)
+            return remember(*args, **kwargs)
+        finally:
+            with inside_guard:
+                inside["now"] -= 1
+
+    accumulator._remember = tracked_remember
 
     def process(index):
         return sessions.process_live_behavioral_frame(
             call,
             _landmarks(),
-            100.0 + index * 10.0,
+            _ClockReading(clock),
             frame_id=f"frame-{index}",
             frame_sequence_index=index,
             frame_hash=f"hash-{index}",
         )
 
     with ThreadPoolExecutor(max_workers=8) as executor:
-        list(executor.map(process, range(20)))
+        results = list(executor.map(process, range(20)))
 
+    assert inside["max"] == 1
+    assert [r["frame_quality_status"] for r in results].count("invalid") == 0
     snapshot = sessions.snapshot_live_behavioral(call)
+    assert snapshot["quality"]["total_received_frames"] == 20  # no lost update
     assert snapshot["quality"]["valid_frames"] == 20
     assert snapshot["quality"]["duplicate_frames"] == 0
+    assert snapshot["quality"]["invalid_frames"] == 0
 
 
 def test_blink_events_and_frequency_accumulate():
