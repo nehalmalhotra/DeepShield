@@ -84,8 +84,31 @@ if BADGE_GREEN_MIN < BADGE_YELLOW_MIN:
     raise RuntimeError(
         "DEEPSHIELD_BADGE_GREEN_MIN must be >= DEEPSHIELD_BADGE_YELLOW_MIN"
     )
-# Fused score at or above this -> VERIFIED, below -> UNVERIFIED.
+# Fused score at or above this -> VERIFIED, below -> UNVERIFIED (single
+# computation; in a call ScoreStabilizer adds smoothing and hysteresis).
 FUSION_VERIFIED_MIN_SCORE = BADGE_YELLOW_MIN
+# In-call hysteresis (ScoreStabilizer): a participant becomes VERIFIED only
+# once the smoothed score is >= threshold + margin, and UNVERIFIED only once
+# it is <= threshold - margin; inside the band the previous state is kept.
+# The smoothing is an exponential moving average with this time constant in
+# seconds (0 = no smoothing). Defaults replayed against a real two-laptop
+# call: 0 flips, against ~25 per participant with neither.
+FUSION_HYSTERESIS_MARGIN = _read_float(
+    "DEEPSHIELD_FUSION_HYSTERESIS_MARGIN", 0.05, 0.0, 0.5
+)
+FUSION_SMOOTHING_SECONDS = _read_float(
+    "DEEPSHIELD_FUSION_SMOOTHING_SECONDS", 10.0, 0.0, 120.0
+)
+if not (
+    FUSION_VERIFIED_MIN_SCORE - FUSION_HYSTERESIS_MARGIN >= 0.0
+    and FUSION_VERIFIED_MIN_SCORE + FUSION_HYSTERESIS_MARGIN <= 1.0
+):
+    # Outside these bounds one side of the band is unreachable: nobody could
+    # ever become verified, or nobody could ever drop to unverified.
+    raise RuntimeError(
+        "DEEPSHIELD_FUSION_HYSTERESIS_MARGIN must keep the verified threshold "
+        "minus the margin at least 0 and plus the margin at most 1"
+    )
 # Liveness score = mean of this many most recent challenge outcomes.
 LIVENESS_HISTORY_N = int(_read_float("DEEPSHIELD_LIVENESS_HISTORY", 3, 1, 50))
 # Seconds of observation on the current camera track before any verdict.
@@ -256,6 +279,73 @@ def fuse_verification(
     return result(UNVERIFIED, REASON_SCORE_BELOW_THRESHOLD, score)
 
 
+SCORE_REASONS = frozenset({REASON_SCORE_PASSED, REASON_SCORE_BELOW_THRESHOLD})
+
+
+class ScoreStabilizer:
+    """Per-participant smoothing and hysteresis on top of fuse_verification().
+
+    Only score-based results (SCORE_REASONS) are smoothed and held. Every
+    other result passes through unchanged and at once: the identity gate,
+    a join face mismatch, a failed / timed-out / inconclusive liveness
+    check, the open window and a missing baseline. Those also reset the
+    state, so after one the score has to earn VERIFIED again from scratch.
+    INSUFFICIENT_SIGNALS (a short data gap) keeps the state; the EMA is
+    time-based, so a long gap makes the next raw score dominate anyway.
+
+    The returned result's "score" is the smoothed score (it drives the
+    badge and the dashboard); "raw_score" is this computation's own.
+    """
+
+    def __init__(self, margin=None, smoothing_seconds=None, verified_min_score=None):
+        self.margin = FUSION_HYSTERESIS_MARGIN if margin is None else margin
+        self.smoothing_seconds = (
+            FUSION_SMOOTHING_SECONDS if smoothing_seconds is None else smoothing_seconds
+        )
+        self.verified_min_score = (
+            FUSION_VERIFIED_MIN_SCORE if verified_min_score is None else verified_min_score
+        )
+        self.reset()
+
+    def reset(self):
+        self.smoothed = None
+        self.last_at = None
+        self.status = None
+
+    def apply(self, fused, now):
+        """Return fused with status, reason and score stabilized. ``now`` is
+        a monotonic time in seconds."""
+        if fused.get("reason") not in SCORE_REASONS or fused.get("score") is None:
+            if fused.get("reason") != REASON_INSUFFICIENT_SIGNALS:
+                self.reset()
+            return {**fused, "raw_score": fused.get("score")}
+        raw = fused["score"]
+        if self.smoothed is None or self.smoothing_seconds <= 0:
+            smoothed = raw
+        else:
+            elapsed = max(0.0, now - self.last_at)
+            alpha = 1.0 - math.exp(-elapsed / self.smoothing_seconds)
+            smoothed = self.smoothed + alpha * (raw - self.smoothed)
+        self.smoothed = smoothed
+        self.last_at = now
+        if smoothed >= self.verified_min_score + self.margin:
+            status = VERIFIED
+        elif smoothed <= self.verified_min_score - self.margin:
+            status = UNVERIFIED
+        else:
+            # Inside the band: hold. Nothing to hold yet -> not verified; a
+            # first verdict must clear the upper edge.
+            status = self.status or UNVERIFIED
+        self.status = status
+        return {
+            **fused,
+            "status": status,
+            "reason": REASON_SCORE_PASSED if status == VERIFIED else REASON_SCORE_BELOW_THRESHOLD,
+            "score": smoothed,
+            "raw_score": raw,
+        }
+
+
 def _unit_free_seconds(value):
     try:
         number = float(value)
@@ -404,9 +494,12 @@ def debug_result(fused, baseline_detail=()):
     unless debug_enabled(); public_result() stays the only default output."""
     return {
         "score": fused.get("score"),
+        "raw_score": fused.get("raw_score", fused.get("score")),
         "available_weight": fused.get("available_weight"),
         "min_available_weight": FUSION_MIN_AVAILABLE_WEIGHT,
         "verified_min_score": FUSION_VERIFIED_MIN_SCORE,
+        "hysteresis_margin": FUSION_HYSTERESIS_MARGIN,
+        "smoothing_seconds": FUSION_SMOOTHING_SECONDS,
         "signals": {
             name: {
                 "value": detail.get("value"),

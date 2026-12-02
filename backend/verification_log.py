@@ -8,7 +8,8 @@ Settings (environment):
 - DEEPSHIELD_VERIFICATION_CSV: "true" (default) or "false".
 - DEEPSHIELD_VERIFICATION_CSV_PATH: file path; default
   backend/logs/verification_results.csv.
-- Columns: status, badge, fused score, and value/weight/contribution for
+- Columns: status, badge, raw fused score, smoothed score (the one the
+  status and badge follow, ScoreStabilizer), and value/weight/contribution for
   each of the four signals (face_match, behavioral, genconvit, liveness).
   A file with an older column layout is renamed aside on the first write.
 - DEEPSHIELD_VERIFICATION_TRIAL_LABEL: free-text label copied into every
@@ -40,6 +41,7 @@ FIELDS = (
     "badge",
     "reason",
     "fused_score",
+    "smoothed_score",
     "verified_min_score",
     "available_weight",
     "window_elapsed_s",
@@ -93,7 +95,10 @@ class VerificationCsvLog:
             "status": fused["status"],
             "badge": verification_fusion.badge_for(fused),
             "reason": fused["reason"],
-            "fused_score": _cell(fused.get("score")),
+            # fused_score is this computation's raw score (the contributions
+            # sum to it); smoothed_score is what status and badge followed.
+            "fused_score": _cell(fused.get("raw_score", fused.get("score"))),
+            "smoothed_score": _cell(fused.get("score") if "raw_score" in fused else None),
             "verified_min_score": _cell(verification_fusion.FUSION_VERIFIED_MIN_SCORE),
             "available_weight": _cell(fused.get("available_weight"), 3),
             "window_elapsed_s": _cell(window_elapsed_seconds, 3),

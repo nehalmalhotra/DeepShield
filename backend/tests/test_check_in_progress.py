@@ -307,7 +307,9 @@ def test_the_last_result_is_held_while_a_check_runs_then_released():
         rooms.end_check(member)
         after = pipeline.verification()
         assert "check_in_progress" not in after
-        assert after["score"] < before["score"]
+        # Released: the new evidence is fused again. (The smoothed "score"
+        # moves with the 10 s EMA, so compare this computation's raw score.)
+        assert after["raw_score"] < before["raw_score"]
         _assert_nothing_reveals_a_check(pipeline.summary())
         await service.close()
 

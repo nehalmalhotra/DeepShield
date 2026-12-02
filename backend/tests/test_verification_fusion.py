@@ -309,3 +309,242 @@ def test_debug_result_has_no_contributions_without_a_score():
 ])
 def test_debug_detail_leaves_the_server_only_when_enabled(environ, expected):
     assert fusion.debug_enabled(environ) is expected
+
+
+# ── smoothing + hysteresis (ScoreStabilizer) ───────────────────────────────
+
+def _stabilizer(margin=0.05, smoothing_seconds=10.0):
+    return fusion.ScoreStabilizer(
+        margin=margin, smoothing_seconds=smoothing_seconds, verified_min_score=0.5
+    )
+
+
+def _scored(raw):
+    # Both signals equal, so the fused raw score is exactly ``raw``.
+    return _fuse(signals={"behavioral": raw, "genconvit": raw})
+
+
+def _feed(stabilizer, raws, start=0.0, step=1.0):
+    return [
+        stabilizer.apply(_scored(raw), start + index * step)
+        for index, raw in enumerate(raws)
+    ]
+
+
+def test_oscillation_around_the_threshold_does_not_flip_the_state():
+    stabilizer = _stabilizer()
+    # Establish VERIFIED clearly, then hover across 0.5 the way the
+    # 22FEVJ call did (0.47..0.55 every second).
+    settled = _feed(stabilizer, [0.7] * 20)
+    assert settled[-1]["status"] == "verified"
+
+    hover = _feed(stabilizer, [0.47, 0.55, 0.48, 0.53, 0.46, 0.54] * 10, start=20.0)
+    raw_statuses = {_scored(r["raw_score"])["status"] for r in hover}
+    assert raw_statuses == {"verified", "unverified"}  # the raw score would flip
+    assert {r["status"] for r in hover} == {"verified"}
+    assert {r["reason"] for r in hover} == {"fused_score_passed"}
+
+
+def test_hovering_from_the_start_stays_unverified_until_the_upper_edge():
+    stabilizer = _stabilizer()
+    hover = _feed(stabilizer, [0.47, 0.53] * 15)
+    assert {r["status"] for r in hover} == {"unverified"}
+
+    rise = _feed(stabilizer, [0.8] * 30, start=30.0)
+    assert rise[0]["status"] == "unverified"  # one sample does not decide
+    assert rise[-1]["status"] == "verified"
+
+
+def test_a_sustained_drop_does_flip_the_state():
+    stabilizer = _stabilizer()
+    _feed(stabilizer, [0.75] * 20)
+    drop = _feed(stabilizer, [0.3] * 30, start=20.0)
+
+    statuses = [r["status"] for r in drop]
+    assert statuses[0] == "verified"
+    assert statuses[-1] == "unverified"
+    assert drop[-1]["reason"] == "fused_score_below_threshold"
+    flipped_at = statuses.index("unverified")
+    # The smoothed score, not the raw one, crossed threshold - margin.
+    assert drop[flipped_at]["score"] <= 0.45 < drop[flipped_at - 1]["score"]
+    assert drop[flipped_at]["raw_score"] == pytest.approx(0.3)
+    # 10 s time constant, 0.75 -> 0.3: about 8 s, not instant, not forever.
+    assert 4 <= flipped_at <= 12
+
+
+@pytest.mark.parametrize("override, reason", [
+    ({"liveness_failed": True}, "liveness_challenge_failed"),
+    ({"join_face_mismatch": True}, "face_mismatch"),
+])
+def test_liveness_failure_and_face_mismatch_override_immediately(override, reason):
+    stabilizer = _stabilizer()
+    _feed(stabilizer, [0.95] * 30)
+
+    failed = stabilizer.apply(
+        _fuse(signals={"behavioral": 0.95, "genconvit": 0.95}, **override), 30.0
+    )
+    assert failed["status"] == "unverified"
+    assert failed["reason"] == reason
+    assert failed["score"] is None
+
+    # The override also resets the state: verification must be re-earned
+    # and is not carried over from before the failure.
+    after = stabilizer.apply(_scored(0.52), 31.0)
+    assert after["status"] == "unverified"
+    assert after["score"] == pytest.approx(0.52)
+
+
+def test_a_short_data_gap_keeps_the_state():
+    stabilizer = _stabilizer()
+    _feed(stabilizer, [0.8] * 20)
+    gap = stabilizer.apply(_fuse(signals={"behavioral": None, "genconvit": None}), 20.0)
+    assert gap["reason"] == "insufficient_signals"
+    assert stabilizer.apply(_scored(0.5), 21.0)["status"] == "verified"
+
+
+def test_zero_smoothing_and_margin_match_the_plain_threshold():
+    stabilizer = _stabilizer(margin=0.0, smoothing_seconds=0.0)
+    for index, raw in enumerate([0.49, 0.51, 0.3, 0.9, 0.5]):
+        result = stabilizer.apply(_scored(raw), float(index))
+        assert result["status"] == _scored(raw)["status"]
+        assert result["score"] == pytest.approx(raw)
+
+
+def _load_fusion_module(monkeypatch, **environ):
+    import importlib.util
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    spec = importlib.util.spec_from_file_location(
+        "verification_fusion_settings_probe", fusion.__file__
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hysteresis_settings_have_defaults(monkeypatch):
+    monkeypatch.delenv("DEEPSHIELD_FUSION_HYSTERESIS_MARGIN", raising=False)
+    monkeypatch.delenv("DEEPSHIELD_FUSION_SMOOTHING_SECONDS", raising=False)
+    module = _load_fusion_module(monkeypatch)
+    assert module.FUSION_HYSTERESIS_MARGIN == pytest.approx(0.05)
+    assert module.FUSION_SMOOTHING_SECONDS == pytest.approx(10.0)
+    configured = _load_fusion_module(
+        monkeypatch,
+        DEEPSHIELD_FUSION_HYSTERESIS_MARGIN="0.1",
+        DEEPSHIELD_FUSION_SMOOTHING_SECONDS="0",
+    )
+    assert configured.FUSION_HYSTERESIS_MARGIN == pytest.approx(0.1)
+    assert configured.FUSION_SMOOTHING_SECONDS == 0.0
+
+
+@pytest.mark.parametrize("environ, message", [
+    ({"DEEPSHIELD_FUSION_HYSTERESIS_MARGIN": "abc"}, "must be a number"),
+    ({"DEEPSHIELD_FUSION_HYSTERESIS_MARGIN": "-0.01"}, "between"),
+    ({"DEEPSHIELD_FUSION_HYSTERESIS_MARGIN": "nan"}, "between"),
+    ({"DEEPSHIELD_FUSION_SMOOTHING_SECONDS": "-1"}, "between"),
+    ({"DEEPSHIELD_FUSION_SMOOTHING_SECONDS": "500"}, "between"),
+    # 0.9 + 0.2 > 1: nobody could ever become verified.
+    ({"DEEPSHIELD_BADGE_YELLOW_MIN": "0.9", "DEEPSHIELD_BADGE_GREEN_MIN": "0.95",
+      "DEEPSHIELD_FUSION_HYSTERESIS_MARGIN": "0.2"}, "HYSTERESIS_MARGIN"),
+    # 0.1 - 0.2 < 0: nobody could ever drop to unverified.
+    ({"DEEPSHIELD_BADGE_YELLOW_MIN": "0.1",
+      "DEEPSHIELD_FUSION_HYSTERESIS_MARGIN": "0.2"}, "HYSTERESIS_MARGIN"),
+])
+def test_invalid_hysteresis_settings_fail_at_startup(monkeypatch, environ, message):
+    with pytest.raises(RuntimeError, match=message):
+        _load_fusion_module(monkeypatch, **environ)
+
+
+# ── behavioral signal without a usable baseline ───────────────────────────
+
+def test_a_missing_behavioral_signal_is_excluded_not_scored_neutral():
+    weights = {"face_match": 0.30, "behavioral": 0.35, "genconvit": 0.15, "liveness": 0.20}
+    others = {"face_match": 0.45, "genconvit": 0.48, "liveness": 1.0}
+    kwargs = dict(weights=weights, min_available_weight=0.55,
+                  verified_min_score=0.5, window_seconds=15.0)
+
+    excluded = fusion.fuse_verification("verified", {**others, "behavioral": None}, 20.0, **kwargs)
+    neutral = fusion.fuse_verification("verified", {**others, "behavioral": 0.5}, 20.0, **kwargs)
+
+    assert "behavioral" not in excluded["signals_used"]
+    assert excluded["available_weight"] == pytest.approx(0.65)
+    assert excluded["signals"]["behavioral"]["contribution"] is None
+    expected = (0.30 * 0.45 + 0.15 * 0.48 + 0.20 * 1.0) / 0.65
+    assert excluded["score"] == pytest.approx(expected)
+    assert excluded["score"] != pytest.approx(neutral["score"])
+
+
+def _pipeline(service, room_id, baseline_status):
+    return monitoring.ParticipantPipeline(
+        monitoring.RoomMonitor(service, room_id),
+        "member-a",
+        rooms.get_room(room_id)["members"]["member-a"],
+        baseline_status,
+        {"status": "available", "snapshot": None, "reason_codes": []},
+    )
+
+
+@pytest.mark.parametrize("baseline_status", ["provisional", "missing", "unavailable"])
+def test_pipeline_never_feeds_behavioral_without_an_established_baseline(baseline_status):
+    async def run():
+        room_id = _room_with_members(("member-a", "Alice"))
+        service = monitoring.LiveKitMonitoringService()
+        try:
+            pipeline = _pipeline(service, room_id, baseline_status)
+            now = monitoring.time.monotonic()
+            pipeline.track_started_monotonic = now - 20.0
+            # Even a (stray) fresh assessment must not be used.
+            pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.5}
+            pipeline.last_assessed_monotonic = now
+            fused = pipeline.verification()
+            assert fused["signals"]["behavioral"]["value"] is None
+            assert "behavioral" not in fused["signals_used"]
+        finally:
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_pipeline_stabilizes_and_logs_raw_and_smoothed_scores(caplog):
+    async def run():
+        room_id = _room_with_members(("member-a", "Alice"))
+        service = monitoring.LiveKitMonitoringService()
+        try:
+            pipeline = _pipeline(service, room_id, "established")
+            now = monitoring.time.monotonic()
+            pipeline.track_started_monotonic = now - 20.0
+            pipeline.member["trust_evidence"] = {
+                "face_distance": 0.06, "face_threshold": 0.6,
+                "liveness_outcomes": [1.0],
+            }
+            pipeline.last_assessed_risk = {"status": "low_risk", "risk": 0.1}
+            pipeline.last_assessed_monotonic = now
+            with caplog.at_level("WARNING", logger=monitoring.logger.name):
+                fused = pipeline.verification()
+            assert fused["status"] == "verified"
+            assert fused["raw_score"] == pytest.approx(fused["score"])
+            (line,) = [
+                r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("Verification result")
+            ]
+            assert "status=verified previous=none reason=fused_score_passed" in line
+            assert f"raw_score={fused['raw_score']:.3f}" in line
+            assert f"smoothed_score={fused['score']:.3f}" in line
+
+            # A failed liveness check: unverified at once, despite the
+            # high smoothed score just before.
+            caplog.clear()
+            pipeline.member["trust_evidence"]["liveness_outcomes"] = [1.0, 0.0]
+            with caplog.at_level("WARNING", logger=monitoring.logger.name):
+                failed = pipeline.verification()
+            assert failed["status"] == "unverified"
+            assert failed["reason"] == "liveness_challenge_failed"
+            assert any(
+                "status=unverified previous=verified reason=liveness_challenge_failed "
+                "raw_score=N/A smoothed_score=N/A" in r.getMessage()
+                for r in caplog.records
+            )
+        finally:
+            await service.close()
+
+    asyncio.run(run())

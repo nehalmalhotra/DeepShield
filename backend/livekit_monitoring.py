@@ -866,6 +866,9 @@ class ParticipantPipeline:
         self.last_assessed_risk = None
         self.last_assessed_monotonic = None
         self._logged_verification = None
+        # Smoothing + hysteresis on the fused score, so a score hovering at
+        # the threshold does not flip the badge every few seconds.
+        self.score_stabilizer = verification_fusion.ScoreStabilizer()
         self.face_tracker = None
         self.behavioral_state = {}
         self.track = None
@@ -1077,8 +1080,12 @@ class ParticipantPipeline:
 
     def _fuse(self, now, check_expired=False):
         behavioral = None
+        # Without an established baseline there is nothing to deviate from:
+        # the signal is left out (weights renormalize over the rest), never
+        # scored as a neutral value.
         if (
-            self.last_assessed_risk is not None
+            self.baseline_status == "established"
+            and self.last_assessed_risk is not None
             and self.last_assessed_monotonic is not None
             and now - self.last_assessed_monotonic
             <= verification_fusion.BEHAVIORAL_SIGNAL_MAX_AGE_SECONDS
@@ -1115,16 +1122,21 @@ class ParticipantPipeline:
             ),
             **{**overrides, **({"liveness_failed": True} if check_expired else {})},
         )
+        fused = self.score_stabilizer.apply(fused, now)
         if fused["status"] != self._logged_verification:
+            previous = self._logged_verification
             self._logged_verification = fused["status"]
             logger.warning(
-                "Verification result room=%s participant=%s status=%s reason=%s "
-                "score=%s available_weight=%.2f signals=%s.",
+                "Verification result room=%s participant=%s status=%s "
+                "previous=%s reason=%s raw_score=%s smoothed_score=%s "
+                "available_weight=%.2f signals=%s.",
                 self.room_id,
                 self.identity,
                 fused["status"],
+                previous or "none",
                 fused["reason"],
-                "n/a" if fused["score"] is None else f"{fused['score']:.3f}",
+                _log_value(fused.get("raw_score"), 3),
+                _log_value(fused.get("score"), 3),
                 fused["available_weight"],
                 fused["signals_used"],
             )
@@ -1173,14 +1185,21 @@ class ParticipantPipeline:
                 self.identity,
             )
             return
+        # baseline_log_detail is the stored establishment_reasons of the
+        # enrollment recompute. For an established baseline they describe
+        # the newest enrollment data only (the preserved feature snapshot is
+        # what the live path uses), so there they are history, not the cause.
         logger.warning(
             "Behavioral deviation unavailable room=%s participant=%s "
-            "reason=%s details=%s baseline_detail=%s.",
+            "reason=%s details=%s baseline_status=%s%s.",
             self.room_id,
             self.identity,
             reason,
             details,
-            self.baseline_log_detail,
+            self.baseline_status,
+            ""
+            if self.baseline_status == "established"
+            else f" baseline_detail={self.baseline_log_detail}",
         )
 
     async def start_track(self, track):
