@@ -73,3 +73,15 @@ def test_config_endpoint_reports_liveness_test_mode_without_auth(monkeypatch):
     assert client.get("/config").json()["liveness_test_mode"] is True
     monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
     assert client.get("/config").json()["liveness_test_mode"] is False
+
+
+def test_config_endpoint_reports_face_match_test_mode(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import api.main as main
+
+    client = TestClient(main.app)
+    monkeypatch.setattr(main.sessions, "FACE_MATCH_TEST_MODE", True)
+    assert client.get("/config").json()["face_match_test_mode"] is True
+    monkeypatch.setattr(main.sessions, "FACE_MATCH_TEST_MODE", False)
+    assert client.get("/config").json()["face_match_test_mode"] is False

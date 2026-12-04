@@ -26,6 +26,16 @@ describe("TestModeBanner", () => {
     expect(screen.getByTestId("test-mode-banner").textContent).toMatch(/^TEST MODE/);
   });
 
+  it("shows a DEMO MODE warning when face-match test mode is enabled", async () => {
+    await renderWithConfig(
+      Promise.resolve({ ok: true, json: () => Promise.resolve({ face_match_test_mode: true }) }),
+    );
+    const banner = screen.getByTestId("test-mode-banner").textContent;
+    expect(banner).toMatch(/^DEMO MODE/);
+    expect(banner).toMatch(/face-match cutoff is relaxed/);
+    expect(banner).toMatch(/Verification results are not valid/);
+  });
+
   it("shows nothing when test mode is off", async () => {
     await renderWithConfig(
       Promise.resolve({ ok: true, json: () => Promise.resolve({ liveness_test_mode: false }) }),

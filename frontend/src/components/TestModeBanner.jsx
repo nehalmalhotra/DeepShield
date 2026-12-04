@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 
 /*
- * Slim "TEST MODE" strip on every page while the backend runs with
- * LIVENESS_TEST_MODE on (GET /config), so nobody records trials with
- * relaxed liveness thresholds by accident.
+ * Slim warning strip on every page while a backend verification test mode is
+ * active (GET /config), so relaxed thresholds are not mistaken for real results.
  *
  * Sticky at the very top, stacked above every overlay (challenge modals
  * included) and pointer-events: none, so it is always in view but never
@@ -31,24 +30,37 @@ const bannerStyle = {
 };
 
 export default function TestModeBanner() {
-  const [testMode, setTestMode] = useState(false);
+  const [bannerText, setBannerText] = useState("");
 
   useEffect(() => {
     let cancelled = false;
     fetch("/config")
       .then(r => (r.ok ? r.json() : null))
       .then(config => {
-        if (!cancelled && config?.liveness_test_mode === true) setTestMode(true);
+        if (cancelled || !config) return;
+        const warnings = [];
+        if (config.face_match_test_mode === true) {
+          warnings.push("face-match cutoff is relaxed");
+        }
+        if (config.liveness_test_mode === true) {
+          warnings.push("liveness action-prompt thresholds are relaxed");
+        }
+        if (warnings.length > 0) {
+          const label = config.face_match_test_mode === true ? "DEMO MODE" : "TEST MODE";
+          setBannerText(
+            `${label} — ${warnings.join("; ")}. Verification results are not valid; `
+            + "do not use with real users or record trials.",
+          );
+        }
       })
       .catch(err => console.warn("[config] could not read /config:", err));
     return () => { cancelled = true; };
   }, []);
 
-  if (!testMode) return null;
+  if (!bannerText) return null;
   return (
     <div role="alert" data-testid="test-mode-banner" style={bannerStyle}>
-      TEST MODE — LIVENESS_TEST_MODE is on: liveness action-prompt thresholds
-      are relaxed. Do not record trials.
+      {bannerText}
     </div>
   );
 }

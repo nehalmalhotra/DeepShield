@@ -263,6 +263,11 @@ JOIN_VERIFY_MAX_FRAMES = 8
 JOIN_FACE_MATCH_THRESHOLD = float(os.getenv(
     "JOIN_FACE_MATCH_THRESHOLD", str(sessions.IDENTITY_MAX_DISTANCE)
 ))
+if sessions.FACE_MATCH_TEST_MODE:
+    JOIN_FACE_MATCH_THRESHOLD = max(
+        JOIN_FACE_MATCH_THRESHOLD,
+        sessions.FACE_MATCH_TEST_MIN_DISTANCE,
+    )
 if not math.isfinite(JOIN_FACE_MATCH_THRESHOLD) or JOIN_FACE_MATCH_THRESHOLD <= 0:
     raise RuntimeError("JOIN_FACE_MATCH_THRESHOLD must be a finite positive number")
 CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
@@ -4398,11 +4403,12 @@ def auth_verify_otp(request: VerifyOtpRequest):
 def public_config():
     """Non-secret runtime flags the frontend must surface (no auth).
 
-    The frontend shows a TEST MODE banner while liveness_test_mode is on, so
-    nobody records trials with relaxed liveness thresholds by accident.
+    The frontend shows a warning banner whenever a verification test mode is
+    on, so relaxed thresholds are not mistaken for real verification.
     """
     return {
         "liveness_test_mode": bool(liveness_thresholds.LIVENESS_TEST_MODE),
+        "face_match_test_mode": bool(sessions.FACE_MATCH_TEST_MODE),
         "action_skip_allowed": _action_skip_allowed(),
     }
 
