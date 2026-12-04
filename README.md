@@ -326,11 +326,13 @@ The same commands work in bash. Open **https://localhost:5173**.
   still in Git history, so do not trust or reuse that old certificate.
 - **The Vite proxy reaches the backend over plain HTTP.** The frontend calls
   relative paths (`/auth`, `/config`, `/profile`, `/enroll`, `/call`). Vite
-  proxies them to `http://localhost:8000`, and the `/call/monitor` and
-  `/call/signal` WebSockets to `ws://localhost:8000`. The browser talks HTTPS
+  proxies them to `http://127.0.0.1:8000`, and the `/call/monitor` and
+  `/call/signal` WebSockets to `ws://127.0.0.1:8000`. The browser talks HTTPS
   and `wss://` to Vite; Vite talks HTTP and `ws://` to Uvicorn. The proxy
   target is hard-coded, so Vite and the backend must run on the **same
-  machine**.
+  machine**. Only the machine running Vite needs the development certificate;
+  a second laptop used only as a browser client does not need the certificate
+  files.
 - **Frontend environment variables:** none. The frontend reads no
   `import.meta.env` variables and has no `.env` file. The LiveKit server URL
   comes from the backend's token response.
@@ -360,8 +362,10 @@ browser.
 
 5. On laptop B, open `https://<laptop-A-IP>:5173`. To avoid the certificate
    warning, generate the certificate with that IP included (step 4 above) and
-   install laptop A's mkcert root CA on laptop B (`mkcert -CAROOT` shows where
-   it is). Otherwise, accept the warning.
+   trust laptop A's mkcert root CA on laptop B (`mkcert -CAROOT` shows where
+   it is). Laptop B does not need the app's certificate or private key; never
+   copy `rootCA-key.pem` or `deepshield-key.pem` to it. Otherwise, accept the
+   warning.
 6. Both laptops need internet access: browsers connect directly to LiveKit
    Cloud for media, and the backend's hidden monitor connects to it too.
 
@@ -467,11 +471,13 @@ knobs commented out at their defaults.
 | `MONGO_ALLOW_IN_MEMORY_FALLBACK` | optional | ignored | `false` | Development only: use a non-persistent store when MongoDB is unavailable |
 | `ALLOWED_ORIGINS` | optional | set for your frontend origin | `http://localhost:5173,http://127.0.0.1:5173` | CORS allow-list (irrelevant behind the Vite proxy) |
 | `LIVENESS_TEST_MODE` | optional | must be off | `false` | Relaxes action-prompt checks and shows a TEST MODE banner; startup fails if set outside development |
+| `FACE_MATCH_TEST_MODE` | optional | must be off | `false` | Development only: relaxes face-match distance cutoffs to at least `0.8` and shows a DEMO MODE banner; results are not valid verification and startup fails outside development |
 | `DEBUG_METRICS` | optional | ignored | on in development | Per-frame liveness metric tables in the log |
 | `DEEPSHIELD_VERIFICATION_DEBUG` | optional | keep `false` | on only in development | Sends fused score detail to clients for the `?debug=1` call panel |
 | `PROVISIONAL_EVIDENCE_TTL_SECONDS` | optional | optional | `2592000` (30 days, max 365 days) | Retention of enrollment-attempt evidence |
 | `ROOM_TTL_SECONDS` / `MEMBER_STALE_SECONDS` | optional | optional | `7200` / `30` | Idle room expiry; time before a disconnected member is stale |
-| `JOIN_FACE_MATCH_THRESHOLD` | optional | optional | `0.6` | Euclidean distance cutoff for join face match (uncalibrated) |
+| `FACE_MATCH_THRESHOLD` | optional | optional | `0.6` | Euclidean distance cutoff for enrollment, gaze steps, and monitor samples (uncalibrated) |
+| `JOIN_FACE_MATCH_THRESHOLD` | optional | optional | follows `FACE_MATCH_THRESHOLD` | Optional Euclidean distance cutoff for join and in-call face checks |
 
 **GenConViT** (`backend/deepfake/config.py`, `backend/deepfake/worker.py`). All
 are optional. Booleans must be exactly `true` or `false`.

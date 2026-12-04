@@ -1,10 +1,12 @@
 import time
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import api.auth as auth
 import api.main as main
+from api.twilio_verify import TwilioVerifyConfigurationError
 
 PHONE = "9876543210"
 
@@ -47,6 +49,11 @@ def test_dev_otp_is_returned_only_when_development_is_explicit(monkeypatch, caps
 def test_dev_otp_is_printed_and_returned_in_explicit_development(monkeypatch, capsys):
     monkeypatch.setattr(main, "APP_ENV", "development")
     monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setattr(
+        main,
+        "start_sms_verification",
+        lambda _phone: pytest.fail("development must not call Twilio"),
+    )
 
     response = main._do_send_otp("9000000102", "Test User")
     captured = capsys.readouterr()
@@ -56,15 +63,70 @@ def test_dev_otp_is_printed_and_returned_in_explicit_development(monkeypatch, ca
     assert f"[DEV ONLY] OTP: {response['dev_otp']}" in captured.out
 
 
-def test_otp_is_not_printed_or_returned_outside_development(monkeypatch, capsys):
+def test_production_otp_uses_twilio_without_returning_code(monkeypatch, capsys):
     monkeypatch.setattr(main, "APP_ENV", "production")
     monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
+    sent_to = []
+    monkeypatch.setattr(main, "start_sms_verification", sent_to.append)
 
     response = main._do_send_otp("9000000103", "Test User")
     captured = capsys.readouterr()
 
+    assert response == {"ok": True, "delivery_channel": "sms"}
+    assert sent_to == ["9000000103"]
+    assert auth.get_otp_provider("9000000103") == "twilio"
+    assert auth.get_otp_record("9000000103")["otp"] is None
     assert "dev_otp" not in response
     assert "[DEV ONLY] OTP:" not in captured.out
+
+
+def test_production_otp_fails_explicitly_when_twilio_is_unconfigured(monkeypatch):
+    monkeypatch.setattr(main, "APP_ENV", "production")
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setattr(main.liveness_thresholds, "LIVENESS_TEST_MODE", False)
+
+    def fail_send(_phone):
+        raise TwilioVerifyConfigurationError("missing Twilio settings")
+
+    monkeypatch.setattr(main, "start_sms_verification", fail_send)
+
+    with pytest.raises(HTTPException) as exc_info:
+        main._do_send_otp("9000000104", "Test User")
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "otp_provider_not_configured"
+    assert "9000000104" not in auth.otp_store
+
+
+def test_twilio_otp_verification_uses_provider_and_creates_account(monkeypatch):
+    auth.store_twilio_verification(PHONE, "Test User")
+    checked = []
+    monkeypatch.setattr(
+        main,
+        "check_sms_verification",
+        lambda phone, code: checked.append((phone, code)) or code == "123456",
+    )
+    monkeypatch.setattr(main, "_upsert_user", lambda _phone, name: name)
+    monkeypatch.setattr(main, "issue_token", lambda _phone, _name: "test-token")
+
+    response = main._do_verify_otp(PHONE, "123456")
+
+    assert checked == [(PHONE, "123456")]
+    assert response == {"ok": True, "token": "test-token"}
+    assert PHONE not in auth.otp_store
+
+
+def test_invalid_twilio_otp_counts_attempt_and_is_rejected(monkeypatch):
+    auth.store_twilio_verification(PHONE, "Test User")
+    monkeypatch.setattr(main, "check_sms_verification", lambda _phone, _code: False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        main._do_verify_otp(PHONE, "000000")
+
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == "invalid_otp"
+    assert auth.get_otp_record(PHONE)["attempts"] == 1
 
 
 def test_debug_metrics_override_is_ignored_outside_development(monkeypatch):

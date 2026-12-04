@@ -50,11 +50,20 @@ import ml_signals
 import sessions
 import rooms
 import livekit_monitoring
-from api.auth import generate_otp, get_otp_name, is_otp_on_cooldown, verify_otp
-from api.face_utils import (
-    FACE_TEMPLATE_PROVENANCE,
-    FaceEncodingError,
-    validate_face_encoding,
+from api.auth import (
+    generate_otp,
+    get_otp_name,
+    get_otp_provider,
+    is_otp_on_cooldown,
+    store_twilio_verification,
+    verify_otp,
+)
+from api.face_utils import FACE_TEMPLATE_PROVENANCE, FaceEncodingError, validate_face_encoding
+from api.twilio_verify import (
+    TwilioVerifyConfigurationError,
+    TwilioVerifyProviderError,
+    check_sms_verification,
+    start_sms_verification,
 )
 from auth_jwt import TokenError, decode_token, issue_token
 from database.mongo import (
@@ -254,6 +263,11 @@ JOIN_VERIFY_MAX_FRAMES = 8
 JOIN_FACE_MATCH_THRESHOLD = float(os.getenv(
     "JOIN_FACE_MATCH_THRESHOLD", str(sessions.IDENTITY_MAX_DISTANCE)
 ))
+if sessions.FACE_MATCH_TEST_MODE:
+    JOIN_FACE_MATCH_THRESHOLD = max(
+        JOIN_FACE_MATCH_THRESHOLD,
+        sessions.FACE_MATCH_TEST_MIN_DISTANCE,
+    )
 if not math.isfinite(JOIN_FACE_MATCH_THRESHOLD) or JOIN_FACE_MATCH_THRESHOLD <= 0:
     raise RuntimeError("JOIN_FACE_MATCH_THRESHOLD must be a finite positive number")
 CHALLENGE_INTERVAL_SECONDS = float(os.getenv("CHALLENGE_INTERVAL_SECONDS", "120"))
@@ -1130,12 +1144,48 @@ def _log_gaze_debug_metrics(index, num_frames, decoded_count, landmarks_sequence
 # Internal orchestration for the /auth, /enroll, and /call routes.
 # ════════════════════════════════════════════════════════════════════════════
 
+def _uses_twilio_sms():
+    return (
+        APP_ENV == "production"
+        and os.getenv("APP_ENV", "production").strip().lower() == "production"
+        and not liveness_thresholds.LIVENESS_TEST_MODE
+    )
+
+
 def _do_send_otp(phone, name):
     if not phone or not name:
         raise HTTPException(status_code=400, detail="phone and name are required")
     phone = _canonical_phone(phone)
     if is_otp_on_cooldown(phone):
         raise HTTPException(status_code=429, detail="otp_cooldown")
+
+    if _uses_twilio_sms():
+        try:
+            start_sms_verification(phone)
+        except TwilioVerifyConfigurationError as exc:
+            logger.error("Twilio Verify is not configured (%s)", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="otp_provider_not_configured",
+            ) from exc
+        except TwilioVerifyProviderError as exc:
+            logger.error(
+                "Twilio Verify SMS send failed (status=%s, code=%s)",
+                exc.status,
+                exc.code,
+            )
+            if exc.status == 429:
+                raise HTTPException(
+                    status_code=429,
+                    detail="otp_rate_limited",
+                ) from exc
+            raise HTTPException(
+                status_code=502,
+                detail="otp_delivery_failed",
+            ) from exc
+
+        store_twilio_verification(phone, name)
+        return {"ok": True, "delivery_channel": "sms"}
 
     otp = generate_otp(phone, name)
 
@@ -1229,7 +1279,36 @@ def _do_verify_otp(phone, otp):
     # Read the name off the OTP record first — verify_otp() consumes it.
     name = get_otp_name(phone)
 
-    if not verify_otp(phone, otp):
+    verifier = (
+        check_sms_verification
+        if get_otp_provider(phone) == "twilio"
+        else None
+    )
+    try:
+        verified = verify_otp(phone, otp, external_verifier=verifier)
+    except TwilioVerifyConfigurationError as exc:
+        logger.error("Twilio Verify is not configured (%s)", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="otp_provider_not_configured",
+        ) from exc
+    except TwilioVerifyProviderError as exc:
+        logger.error(
+            "Twilio Verify check failed (status=%s, code=%s)",
+            exc.status,
+            exc.code,
+        )
+        if exc.status == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="otp_rate_limited",
+            ) from exc
+        raise HTTPException(
+            status_code=502,
+            detail="otp_verification_unavailable",
+        ) from exc
+
+    if not verified:
         raise HTTPException(status_code=401, detail="invalid_otp")
 
     name = _upsert_user(phone, name)
@@ -4396,11 +4475,12 @@ def auth_verify_otp(request: VerifyOtpRequest):
 def public_config():
     """Non-secret runtime flags the frontend must surface (no auth).
 
-    The frontend shows a TEST MODE banner while liveness_test_mode is on, so
-    nobody records trials with relaxed liveness thresholds by accident.
+    The frontend shows a warning banner whenever a verification test mode is
+    on, so relaxed thresholds are not mistaken for real verification.
     """
     return {
         "liveness_test_mode": bool(liveness_thresholds.LIVENESS_TEST_MODE),
+        "face_match_test_mode": bool(sessions.FACE_MATCH_TEST_MODE),
         "action_skip_allowed": _action_skip_allowed(),
     }
 

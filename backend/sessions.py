@@ -117,6 +117,20 @@ CONTINUITY_DEAD_REASON = "continuity_broken"
 # (docs/metrics/face_threshold_calibration.md). JOIN_FACE_MATCH_THRESHOLD
 # (api/main.py) defaults to this value.
 IDENTITY_MAX_DISTANCE = _positive_float_env("FACE_MATCH_THRESHOLD", 0.6)
+FACE_MATCH_TEST_MODE = os.getenv("FACE_MATCH_TEST_MODE", "false").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+FACE_MATCH_TEST_MIN_DISTANCE = 0.8
+if FACE_MATCH_TEST_MODE:
+    if os.getenv("APP_ENV", "").strip().lower() != "development":
+        raise RuntimeError(
+            "FACE_MATCH_TEST_MODE is only allowed when APP_ENV=development"
+        )
+    IDENTITY_MAX_DISTANCE = max(IDENTITY_MAX_DISTANCE, FACE_MATCH_TEST_MIN_DISTANCE)
+    logging.getLogger("deepshield.face_match").warning(
+        "FACE_MATCH_TEST_MODE is enabled: face-match cutoff is relaxed; "
+        "do not use this mode with real users"
+    )
 # A face mismatch fails the step; this many mismatched steps in a row
 # (no matched step in between) end the session.
 ENROLLMENT_MAX_CONSECUTIVE_FACE_MISMATCHES = 3
