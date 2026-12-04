@@ -431,7 +431,7 @@ minimum, kept down to 0.03 below it).
 | `updated_at` | string \| null | When the content last changed (server clock). |
 
 Signals: `face_match` = 1 − face distance / `JOIN_FACE_MATCH_THRESHOLD`
-(clamped; the join distance, refreshed every `DEEPSHIELD_FACE_RECHECK_SECONDS`
+(clamped; the join distance, refreshed every `DEEPSHIELD_FACE_RECHECK_INTERVAL_SECONDS`
 from the server-subscribed track); `behavioral` = 1 − behavioral deviation;
 `deepfake` = the GenConViT advisory consistency (`null` while the worker is
 disabled or has too few observations); `liveness` = mean of the last 3

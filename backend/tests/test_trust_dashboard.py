@@ -57,7 +57,7 @@ def test_default_weights_and_thresholds():
         < fusion.FUSION_MIN_AVAILABLE_WEIGHT
     )
     assert fusion.LIVENESS_HISTORY_N == 3
-    assert monitoring.FACE_RECHECK_SECONDS == pytest.approx(10.0)
+    assert monitoring.FACE_RECHECK_SECONDS == pytest.approx(2.5)
 
 
 # ── badge thresholds ───────────────────────────────────────────────────────

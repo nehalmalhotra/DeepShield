@@ -530,6 +530,7 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
     if challenge is None:
         return None
     result = challenge["evaluator"].finish(timed_out=timed_out)
+    _log_occlusion_attempt(call_session, challenge, result, timed_out)
     call_session["occlusion_challenge"] = None
     completed = call_session.setdefault("completed_occlusion_challenge_ids", [])
     completed.append(challenge["challenge_id"])
@@ -558,6 +559,48 @@ def _finish_occlusion_challenge(call_session, timed_out=False):
         "final": resolution != CHECK_RETRY,
         "state": _call_tracker(call_session).state,
     }
+
+
+def _log_occlusion_attempt(call_session, challenge, result, timed_out):
+    """OCCLUSION_ATTEMPT: one line per in-call occlusion attempt with the
+    per-frame evidence (codes: see OcclusionChallengeEvaluator), the
+    region-overlap ratio per frame against the threshold, how many frames
+    showed the face and a hand, and the reason."""
+    evaluator = challenge["evaluator"]
+    summary = (
+        evaluator.log_summary() if hasattr(evaluator, "log_summary") else {}
+    )
+    elapsed_ms = (time.time() - challenge.get("started_at", time.time())) * 1000.0
+    sessions.ACTION_LOGGER.info(
+        "OCCLUSION_ATTEMPT member=%s check=%s attempt=%s prompt=%s result=%s "
+        "reason=%s timed_out=%s elapsed_ms=%.0f frames=%s valid=%s invalid=%s "
+        "face_visible=%s hand_frames=%s covered=%s covered_face_lost=%s "
+        "max_run=%s required=%s release=%s threshold=%s initial_clear=%s "
+        "busy_frames=%d codes=%s overlaps=%s",
+        call_session.get("member_id") or "-",
+        challenge.get("check_id") or "-",
+        challenge.get("attempt", "-"),
+        challenge.get("prompt"),
+        {"passed": "PASS", "failed": "FAIL"}.get(result.get("status"), "INSUFFICIENT"),
+        result.get("reason_code"),
+        bool(timed_out),
+        elapsed_ms,
+        summary.get("frames", "-"),
+        summary.get("valid", "-"),
+        summary.get("invalid", "-"),
+        summary.get("face_visible", "-"),
+        summary.get("hand_frames", "-"),
+        summary.get("covered", "-"),
+        summary.get("covered_face_lost", "-"),
+        summary.get("max_run", "-"),
+        getattr(evaluator, "required_frames", "-"),
+        getattr(evaluator, "release_frames", "-"),
+        summary.get("threshold", "-"),
+        summary.get("initial_clear", "-"),
+        challenge.get("busy_frames", 0),
+        summary.get("codes", "-"),
+        summary.get("overlaps", "-"),
+    )
 
 
 def _expire_stale_occlusion_challenge(call_session):
@@ -5263,6 +5306,8 @@ async def call_monitor(websocket: WebSocket, token: str = Query(...)):
                             )
                         )
                     except FrameProcessingBusy:
+                        # Not judged: counted for OCCLUSION_ATTEMPT.
+                        challenge["busy_frames"] = challenge.get("busy_frames", 0) + 1
                         await websocket.send_json({
                             "type": "error",
                             "detail": "frame_processing_busy",

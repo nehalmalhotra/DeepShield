@@ -3,11 +3,17 @@
 import logging
 import multiprocessing
 import os
+import signal
 import threading
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import CancelledError, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
-from api.face_utils import ENCODING_DIM, get_face_encoding, get_face_encoding_at
+from api.face_utils import (
+    ENCODING_DIM,
+    FaceEncodingError,
+    get_face_encoding,
+    get_face_encoding_at,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +24,9 @@ logger = logging.getLogger(__name__)
 # DEEPSHIELD_DLIB_SUBPROCESS=false keeps it in-process (tests, debugging).
 _POOL = None
 _POOL_LOCK = threading.Lock()
+# Set by shutdown(): no new pool is started, a dead pool is not restarted,
+# and a request still waiting gets FaceEncodingError("encoder_shut_down").
+_SHUTTING_DOWN = threading.Event()
 
 
 def dlib_subprocess_enabled():
@@ -27,13 +36,23 @@ def dlib_subprocess_enabled():
 
 
 def _warm_worker():
-    """Worker initializer: load dlib's models before the first real request."""
+    """Worker initializer: ignore Ctrl+C (the server shuts the pool down
+    itself; the console sends Ctrl+C to every process in it, and a worker
+    killed by it looked like a crash: "dlib encoder process died" and a
+    restart during shutdown), then load dlib's models before the first real
+    request."""
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):  # pragma: no cover - not the main thread
+        pass
     import face_recognition  # noqa: F401  (import loads the models)
 
 
 def _encoder_pool():
     global _POOL
     with _POOL_LOCK:
+        if _SHUTTING_DOWN.is_set():
+            raise FaceEncodingError("encoder_shut_down")
         if _POOL is None:
             _POOL = ProcessPoolExecutor(
                 max_workers=1,
@@ -53,12 +72,20 @@ def _reset_encoder_pool():
 
 def warm_up():
     """Start the encoder process in the background (app startup)."""
+    _SHUTTING_DOWN.clear()
     if dlib_subprocess_enabled():
         _encoder_pool().submit(int)
 
 
 def shutdown():
+    """App shutdown: cancel every queued encoding and stop the worker; from
+    now on nothing restarts it."""
+    _SHUTTING_DOWN.set()
     _reset_encoder_pool()
+
+
+def shutting_down():
+    return _SHUTTING_DOWN.is_set()
 
 
 def compute_encoding(frame_bgr):
@@ -80,7 +107,13 @@ def compute_encoding_at(frame_bgr, face_location):
         return _encoder_pool().submit(
             get_face_encoding_at, frame_bgr, face_location,
         ).result()
-    except BrokenProcessPool:
+    except (BrokenProcessPool, CancelledError, RuntimeError) as exc:
+        # RuntimeError: submit() after the pool was shut down.
+        if _SHUTTING_DOWN.is_set():
+            logger.info("dlib encoder request dropped: server shutting down.")
+            raise FaceEncodingError("encoder_shut_down") from exc
+        if not isinstance(exc, BrokenProcessPool):
+            raise
         logger.exception("dlib encoder process died; restarting it.")
         _reset_encoder_pool()
         return _encoder_pool().submit(

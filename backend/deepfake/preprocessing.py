@@ -25,10 +25,17 @@ def preprocess_face_crop(face_crop_rgb: np.ndarray) -> torch.Tensor:
     if face_crop_rgb.dtype != np.uint8:
         raise InvalidFaceCropError("face crop must use uint8 pixel values")
 
+    # Shrinking: area averaging. Enlarging a small crop (the monitor's
+    # GENCONVIT_FALLBACK sends faces down to 64 px or less): bicubic, since
+    # INTER_AREA degrades to blocky nearest-neighbour when upscaling.
+    upscale = (
+        face_crop_rgb.shape[1] < INPUT_SIZE[0]
+        or face_crop_rgb.shape[0] < INPUT_SIZE[1]
+    )
     resized_rgb = cv2.resize(
         face_crop_rgb,
         INPUT_SIZE,
-        interpolation=cv2.INTER_AREA,
+        interpolation=cv2.INTER_CUBIC if upscale else cv2.INTER_AREA,
     )
     image = torch.from_numpy(np.array(resized_rgb, copy=True))
     image = image.permute(2, 0, 1).to(dtype=torch.float32).div_(255.0)

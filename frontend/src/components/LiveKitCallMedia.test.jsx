@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   participants: [],
   tracks: [],
   room: { disconnect: vi.fn() },
+  roomOptions: null,
   localParticipant: {
     setMicrophoneEnabled: vi.fn(),
     setCameraEnabled: vi.fn(),
@@ -15,7 +16,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@livekit/components-react", () => ({
-  LiveKitRoom: ({ children }) => <div data-testid="livekit-room">{children}</div>,
+  LiveKitRoom: ({ children, options }) => {
+    mocks.roomOptions = options;
+    return <div data-testid="livekit-room">{children}</div>;
+  },
   RoomAudioRenderer: () => <div data-testid="room-audio" />,
   StartAudio: ({ label }) => <button type="button">{label}</button>,
   VideoTrack: ({ trackRef }) => (
@@ -49,6 +53,27 @@ describe("LiveKitCallMedia", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("publishes every layer and never lets a small tile shrink the forwarded video", async () => {
+    render(
+      <LiveKitCallMedia
+        roomId="AB12CD"
+        members={[]}
+        onError={vi.fn()}
+        onRoomReady={vi.fn()}
+        onMonitorVideoElement={vi.fn()}
+      />,
+    );
+    await screen.findByTestId("livekit-room");
+    const options = mocks.roomOptions;
+    expect(options.adaptiveStream).toBe(false);
+    expect(options.dynacast).toBe(false);
+    expect(options.publishDefaults.degradationPreference).toBe("maintain-resolution");
+    const layerHeights = options.publishDefaults.videoSimulcastLayers.map(
+      (layer) => layer.resolution.height,
+    );
+    expect(Math.min(...layerHeights)).toBeGreaterThanOrEqual(360);
   });
 
   it("requests a room token, renders remote video, and exposes media controls", async () => {

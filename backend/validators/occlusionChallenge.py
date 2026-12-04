@@ -43,6 +43,20 @@ _MIN_FACE_WIDTH = 0.12
 _MIN_FACE_HEIGHT = 0.15
 _MAX_FACE_SHIFT = 0.18
 _MIN_OCCLUSION_OVERLAP = 0.30
+# A hand partly outside the frame (wrist or fingers past the edge, common
+# when a hand covers the mouth) still counts when at least this many of its
+# 21 landmarks are inside; points up to _HAND_EDGE_MARGIN outside are
+# clamped to the edge for its box.
+_MIN_HAND_POINTS_IN_FRAME = 12
+_HAND_EDGE_MARGIN = 0.35
+# Face Mesh often loses a face that a hand covers. Such a frame still counts
+# as covered when a hand overlaps the target region of the last clear face
+# seen at most this many frames earlier (~1.5 s at the client's 10 fps).
+_REFERENCE_MAX_AGE_FRAMES = 15
+# Unjudgeable frames (poor quality, face lost with no covering hand) inside
+# a cover or release run: up to this many in a row neither count nor reset
+# the run.
+_MAX_GAP_FRAMES = 2
 
 
 def _xy(point):
@@ -94,10 +108,47 @@ def _padded(bounds, x_padding, y_padding):
     )
 
 
-def _hand_bounds(hand):
+def _hand_points(hand):
+    """(points clamped to the frame, number inside the frame) for one hand,
+    or (None, 0) when it is not a usable 21-point hand."""
     if not isinstance(hand, (list, tuple)) or len(hand) < 21:
+        return None, 0
+    points = []
+    inside = 0
+    for point in hand:
+        try:
+            x = float(point.x)
+            y = float(point.y)
+        except AttributeError:
+            try:
+                x = float(point[0])
+                y = float(point[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                return None, 0
+        except (TypeError, ValueError, OverflowError):
+            return None, 0
+        if not math.isfinite(x) or not math.isfinite(y):
+            return None, 0
+        if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+            inside += 1
+        elif not (
+            -_HAND_EDGE_MARGIN <= x <= 1.0 + _HAND_EDGE_MARGIN
+            and -_HAND_EDGE_MARGIN <= y <= 1.0 + _HAND_EDGE_MARGIN
+        ):
+            continue
+        points.append((min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)))
+    if inside < _MIN_HAND_POINTS_IN_FRAME:
+        return None, inside
+    return points, inside
+
+
+def _hand_bounds(hand):
+    points, _inside = _hand_points(hand)
+    if not points:
         return None
-    return _bounds(hand)
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+    return min(xs), min(ys), max(xs), max(ys)
 
 
 def _region_for_face(prompt, face_landmarks):
@@ -111,23 +162,24 @@ def _region_for_face(prompt, face_landmarks):
     return _padded(region, padding, padding)
 
 
-def _hand_overlaps_region(hand, region):
-    hand_box = _hand_bounds(hand)
-    if hand_box is None:
-        return False
-    valid_points = [_xy(point) for point in hand]
-    valid_points = [point for point in valid_points if point is not None]
-    if len(valid_points) < 18:
-        return False
+def _hand_region_overlap(hand, region):
+    """Share of region covered by the hand's box (0.0 when the hand is not
+    usable or fewer than 2 of its points are inside the region)."""
+    points, _inside = _hand_points(hand)
+    if not points:
+        return 0.0
     inside = sum(
         region[0] <= point[0] <= region[2]
         and region[1] <= point[1] <= region[3]
-        for point in valid_points
+        for point in points
     )
-    return (
-        inside >= 2
-        and _intersection_ratio(region, hand_box) >= _MIN_OCCLUSION_OVERLAP
-    )
+    if inside < 2:
+        return 0.0
+    return _intersection_ratio(region, _hand_bounds(hand))
+
+
+def _hand_overlaps_region(hand, region):
+    return _hand_region_overlap(hand, region) >= _MIN_OCCLUSION_OVERLAP
 
 
 class EnrollmentOcclusionEvaluator:
@@ -256,7 +308,23 @@ class EnrollmentOcclusionEvaluator:
 
 
 class OcclusionChallengeEvaluator:
-    """Accumulates one challenge's evidence without retaining camera frames."""
+    """Accumulates one challenge's evidence without retaining camera frames.
+
+    A cover prompt passes on: a clear face, then required_frames covered
+    frames in a row (a hand over the target region), then release_frames
+    clear frames. Covered frames where Face Mesh lost the face (common under
+    a hand) count when a hand covers the target region of the last clear
+    face. Up to _MAX_GAP_FRAMES unjudgeable frames in a row inside a run are
+    skipped rather than resetting it. A static photo never shows a hand, so
+    it never passes. Every frame leaves one entry in ``trace`` (code, region
+    overlap, face visible, hands) for the OCCLUSION_ATTEMPT log line; no
+    camera data is kept.
+
+    Trace codes: C clear, H hand not over the target, O covered (face
+    visible), L covered (face lost, last clear face used), R release,
+    G gap (face lost, no covering hand), Q poor quality, M face moved or
+    too small, I landmarks incomplete, S hand sweep frame, V already passed.
+    """
 
     def __init__(self, prompt, required_frames=3, release_frames=2):
         if prompt not in OCCLUSION_PROMPTS:
@@ -274,15 +342,26 @@ class OcclusionChallengeEvaluator:
         self.hand_seen = False
         self.initial_clear = False
         self.occlusion_frames = 0
+        self.max_occlusion_run = 0
         self.release_count = 0
         self.occlusion_reached = False
         self.passed = False
+        self.gap_frames = 0
+        self.trace = []
         self._face_reference = None
+        # Landmarks and box of the last clear (unoccluded, stable) face and
+        # how many frames ago it was seen.
+        self._clear_face = None
+        self._clear_face_age = None
         self._move_start_x = None
         self._move_last_x = None
         self._move_samples = 0
         self._move_crossed = False
         self._move_direction = None
+
+    def _record(self, code, overlap=0.0, face_visible=False, hands=0):
+        if len(self.trace) < 240:
+            self.trace.append((code, round(float(overlap), 2), bool(face_visible), int(hands)))
 
     def _face_bounds(self, face_landmarks):
         if not isinstance(face_landmarks, (list, tuple)) or len(face_landmarks) <= max(_FACE_BOUNDS_LANDMARKS):
@@ -311,8 +390,40 @@ class OcclusionChallengeEvaluator:
             self.occlusion_frames = 0
             self.release_count = 0
             self.initial_clear = False
+            self._clear_face = None
+            self._clear_face_age = None
             return False
         return True
+
+    def _reset_run(self):
+        self.occlusion_frames = 0
+        self.release_count = 0
+        self.gap_frames = 0
+
+    def _gap(self, code, face_visible=False, hands=0):
+        """An unjudgeable frame: tolerated inside a run up to
+        _MAX_GAP_FRAMES in a row, else the run restarts."""
+        self.invalid_frames += 1
+        self.gap_frames += 1
+        if self.gap_frames > _MAX_GAP_FRAMES:
+            self.occlusion_frames = 0
+            self.release_count = 0
+        self._record(code, 0.0, face_visible, hands)
+
+    def _target_regions(self, face_landmarks):
+        eye_prompts = {"cover_left_eye", "cover_right_eye"}
+        region_prompts = (
+            ("cover_left_eye", "cover_right_eye")
+            if self.prompt in eye_prompts else (self.prompt,)
+        )
+        return [_region_for_face(prompt, face_landmarks) for prompt in region_prompts]
+
+    @staticmethod
+    def _best_overlap(hands, regions):
+        return max(
+            (_hand_region_overlap(hand, region) for hand in hands for region in regions),
+            default=0.0,
+        )
 
     def _movement_frame(self, hands, face_bounds):
         face_center = (face_bounds[0] + face_bounds[2]) / 2.0
@@ -373,80 +484,115 @@ class OcclusionChallengeEvaluator:
             return "occlusion_verified"
         return "hand_detected"
 
+    def _covered(self, overlap, code, face_visible, hands_count):
+        self.valid_frames += 1
+        self.gap_frames = 0
+        self.release_count = 0
+        self.occlusion_frames += 1
+        self.max_occlusion_run = max(self.max_occlusion_run, self.occlusion_frames)
+        if self.initial_clear and self.occlusion_frames >= self.required_frames:
+            self.occlusion_reached = True
+        self._record(code, overlap, face_visible, hands_count)
+        return {"status": "hand_detected", "reason_code": "target_region_occluded"}
+
     def process_frame(self, face_landmarks, hands_landmarks, quality_ok=True):
         """Process one decoded frame's landmarks and return a public status."""
         if self.passed:
+            self._record("V")
             return {"status": "occlusion_verified", "reason_code": "challenge_passed"}
-        if not quality_ok or not hands_landmarks and face_landmarks is None:
-            self.invalid_frames += 1
-            self.occlusion_frames = 0
-            self.release_count = 0
+        hands = [
+            hand for hand in (hands_landmarks or [])
+            if _hand_bounds(hand) is not None
+        ]
+        if self._clear_face_age is not None:
+            self._clear_face_age += 1
+        if not quality_ok or not hands and face_landmarks is None:
+            self._gap("Q" if not quality_ok else "G", False, len(hands))
             return {
                 "status": "insufficient_camera_quality",
                 "reason_code": "poor_frame_quality",
             }
+        self.hand_seen = self.hand_seen or bool(hands)
 
         face_bounds = self._face_bounds(face_landmarks)
-        if face_bounds is None or not self._face_is_stable(face_bounds):
+        if face_bounds is None:
+            # Face Mesh lost the face (or it is too small). With a hand over
+            # the target region of the last clear face, this is a covered
+            # frame; otherwise it cannot be judged.
+            reference = (
+                self._clear_face
+                if self._clear_face is not None
+                and self._clear_face_age is not None
+                and self._clear_face_age <= _REFERENCE_MAX_AGE_FRAMES
+                else None
+            )
+            if reference is not None and hands:
+                landmarks, reference_bounds = reference
+                if self.prompt.startswith("move_hand_"):
+                    self.valid_frames += 1
+                    self.gap_frames = 0
+                    status = self._movement_frame(hands, reference_bounds)
+                    self._record("S", 0.0, False, len(hands))
+                    return {"status": status, "reason_code": "hand_movement_in_progress"}
+                regions = [r for r in self._target_regions(landmarks) if r is not None]
+                overlap = self._best_overlap(hands, regions)
+                if regions and overlap >= _MIN_OCCLUSION_OVERLAP:
+                    return self._covered(overlap, "L", False, len(hands))
+            self._gap("G", False, len(hands))
+            return {
+                "status": "insufficient_camera_quality",
+                "reason_code": "face_quality_or_motion",
+            }
+        if not self._face_is_stable(face_bounds):
             self.invalid_frames += 1
-            self.occlusion_frames = 0
-            self.release_count = 0
+            self._reset_run()
+            self._record("M", 0.0, True, len(hands))
             return {
                 "status": "insufficient_camera_quality",
                 "reason_code": "face_quality_or_motion",
             }
 
-        self.valid_frames += 1
-        hands = [
-            hand for hand in (hands_landmarks or [])
-            if _hand_bounds(hand) is not None
-        ]
-        self.hand_seen = self.hand_seen or bool(hands)
-
         if self.prompt.startswith("move_hand_"):
-            return {
-                "status": self._movement_frame(hands, face_bounds),
-                "reason_code": "hand_movement_in_progress",
-            }
+            self.valid_frames += 1
+            self.gap_frames = 0
+            if not hands:
+                self._clear_face = (face_landmarks, face_bounds)
+                self._clear_face_age = 0
+            status = self._movement_frame(hands, face_bounds)
+            self._record("S" if hands else "C", 0.0, True, len(hands))
+            return {"status": status, "reason_code": "hand_movement_in_progress"}
 
-        eye_prompts = {"cover_left_eye", "cover_right_eye"}
-        region_prompts = (
-            ("cover_left_eye", "cover_right_eye")
-            if self.prompt in eye_prompts else (self.prompt,)
-        )
-        regions = [
-            _region_for_face(prompt, face_landmarks)
-            for prompt in region_prompts
-        ]
+        regions = self._target_regions(face_landmarks)
         if any(region is None for region in regions):
-            self.invalid_frames += 1
+            self._gap("I", True, len(hands))
             return {
                 "status": "insufficient_camera_quality",
                 "reason_code": "face_landmarks_incomplete",
             }
-        covered = any(
-            _hand_overlaps_region(hand, region)
-            for hand in hands for region in regions
-        )
-        if covered:
-            self.occlusion_frames += 1
-            self.release_count = 0
-            if self.initial_clear and self.occlusion_frames >= self.required_frames:
-                self.occlusion_reached = True
-            return {
-                "status": "hand_detected",
-                "reason_code": "target_region_occluded",
-            }
+        overlap = self._best_overlap(hands, regions)
+        if overlap >= _MIN_OCCLUSION_OVERLAP:
+            return self._covered(overlap, "O", True, len(hands))
 
+        self.valid_frames += 1
+        self.gap_frames = 0
+        face_hand = any(
+            _intersection_ratio(face_bounds, _hand_bounds(hand)) > 0.0 for hand in hands
+        )
+        if not face_hand:
+            # A clear face: the reference for frames where the face is lost.
+            self._clear_face = (face_landmarks, face_bounds)
+            self._clear_face_age = 0
         if not self.occlusion_reached:
             self.occlusion_frames = 0
             self.initial_clear = True
+            self._record("H" if hands else "C", overlap, True, len(hands))
             return {
                 "status": "hand_detected" if hands else "waiting_for_action",
                 "reason_code": "waiting_for_target_occlusion",
             }
 
         self.release_count += 1
+        self._record("R", overlap, True, len(hands))
         if self.release_count >= self.release_frames:
             self.passed = True
             return {
@@ -473,6 +619,30 @@ class OcclusionChallengeEvaluator:
             }
         return {
             "status": "failed",
-            "reason_code": "challenge_timeout" if timed_out else "requested_action_not_verified",
+            "reason_code": (
+                "challenge_timeout" if timed_out
+                else "face_not_restored" if self.occlusion_reached
+                else "occlusion_too_short" if self.max_occlusion_run > 0
+                else "requested_action_not_verified"
+            ),
             "valid_frames": self.valid_frames,
+        }
+
+    def log_summary(self):
+        """Per-attempt evidence for the OCCLUSION_ATTEMPT log line."""
+        codes = "".join(entry[0] for entry in self.trace)
+        return {
+            "frames": len(self.trace),
+            "valid": self.valid_frames,
+            "invalid": self.invalid_frames,
+            "face_visible": sum(1 for entry in self.trace if entry[2]),
+            "hand_frames": sum(1 for entry in self.trace if entry[3] > 0),
+            "covered": codes.count("O") + codes.count("L"),
+            "covered_face_lost": codes.count("L"),
+            "max_run": self.max_occlusion_run,
+            "initial_clear": self.initial_clear,
+            "occlusion_reached": self.occlusion_reached,
+            "codes": codes or "-",
+            "overlaps": ",".join(f"{entry[1]:.2f}" for entry in self.trace) or "-",
+            "threshold": _MIN_OCCLUSION_OVERLAP,
         }

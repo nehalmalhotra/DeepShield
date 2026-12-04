@@ -959,7 +959,7 @@ stateDiagram-v2
 | `DEEPSHIELD_LIVENESS_HISTORY` | 3 | 1..50 | Liveness mean length | `verification_fusion.py` |
 | `DEEPSHIELD_VERIFICATION_WINDOW_SECONDS` | 15 | 1..600 | Checking window | `verification_fusion.py` |
 | `DEEPSHIELD_FUSION_BEHAVIORAL_MAX_AGE_SECONDS` | 5 | 0.5..60 | Behavioural freshness | `verification_fusion.py` |
-| `DEEPSHIELD_FACE_RECHECK_SECONDS` | 10 | ≥ 0 (0 = keep join distance) | In-call face re-check | `livekit_monitoring.py:_recheck_seconds` |
+| `DEEPSHIELD_FACE_RECHECK_INTERVAL_SECONDS` (older name `DEEPSHIELD_FACE_RECHECK_SECONDS`) | 2.5 | ≥ 0 (0 = keep join distance) | In-call face re-check interval; identity cues re-check at once | `livekit_monitoring.py:_recheck_seconds` |
 | `DEEPSHIELD_VERIFICATION_CSV` / `_CSV_PATH` / `_TRIAL_LABEL` | true / `backend/logs/verification_results.csv` / empty | — | Result CSV | `verification_log.py` |
 | `DEEPSHIELD_DLIB_SUBPROCESS` | true | true/1/… | dlib in worker process | `ml_signals.py` |
 | `DEEPSHIELD_GENCONVIT_ENABLED` | false | exactly `true`/`false` | Worker on/off | `deepfake/worker.py` |
@@ -1044,8 +1044,11 @@ Loggers: `deepshield.gaze`, `deepshield.enrollment`, `deepshield.liveness_action
 | `ENROLL_CONTINUITY_STEP_FAIL` | `session, reason, failed_steps, cumulative_lost_ms, max_ms` | `sessions.py:_break_step_continuity` |
 | `ROOM_EVENT` | `event (create\|join\|join_not_found), room (sanitised), member, rooms_in_process, process_started, pid` | `api/main.py:_log_room_event` |
 | `CHECK_STARTED` / `CHECK_ENDED` | `room, member, check, kind, attempt` / `room, member, check, kind, outcome (passed\|failed\|insufficient\|timed_out\|cancelled)` | `api/main.py:_sync_check_state` |
-| `FACE_RECHECK` | `room, participant, status, distance, threshold, face_match_score, frame, face_box, yaw, pitch` | `livekit_monitoring.py:ParticipantPipeline.recheck_face` |
+| `FACE_RECHECK` | `room, participant, status (measured, not_frontal, no_box, occluded, …), distance, threshold, face_match_score, frame, face_box, yaw, pitch, hand_overlap, trigger (interval, face_jump, reappeared, face_count, geometry)` | `livekit_monitoring.py:ParticipantPipeline.recheck_face` |
 | `TRACK_RESOLUTION` | `room, participant, track, width, height, previous` | `livekit_monitoring.py:_consume_track` |
+| `TRACK_LAYER_REQUEST` | `room, participant, track, delivered, best, requested, sent` (HIGH layer asked again after a drop) | `livekit_monitoring.py:ParticipantPipeline.note_delivered_size` |
+| `GENCONVIT_FALLBACK` | `room, participant, state (on/off), stage (1 = 64 px, 2 = 32 px floor), waited_s, reason, frame, face, sharpness, min_face_px, upscale_to` | `livekit_monitoring.py:ParticipantPipeline.genconvit_judge` |
+| `OCCLUSION_ATTEMPT` | `member, check, attempt, prompt, result, reason, timed_out, elapsed_ms, frames, valid, invalid, face_visible, hand_frames, covered, covered_face_lost, max_run, required, release, threshold, initial_clear, busy_frames, codes, overlaps` | `api/main.py:_log_occlusion_attempt` |
 | "Verification result" (warning) | `room, participant, status, previous, reason, raw_score, smoothed_score, available_weight, signals` on status change | `livekit_monitoring.py:_fuse` |
 | Enrollment request/stage lines | `id (X-Request-ID), method, path, status, duration_ms`; `stage, duration_ms, reason` | `api/main.py:log_enrollment_request_lifecycle`, `_enrollment_stage` |
 | `GAZE index=… / GAZE[i] frame=…` debug lines | per-frame gaze, lid gap, openness, yaw/pitch (only with `DEBUG_METRICS`) | `api/main.py:_do_gaze_verify`, `_log_gaze_debug_metrics` |

@@ -15,7 +15,11 @@ Two problems these solve on a two-laptop call:
 
 2. A low simulcast layer. With adaptive stream / dynacast the server may
    forward a small layer to a subscriber that never renders the video.
-   request_high_quality() asks for the HIGH layer explicitly.
+   request_high_quality() asks for the HIGH layer explicitly. The monitor
+   never enables adaptive stream for its own subscriptions (the Python SDK
+   leaves RoomOptions.adaptive_stream off; nothing here turns it on) and
+   repeats the request whenever the delivered size drops below the best the
+   track has delivered (ParticipantPipeline.note_delivered_size).
 
 Uses private parts of livekit==1.1.7 (pinned in requirements.txt); every
 call falls back to the stock behaviour if those internals change.

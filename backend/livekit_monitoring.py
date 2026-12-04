@@ -87,14 +87,25 @@ DEVIATION_STALE_AFTER_SECONDS = 3.0
 FACE_TRACKER_FACTORY = cv_engine.FaceLandmarkTracker
 
 
+FACE_RECHECK_DEFAULT_SECONDS = 2.5
+
+
 def _recheck_seconds():
-    raw = os.getenv("DEEPSHIELD_FACE_RECHECK_SECONDS", "10")
+    # DEEPSHIELD_FACE_RECHECK_INTERVAL_SECONDS; the older name
+    # DEEPSHIELD_FACE_RECHECK_SECONDS is still read when the new one is unset.
+    name = "DEEPSHIELD_FACE_RECHECK_INTERVAL_SECONDS"
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        name = "DEEPSHIELD_FACE_RECHECK_SECONDS"
+        raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return FACE_RECHECK_DEFAULT_SECONDS
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError("DEEPSHIELD_FACE_RECHECK_SECONDS must be a number") from exc
+        raise RuntimeError(f"{name} must be a number") from exc
     if not math.isfinite(value) or value < 0:
-        raise RuntimeError("DEEPSHIELD_FACE_RECHECK_SECONDS must be >= 0")
+        raise RuntimeError(f"{name} must be >= 0")
     return value
 
 
@@ -116,9 +127,32 @@ FACE_RECHECK_SECONDS = _recheck_seconds()
 FACE_RECHECK_MEDIAN_SAMPLES = max(
     1, int(os.getenv("DEEPSHIELD_FACE_RECHECK_MEDIAN_SAMPLES", "3") or 3)
 )
-# A sample skipped for pose or box (no encoder run) is retried after this
-# many seconds instead of waiting a whole FACE_RECHECK_SECONDS interval.
-FACE_RECHECK_RETRY_SECONDS = 2.0
+# A sample skipped for pose, box or a hand over the face (no encoder run) is
+# retried after this many seconds instead of waiting a whole
+# FACE_RECHECK_SECONDS interval.
+FACE_RECHECK_RETRY_SECONDS = 1.0
+# Identity-change cues from the 5 fps analysis start a re-check at once
+# (FACE_RECHECK trigger=face_jump|reappeared|face_count|geometry) instead of
+# waiting for the interval: the face box jumping (cv_engine.face_box_jumps
+# limits), the face coming back after at least FACE_REAPPEAR_MIN_ABSENT_SECONDS
+# without one, the number of faces changing, or the rigid landmark geometry
+# moving FACE_GEOMETRY_TRIGGER (mean relative change) away from the last
+# checked frame. Cue re-checks start at most once per
+# FACE_TRIGGER_MIN_GAP_SECONDS (the dlib process is shared); a cue that could
+# not be checked yet stays pending for FACE_TRIGGER_PENDING_SECONDS.
+FACE_REAPPEAR_MIN_ABSENT_SECONDS = 0.5
+FACE_GEOMETRY_TRIGGER = 0.12
+FACE_TRIGGER_MIN_GAP_SECONDS = 1.0
+FACE_TRIGGER_PENDING_SECONDS = 5.0
+# No face re-check for this long after a liveness check ends: the camera
+# comes back live and the hand may still be over the face.
+FACE_RECHECK_AFTER_CHECK_GRACE_SECONDS = 2.0
+# A hand box covering at least this share of the face box makes a re-check
+# frame "occluded": it is never encoded (an occluded face reads as a stranger).
+FACE_OCCLUSION_MIN_OVERLAP = 0.10
+# Rigid landmarks (eye corners, nose, forehead, chin, cheeks) for the cheap
+# identity geometry signature; mouth points are left out (expressions).
+_GEOMETRY_LANDMARKS = (33, 263, 133, 362, 1, 168, 10, 152, 234, 454)
 # Appearance checks (appearance/): only while one is enabled (a registered
 # check with a weight above 0), one decoded single-face frame every this many
 # seconds is added to a short buffer and the checks are scored on it.
@@ -173,6 +207,26 @@ def _env_float(name, default, low, high):
 GENCONVIT_MIN_FACE_PX = int(_env_float("DEEPSHIELD_GENCONVIT_MIN_FACE_PX", 80, 16, 1024))
 GENCONVIT_MIN_SHARPNESS = _env_float("DEEPSHIELD_GENCONVIT_MIN_SHARPNESS", 20.0, 0.0, 10000.0)
 GENCONVIT_SHARPNESS_WIDTH = 128
+# GenConViT's input size (deepfake/preprocessing.INPUT_SIZE); smaller crops
+# are upscaled to it.
+GENCONVIT_INPUT_SIZE = (224, 224)
+# Fallback when the gate passes nothing: after GENCONVIT_FALLBACK_AFTER_SECONDS
+# without a frame sent, the minimum face size drops to
+# GENCONVIT_FALLBACK_MIN_FACE_PX for that participant (the crop is upscaled
+# to the model input); after GENCONVIT_FLOOR_AFTER_SECONDS any face of at
+# least GENCONVIT_FLOOR_MIN_FACE_PX is sent, sharpness ignored, so the score
+# is never empty for long. Logged as GENCONVIT_FALLBACK. A frame passing the
+# normal gate ends the fallback.
+GENCONVIT_FALLBACK_AFTER_SECONDS = 10.0
+GENCONVIT_FALLBACK_MIN_FACE_PX = min(
+    GENCONVIT_MIN_FACE_PX,
+    int(_env_float("DEEPSHIELD_GENCONVIT_FALLBACK_MIN_FACE_PX", 64, 16, 1024)),
+)
+GENCONVIT_FLOOR_AFTER_SECONDS = 15.0
+GENCONVIT_FLOOR_MIN_FACE_PX = 32
+# The monitor re-asks for the HIGH layer at most this often while the
+# delivered resolution is below the best seen on the track.
+LAYER_REQUEST_MIN_INTERVAL_SECONDS = 2.0
 
 DEVIATION_ID_MISMATCH = verification_fusion.REASON_ID_MISMATCH
 DEVIATION_NO_BASELINE = verification_fusion.REASON_NO_BASELINE
@@ -737,13 +791,89 @@ def deepfake_frame_quality(frame_bgr, landmarks):
         interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
     )
     quality["sharpness"] = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    if min(quality["face"]) < GENCONVIT_MIN_FACE_PX:
-        quality["reason"] = "face_too_small"
-    elif quality["sharpness"] < GENCONVIT_MIN_SHARPNESS:
-        quality["reason"] = "blurry"
+    return genconvit_gate(quality)
+
+
+def genconvit_gate(quality, min_face_px=None, min_sharpness=None):
+    """quality (from deepfake_frame_quality) judged against a face-size and
+    sharpness minimum (default: the normal gate). Returns a new dict with
+    "ok", "reason" and the "min_face_px" used."""
+    min_face_px = GENCONVIT_MIN_FACE_PX if min_face_px is None else min_face_px
+    min_sharpness = GENCONVIT_MIN_SHARPNESS if min_sharpness is None else min_sharpness
+    judged = {**quality, "ok": False, "min_face_px": int(min_face_px)}
+    face, sharpness = judged.get("face"), judged.get("sharpness")
+    if not face or sharpness is None:
+        judged["reason"] = judged.get("reason") or "no_face"
+    elif min(face) < min_face_px:
+        judged["reason"] = "face_too_small"
+    elif sharpness < min_sharpness:
+        judged["reason"] = "blurry"
     else:
-        quality["ok"], quality["reason"] = True, None
-    return quality
+        judged["ok"], judged["reason"] = True, None
+    return judged
+
+
+def _identity_cues(frame_bgr, landmarks):
+    """Cheap per-frame identity cues for the face re-check triggers: the
+    face box in a fixed 1000 px wide frame (independent of the delivered
+    resolution) and, on a frontal face, a rigid landmark-geometry signature
+    (pairwise distances over the inter-ocular distance). None when there is
+    no single face."""
+    if frame_bgr is None or not landmarks:
+        return None
+    height, width = frame_bgr.shape[:2]
+    if width < 2 or height < 2:
+        return None
+    ref_w, ref_h = 1000, max(2, round(1000 * height / width))
+    cues = {"box": cv_engine.face_box(landmarks, ref_w, ref_h), "signature": None}
+    if len(landmarks) > max(_GEOMETRY_LANDMARKS) and cv_engine.is_identity_frontal(landmarks):
+        try:
+            points = [
+                (float(landmarks[i].x) * ref_w, float(landmarks[i].y) * ref_h)
+                for i in _GEOMETRY_LANDMARKS
+            ]
+        except (AttributeError, TypeError, ValueError):
+            points = None
+        if points:
+            scale = math.dist(points[0], points[1])
+            if scale > 1e-6:
+                cues["signature"] = tuple(
+                    math.dist(points[a], points[b]) / scale
+                    for a in range(len(points)) for b in range(a + 1, len(points))
+                    if (a, b) != (0, 1)
+                )
+    return cues
+
+
+def geometry_change(first, second):
+    """Mean relative change between two geometry signatures, or None."""
+    if not first or not second or len(first) != len(second):
+        return None
+    return statistics.fmean(
+        abs(a - b) / max(1e-6, (a + b) / 2.0) for a, b in zip(first, second)
+    )
+
+
+def _hand_over_face(frame, box):
+    """Share of the (top, right, bottom, left) face box covered by the
+    bounding box of the most-overlapping detected hand (0.0 without one)."""
+    hands = cv_engine.extract_hand_landmarks(frame)
+    top, right, bottom, left = box
+    height, width = frame.shape[:2]
+    area = max(1, (right - left) * (bottom - top))
+    best = 0.0
+    for hand in hands or []:
+        xs = [min(max(p.x, 0.0), 1.0) * width for p in hand]
+        ys = [min(max(p.y, 0.0), 1.0) * height for p in hand]
+        overlap_w = min(right, max(xs)) - max(left, min(xs))
+        overlap_h = min(bottom, max(ys)) - max(top, min(ys))
+        if overlap_w > 0 and overlap_h > 0:
+            best = max(best, overlap_w * overlap_h / area)
+    return best
+
+
+# Patchable in tests: share of the face box a hand covers in a frame.
+FACE_OCCLUSION_DETECTOR = _hand_over_face
 
 
 def process_livekit_video_frame(
@@ -788,7 +918,8 @@ def process_livekit_video_frame(
             "deepfake_landmarks": None,
             "deepfake_quality": None,
             "face_frame_bgr": None,
-            "face_landmarks": None,
+            "face_landmarks": None,            "face_count": None,
+            "identity_cues": None,
         }
 
     if not cv_engine.occlusion_frame_quality(frame):
@@ -822,7 +953,9 @@ def process_livekit_video_frame(
             "deepfake_landmarks": None,
             "deepfake_quality": None,
             "face_frame_bgr": None,
-            "face_landmarks": None,
+            "face_landmarks": None,            # poor_lighting: faces were not looked for (unknown, not 0).
+            "face_count": None if rejection_reason == "poor_lighting" else face_count,
+            "identity_cues": None,
         }
 
     usable_landmarks = landmarks if face_count == 1 else None
@@ -921,6 +1054,11 @@ def process_livekit_video_frame(
         "deepfake_quality": deepfake_quality,
         "face_frame_bgr": face_frame_bgr,
         "face_landmarks": face_landmarks,
+        "face_count": face_count,
+        "identity_cues": (
+            _identity_cues(frame, usable_landmarks)
+            if usable_landmarks is not None else None
+        ),
     }
 
 
@@ -945,10 +1083,11 @@ def _face_conditions(frame_bgr, landmarks):
 def _face_recheck_sample(frame, landmarks, enrolled_encoding):
     """(distance or None, status, detail) for one in-call face re-check
     frame. status: "measured", "no_frame", "not_frontal", "no_box",
-    "encoding_failed" or "invalid_distance"; detail has the frame and
+    "occluded" (a hand over the face: never encoded), "encoding_failed" or
+    "invalid_distance"; detail has the frame and
     face-box size (pixels) and the yaw/pitch proxies, for FACE_RECHECK.
     Runs off the event loop; the encoder runs in the dlib worker process."""
-    detail = {"frame": None, "box": None, "yaw": None, "pitch": None}
+    detail = {"frame": None, "box": None, "yaw": None, "pitch": None, "hand": None}
     if frame is None or not landmarks:
         return None, "no_frame", detail
     detail["frame"] = (int(frame.shape[1]), int(frame.shape[0]))
@@ -962,6 +1101,13 @@ def _face_recheck_sample(frame, landmarks, enrolled_encoding):
         return None, "no_box", detail
     top, right, bottom, left = box
     detail["box"] = (right - left, bottom - top)
+    try:
+        detail["hand"] = float(FACE_OCCLUSION_DETECTOR(frame, box))
+    except Exception:  # the guard must never block a re-check
+        logger.warning("Hand-over-face check failed; re-check continues.", exc_info=True)
+        detail["hand"] = None
+    if detail["hand"] is not None and detail["hand"] >= FACE_OCCLUSION_MIN_OVERLAP:
+        return None, "occluded", detail
     try:
         encoding = validate_face_encoding(FACE_ENCODER(frame, box))
     except FaceEncodingError:
@@ -1047,6 +1193,17 @@ class ParticipantPipeline:
         self.enrolled_encoding = enrolled_encoding
         self.template_label = template_label
         self.last_face_check_monotonic = None
+        # Identity-change cues (face re-check triggers): the last single-face
+        # box, face count, when the face was last lost, the geometry of the
+        # last checked frame, and a cue waiting for a re-check
+        # ((reason, since) or None).
+        self.cue_box = None
+        self.cue_face_count = None
+        self.cue_absent_since = None
+        self.checked_signature = None
+        self.pending_face_trigger = None
+        self.last_trigger_recheck_monotonic = None
+        self.check_ended_monotonic = None
         # Recent measured in-call distances (median -> face_distance).
         self.face_distances = []
         # Set by a mismatching face re-check; the next fusion drops every
@@ -1085,6 +1242,16 @@ class ParticipantPipeline:
         # GenConViT frames skipped by the quality gate since the last one sent.
         self.genconvit_skips = 0
         self.last_genconvit_skip_log = None
+        # GenConViT gate fallback: when a frame was last sent (or the track
+        # started) and the fallback stage in force (0 normal, 1 smaller
+        # faces, 2 floor).
+        self.genconvit_last_sent_monotonic = None
+        self.genconvit_fallback_stage = 0
+        # Remote publication of the track (for HIGH layer re-requests), the
+        # largest delivered size seen and when the layer was last requested.
+        self.publication = None
+        self.best_size = None
+        self.last_layer_request_monotonic = None
         # Last good value and when it was fresh, per held signal
         # (SIGNAL_HOLD_SECONDS).
         self.held_signals = {}
@@ -1244,21 +1411,116 @@ class ParticipantPipeline:
         )
 
     def face_recheck_due(self, now):
+        return self.face_recheck_reason(now) is not None
+
+    def face_recheck_reason(self, now):
+        """Why a face re-check should start now: a pending identity cue
+        ("face_jump", "reappeared", "face_count", "geometry"), "interval",
+        or None (not due, disabled, no template, another re-check running,
+        a liveness check running or just ended)."""
         evidence = (self.member or {}).get("trust_evidence")
-        return (
+        if not (
             FACE_RECHECK_SECONDS > 0
             and not _face_recheck_in_flight
             and self.enrolled_encoding is not None
             and isinstance(evidence, dict)
             and evidence.get("face_threshold") is not None
-            and (
-                self.last_face_check_monotonic is None
-                or now - self.last_face_check_monotonic >= FACE_RECHECK_SECONDS
+        ):
+            return None
+        if self.check_phase() == "active" or (
+            self.check_ended_monotonic is not None
+            and now - self.check_ended_monotonic < FACE_RECHECK_AFTER_CHECK_GRACE_SECONDS
+        ):
+            return None
+        pending = self.pending_face_trigger
+        if pending is not None:
+            reason, since = pending
+            if now - since > FACE_TRIGGER_PENDING_SECONDS:
+                self.pending_face_trigger = None
+            elif (
+                self.last_trigger_recheck_monotonic is None
+                or now - self.last_trigger_recheck_monotonic >= FACE_TRIGGER_MIN_GAP_SECONDS
+            ):
+                return reason
+        if (
+            self.last_face_check_monotonic is None
+            or now - self.last_face_check_monotonic >= FACE_RECHECK_SECONDS
+        ):
+            return "interval"
+        return None
+
+    def note_identity_cues(self, now, face_count, cues):
+        """Feed one analysed frame's face count and identity cues
+        (_identity_cues). Arms a pending re-check trigger and returns its
+        reason when the frame suggests a different person may be on camera,
+        else None. face_count None means unknown (the frame is ignored)."""
+        if face_count is None:
+            return None
+        reason = None
+        if face_count == 0:
+            if self.cue_absent_since is None:
+                self.cue_absent_since = now
+            self.cue_face_count = 0
+            return None
+        if face_count >= 2:
+            if self.cue_face_count is not None and self.cue_face_count < 2:
+                # Checked once a single face is back (dlib needs one face).
+                self.pending_face_trigger = ("face_count", now)
+            self.cue_face_count = face_count
+            self.cue_absent_since = None
+            return None
+        box = (cues or {}).get("box")
+        signature = (cues or {}).get("signature")
+        if self.cue_face_count is not None and self.cue_face_count >= 2:
+            reason = "face_count"
+        elif (
+            self.cue_absent_since is not None
+            and now - self.cue_absent_since >= FACE_REAPPEAR_MIN_ABSENT_SECONDS
+        ):
+            reason = "reappeared"
+        elif (
+            self.cue_box is not None
+            and box is not None
+            and cv_engine.face_box_jumps([self.cue_box, box])
+        ):
+            reason = "face_jump"
+        else:
+            change = geometry_change(self.checked_signature, signature)
+            if change is not None and change >= FACE_GEOMETRY_TRIGGER:
+                reason = "geometry"
+        self.cue_face_count = 1
+        self.cue_absent_since = None
+        if box is not None:
+            self.cue_box = box
+        if reason is not None:
+            self.pending_face_trigger = (reason, now)
+            if reason == "geometry":
+                # One re-check per change, not one per frame until it runs.
+                self.checked_signature = signature
+        return reason
+
+    def start_face_recheck(self, now, reason, frame, landmarks, signature=None):
+        """Mark the re-check started (interval and cue clocks) and spawn it."""
+        self.last_face_check_monotonic = now
+        since = now
+        if reason != "interval":
+            if self.pending_face_trigger is not None:
+                since = self.pending_face_trigger[1]
+            self.last_trigger_recheck_monotonic = now
+            self.pending_face_trigger = None
+        return self.room_monitor.spawn(
+            self.recheck_face(
+                frame, landmarks, trigger=reason, signature=signature,
+                trigger_since=since,
             )
         )
 
-    async def recheck_face(self, frame, landmarks):
-        """Refresh trust_evidence.face_distance from one live frame."""
+    async def recheck_face(
+        self, frame, landmarks, trigger="interval", signature=None, trigger_since=None,
+    ):
+        """Refresh trust_evidence.face_distance from one live frame.
+        trigger is why it ran (FACE_RECHECK trigger=...); signature is the
+        frame's geometry signature, kept as the last checked one."""
         global _face_recheck_in_flight
         if _face_recheck_in_flight:
             return
@@ -1280,11 +1542,24 @@ class ParticipantPipeline:
         finally:
             _face_recheck_in_flight = False
         if distance is None:
-            if status in {"not_frontal", "no_box"} and self.last_face_check_monotonic:
-                # Nothing was encoded: try another frame soon.
-                self.last_face_check_monotonic = (
-                    time.monotonic() - FACE_RECHECK_SECONDS + FACE_RECHECK_RETRY_SECONDS
-                )
+            if status in {"not_frontal", "no_box", "occluded"}:
+                if trigger != "interval" and self.pending_face_trigger is None:
+                    # The cue still needs a usable frame: keep it pending.
+                    self.pending_face_trigger = (
+                        trigger,
+                        time.monotonic() if trigger_since is None else trigger_since,
+                    )
+                    self.last_trigger_recheck_monotonic = (
+                        time.monotonic() - FACE_TRIGGER_MIN_GAP_SECONDS
+                        + FACE_RECHECK_RETRY_SECONDS / 2.0
+                    )
+                if self.last_face_check_monotonic:
+                    # Nothing was encoded: try another frame soon.
+                    self.last_face_check_monotonic = (
+                        time.monotonic() - FACE_RECHECK_SECONDS + FACE_RECHECK_RETRY_SECONDS
+                    )
+        elif signature is not None:
+            self.checked_signature = signature
         threshold = evidence.get("face_threshold")
         kind = None
         if distance is not None:
@@ -1319,7 +1594,7 @@ class ParticipantPipeline:
             "FACE_RECHECK room=%s participant=%s status=%s distance=%s "
             "threshold=%s face_match_score=%s median_distance=%s median_score=%s "
             "samples=%d reason=%s encoder=%s template=%s faces=1 frame=%s "
-            "face_box=%s yaw=%s pitch=%s",
+            "face_box=%s yaw=%s pitch=%s hand_overlap=%s trigger=%s",
             self.room_id, self.identity, status, _log_value(distance),
             _log_value(threshold, 2),
             _log_value(verification_fusion.face_match_score(distance, threshold), 2),
@@ -1329,6 +1604,7 @@ class ParticipantPipeline:
             self.template_label,
             _log_size(detail["frame"]), _log_size(detail["box"]),
             _log_value(detail["yaw"], 3), _log_value(detail["pitch"], 3),
+            _log_value(detail.get("hand"), 2), trigger,
         )
         if kind == verification_fusion.FACE_RECHECK_MISMATCH:
             # Show the drop now, not at the next periodic publish.
@@ -1350,12 +1626,94 @@ class ParticipantPipeline:
         self.last_genconvit_skip_log = now
         logger.info(
             "GENCONVIT_SKIP room=%s participant=%s reason=%s frame=%s face=%s "
-            "sharpness=%s min_face_px=%d min_sharpness=%.1f skipped=%d",
+            "sharpness=%s min_face_px=%d min_sharpness=%.1f skipped=%d fallback=%d",
             self.room_id, self.identity, quality.get("reason"),
             _log_size(quality.get("frame")), _log_size(quality.get("face")),
-            _log_value(quality.get("sharpness"), 1), GENCONVIT_MIN_FACE_PX,
-            GENCONVIT_MIN_SHARPNESS, self.genconvit_skips,
+            _log_value(quality.get("sharpness"), 1),
+            quality.get("min_face_px", GENCONVIT_MIN_FACE_PX),
+            GENCONVIT_MIN_SHARPNESS, self.genconvit_skips, self.genconvit_fallback_stage,
         )
+
+    def genconvit_judge(self, quality, now):
+        """The gate verdict for one GenConViT frame, with the fallback:
+        quality as the normal gate judged it, or re-judged against the
+        fallback minimum (stage 1, after GENCONVIT_FALLBACK_AFTER_SECONDS
+        without a frame sent; it stays until a frame passes the normal gate)
+        or the floor (stage 2, after GENCONVIT_FLOOR_AFTER_SECONDS)."""
+        if quality.get("ok"):
+            if self.genconvit_fallback_stage:
+                logger.info(
+                    "GENCONVIT_FALLBACK room=%s participant=%s state=off "
+                    "reason=normal_gate_passed face=%s",
+                    self.room_id, self.identity, _log_size(quality.get("face")),
+                )
+            self.genconvit_fallback_stage = 0
+            return quality
+        since = self.genconvit_last_sent_monotonic
+        if since is None:
+            since = self.track_started_monotonic if self.track_started_monotonic is not None else now
+        waited = now - since
+        stage = (
+            2 if waited >= GENCONVIT_FLOOR_AFTER_SECONDS
+            else 1 if waited >= GENCONVIT_FALLBACK_AFTER_SECONDS or self.genconvit_fallback_stage
+            else 0
+        )
+        if stage == 0:
+            return quality
+        if stage > self.genconvit_fallback_stage:
+            logger.info(
+                "GENCONVIT_FALLBACK room=%s participant=%s state=on stage=%d "
+                "waited_s=%.1f reason=%s frame=%s face=%s sharpness=%s "
+                "min_face_px=%d upscale_to=%dx%d",
+                self.room_id, self.identity, stage, waited, quality.get("reason"),
+                _log_size(quality.get("frame")), _log_size(quality.get("face")),
+                _log_value(quality.get("sharpness"), 1),
+                GENCONVIT_FALLBACK_MIN_FACE_PX if stage == 1 else GENCONVIT_FLOOR_MIN_FACE_PX,
+                *GENCONVIT_INPUT_SIZE,
+            )
+        self.genconvit_fallback_stage = stage
+        judged = (
+            genconvit_gate(quality, GENCONVIT_FALLBACK_MIN_FACE_PX)
+            if stage == 1
+            else genconvit_gate(quality, GENCONVIT_FLOOR_MIN_FACE_PX, 0.0)
+        )
+        judged["fallback"] = stage
+        return judged
+
+    def note_genconvit_sent(self, now):
+        self.genconvit_last_sent_monotonic = now
+        if self.genconvit_fallback_stage == 2:
+            # The floor was needed once; the next frame tries stage 1 again.
+            self.genconvit_fallback_stage = 1
+
+    def note_delivered_size(self, size, now, changed=False):
+        """Track the delivered resolution. Below the best seen on this track
+        (a lower simulcast layer), ask again for the HIGH layer at most every
+        LAYER_REQUEST_MIN_INTERVAL_SECONDS. Logs TRACK_LAYER_REQUEST when the
+        size just changed."""
+        if not size or not all(isinstance(v, int) and v > 0 for v in size):
+            return False
+        best = self.best_size
+        if best is None or size[0] * size[1] >= best[0] * best[1]:
+            self.best_size = size
+            return False
+        if self.publication is None or (
+            self.last_layer_request_monotonic is not None
+            and now - self.last_layer_request_monotonic < LAYER_REQUEST_MIN_INTERVAL_SECONDS
+        ):
+            return False
+        self.last_layer_request_monotonic = now
+        sent = livekit_media.request_high_quality(
+            self.publication, width=best[0], height=best[1],
+        )
+        if changed:
+            logger.info(
+                "TRACK_LAYER_REQUEST room=%s participant=%s track=%s delivered=%s "
+                "best=%s requested=HIGH sent=%s",
+                self.room_id, self.identity, self.track_sid, _log_size(size),
+                _log_size(best), sent,
+            )
+        return sent
 
     def check_phase(self):
         """"active" while this participant's check runs, "expired" when its
@@ -1376,6 +1734,7 @@ class ParticipantPipeline:
         elif not active and self.check_paused_monotonic is not None:
             paused = max(0.0, now - self.check_paused_monotonic)
             self.check_paused_monotonic = None
+            self.check_ended_monotonic = now
             if self.last_assessed_monotonic is not None:
                 self.last_assessed_monotonic += paused
             if self.last_valid_monotonic is not None:
@@ -1691,6 +2050,15 @@ class ParticipantPipeline:
         # A new camera track never inherits held values from the old one.
         self.held_signals = {}
         self.genconvit_skips = 0
+        self.genconvit_last_sent_monotonic = None
+        self.genconvit_fallback_stage = 0
+        self.best_size = None
+        self.last_layer_request_monotonic = None
+        # Cues from the old track never trigger on the new one.
+        self.cue_box = None
+        self.cue_face_count = None
+        self.cue_absent_since = None
+        self.pending_face_trigger = None
         self.room_monitor.service.deepfake_worker.register_track(
             self.room_id,
             self.identity,
@@ -1768,6 +2136,7 @@ class ParticipantPipeline:
                     getattr(frame_event.frame, "width", None),
                     getattr(frame_event.frame, "height", None),
                 )
+                size_changed = False
                 if all(isinstance(v, int) for v in size) and size != received_size:
                     # The resolution LiveKit delivers (before any downscale
                     # for analysis): on the first frame and on every change.
@@ -1778,6 +2147,10 @@ class ParticipantPipeline:
                         _log_size(received_size),
                     )
                     received_size = size
+                    size_changed = True
+                # A lower layer than this track has delivered: ask for HIGH
+                # again (rate-limited), not only at subscription time.
+                self.note_delivered_size(size, time.monotonic(), changed=size_changed)
                 stale_timestamp = (
                     self.last_media_timestamp_us is not None
                     and frame_event.timestamp_us <= self.last_media_timestamp_us
@@ -1850,7 +2223,6 @@ class ParticipantPipeline:
                             "risk": None,
                         }
                     else:
-                        face_due = self.face_recheck_due(now)
                         appearance_due = self.appearance_due(now)
                         frame_work_args = (
                             frame_event.frame,
@@ -1866,7 +2238,10 @@ class ParticipantPipeline:
                             deepfake_due,
                             face_tracker,
                             self.enrollment_aspect,
-                            face_due or appearance_due,
+                            # Always: references to the analysis frame (no
+                            # copy), so an identity cue can be checked on the
+                            # very frame that raised it.
+                            True,
                             self.risk_baseline(),
                         )
                         if (
@@ -1882,17 +2257,21 @@ class ParticipantPipeline:
                                     now,
                                 )
                             )
+                        self.note_identity_cues(
+                            now, result.get("face_count"), result.get("identity_cues"),
+                        )
+                        face_reason = self.face_recheck_reason(now)
                         if (
-                            face_due
+                            face_reason is not None
                             and result.get("valid")
                             and result.get("face_frame_bgr") is not None
                         ):
-                            self.last_face_check_monotonic = now
-                            self.room_monitor.spawn(
-                                self.recheck_face(
-                                    result["face_frame_bgr"],
-                                    result["face_landmarks"],
-                                )
+                            self.start_face_recheck(
+                                now,
+                                face_reason,
+                                result["face_frame_bgr"],
+                                result["face_landmarks"],
+                                (result.get("identity_cues") or {}).get("signature"),
                             )
                 except FrameProcessingBusy:
                     self.video_track_status = "processing_limited"
@@ -1937,6 +2316,8 @@ class ParticipantPipeline:
                     deepfake_frame = result.get("deepfake_frame_bgr")
                     deepfake_landmarks = result.get("deepfake_landmarks")
                     deepfake_quality = result.get("deepfake_quality") or {}
+                    if deepfake_quality and deepfake_frame is not None:
+                        deepfake_quality = self.genconvit_judge(deepfake_quality, now)
                     if (
                         result.get("valid")
                         and deepfake_frame is not None
@@ -1952,7 +2333,7 @@ class ParticipantPipeline:
                         and deepfake_frame is not None
                         and deepfake_landmarks is not None
                     ):
-                        self.room_monitor.service.deepfake_worker.submit_face_landmarks(
+                        submitted = self.room_monitor.service.deepfake_worker.submit_face_landmarks(
                             self.room_id,
                             self.identity,
                             track.sid,
@@ -1965,6 +2346,8 @@ class ParticipantPipeline:
                             },
                         )
                         self.genconvit_skips = 0
+                        if submitted is not False:
+                            self.note_genconvit_sent(now)
                     else:
                         self.room_monitor.service.deepfake_worker.record_invalid_observation(
                             self.room_id,
@@ -2137,7 +2520,9 @@ class RoomMonitor:
         await self.room.connect(
             settings.livekit_url,
             self.service.worker_token(self.room_id, self.identity),
-            options=rtc.RoomOptions(auto_subscribe=False),
+            # No dynacast and no adaptive stream (the SDK default, off) for the
+            # monitor: it never renders, so nothing may shrink its layer.
+            options=rtc.RoomOptions(auto_subscribe=False, dynacast=False),
         )
         self.connected = True
 
@@ -2286,6 +2671,8 @@ class RoomMonitor:
         self.requested_publications[participant.identity] = publication.sid
         self.active_track_sids[participant.identity] = track.sid
         self.pending_publications.pop(participant.identity, None)
+        # For HIGH layer re-requests when the delivered size drops.
+        pipeline.publication = publication
         await pipeline.start_track(track)
 
     async def _finish_track(self, identity, publication, status):
