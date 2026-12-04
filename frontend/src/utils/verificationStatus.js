@@ -20,7 +20,7 @@ export const BADGE_PILL = {
 // Colour thresholds for a single 0-1 score bar. They mirror the server's
 // default badge thresholds (DEEPSHIELD_BADGE_GREEN_MIN / _YELLOW_MIN); the
 // badge itself always comes from the server.
-export const SCORE_GREEN_MIN = 0.8;
+export const SCORE_GREEN_MIN = 0.65;
 export const SCORE_YELLOW_MIN = 0.5;
 
 // Dashboard signal order and names, as on the wire.

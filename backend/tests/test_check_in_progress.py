@@ -533,5 +533,6 @@ def test_inconclusive_never_masks_a_failure_and_a_failure_clears_it():
     main._record_liveness_outcome(session, False)
     _signals, overrides = fusion.evidence_inputs(session["trust_evidence"])
     assert overrides == {
-        "join_face_mismatch": False, "liveness_failed": True, "liveness_inconclusive": False,
+        "join_face_mismatch": False, "recheck_face_mismatch": False,
+        "liveness_failed": True, "liveness_inconclusive": False,
     }

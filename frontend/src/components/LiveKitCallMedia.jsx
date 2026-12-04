@@ -10,12 +10,29 @@ import {
   useRoomContext,
   useTracks,
 } from "@livekit/components-react";
-import { ConnectionState, Track } from "livekit-client";
+import { ConnectionState, Track, VideoPresets } from "livekit-client";
 import { callHeaders } from "../utils/callApi";
 import { callParticipants } from "../utils/livekitParticipants";
 import { trustBadge } from "../utils/verificationStatus";
 import { CameraIcon, CameraOffIcon, MicIcon, MicOffIcon } from "./icons";
 import { initials } from "../utils/callDisplay";
+
+// Camera publishing. The server's monitor analyses this video for the
+// deepfake and identity checks, so it needs a sharp face: capture 720p, send
+// the top layer at up to 2.5 Mbps, and under bandwidth pressure drop frame
+// rate before resolution. The monitor asks for the top simulcast layer;
+// other participants' tiles still get the small layers (adaptive stream).
+const ROOM_OPTIONS = {
+  adaptiveStream: true,
+  dynacast: true,
+  videoCaptureDefaults: { resolution: VideoPresets.h720.resolution },
+  publishDefaults: {
+    simulcast: true,
+    videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 },
+    videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
+    degradationPreference: "maintain-resolution",
+  },
+};
 
 // Columns x rows for n tiles: 1, 2 side by side, 2x2, then 3 and 4 across.
 function gridShape(count) {
@@ -279,7 +296,7 @@ export default function LiveKitCallMedia({
       video
       onError={onError}
       onMediaDeviceFailure={() => onError(new Error("Camera or microphone permission was denied."))}
-      options={{ adaptiveStream: true, dynacast: true }}
+      options={ROOM_OPTIONS}
     >
       <MediaRoom
         members={members}

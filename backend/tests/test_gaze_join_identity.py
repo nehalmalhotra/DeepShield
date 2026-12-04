@@ -453,19 +453,32 @@ def test_join_frames_must_match_the_gaze_steps(gaze_env):
     assert joined == {"ok": False, "detail": "join_face_differs_from_gaze_steps"}
 
 
-@pytest.mark.parametrize("person, detail", [
-    ("nobody", "no_face_detected"),
-    ("crowd", "multiple_faces_detected"),
+@pytest.mark.parametrize("people, detail", [
+    # Same rule as a gaze step: at least 80 % of the frames show one face.
+    (["A", "nobody", "nobody", "A", "A"], "no_face_detected"),
+    # A second face in any frame always fails.
+    (["A", "crowd", "A", "A", "A"], "multiple_faces_detected"),
 ])
-def test_join_frames_need_exactly_one_face_each(gaze_env, person, detail):
+def test_join_frames_follow_the_gaze_step_face_rules(gaze_env, people, detail):
     driver, _ = gaze_env
     phone = driver.enrolled_user()
     session_id = driver.challenge(phone)
     for index in range(3):
         driver.step(phone, session_id, index, "A")
 
-    joined = driver.join(phone, session_id, person=["A", person, "A", "A", "A"])
+    joined = driver.join(phone, session_id, person=people)
     assert joined == {"ok": False, "detail": detail}
+
+
+def test_one_faceless_join_frame_is_skipped_not_fatal(gaze_env):
+    driver, _ = gaze_env
+    phone = driver.enrolled_user()
+    session_id = driver.challenge(phone)
+    for index in range(3):
+        driver.step(phone, session_id, index, "A")
+
+    joined = driver.join(phone, session_id, person=["A", "nobody", "A", "A", "A"])
+    assert joined["ok"] is True
 
 
 @pytest.mark.parametrize("person, detail", [

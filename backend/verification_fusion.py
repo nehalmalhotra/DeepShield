@@ -19,10 +19,13 @@ Rules:
 
 Each signal is a consistency value in [0, 1] where 1 means "consistent with
 a genuine, enrolled participant":
-- face_match: 1 - face_distance / JOIN_FACE_MATCH_THRESHOLD, clamped to [0, 1]
+- face_match: face_match_score(face_distance, JOIN_FACE_MATCH_THRESHOLD), a
+  logistic curve that is ~1 for a clear match and 0 at the threshold
   (join distance, refreshed during the call by the LiveKit monitor).
-- behavioral: 1 - live behavioral deviation from the enrolled baseline.
-- genconvit: the GenConViT advisory consistency (shown as "deepfake").
+- behavioral: behavioral_score() of the live deviation from the baseline
+  (enrolled, adapted to the call's conditions in its first seconds).
+- genconvit: the GenConViT advisory consistency (shown as "deepfake"),
+  lifted by liveness_adjusted_genconvit() after a recent liveness pass.
 - liveness: mean of the last LIVENESS_HISTORY_N challenge outcomes
   (join gaze pass and in-call passes = 1, failures/timeouts = 0).
 - appearance: the appearance checks' combined score (appearance/,
@@ -79,7 +82,7 @@ BADGE_YELLOW_MIN = _read_float(
     0.0,
     1.0,
 )
-BADGE_GREEN_MIN = _read_float("DEEPSHIELD_BADGE_GREEN_MIN", 0.80, 0.0, 1.0)
+BADGE_GREEN_MIN = _read_float("DEEPSHIELD_BADGE_GREEN_MIN", 0.65, 0.0, 1.0)
 if BADGE_GREEN_MIN < BADGE_YELLOW_MIN:
     raise RuntimeError(
         "DEEPSHIELD_BADGE_GREEN_MIN must be >= DEEPSHIELD_BADGE_YELLOW_MIN"
@@ -98,6 +101,18 @@ FUSION_HYSTERESIS_MARGIN = _read_float(
 )
 FUSION_SMOOTHING_SECONDS = _read_float(
     "DEEPSHIELD_FUSION_SMOOTHING_SECONDS", 10.0, 0.0, 120.0
+)
+# A score-based verdict is kept through a data gap (too few fresh signals,
+# INSUFFICIENT_SIGNALS) for this long; only after it does the participant
+# go back to CHECKING. Missing data alone never turns VERIFIED into
+# UNVERIFIED; failed checks still apply at once.
+FUSION_VERDICT_HOLD_SECONDS = _read_float(
+    "DEEPSHIELD_FUSION_VERDICT_HOLD_SECONDS", 15.0, 0.0, 300.0
+)
+# Badge hysteresis on the green boundary: GREEN from BADGE_GREEN_MIN up, and
+# once GREEN it stays until the score falls below BADGE_GREEN_MIN minus this.
+BADGE_GREEN_HYSTERESIS = _read_float(
+    "DEEPSHIELD_BADGE_GREEN_HYSTERESIS", 0.03, 0.0, 0.2
 )
 if not (
     FUSION_VERIFIED_MIN_SCORE - FUSION_HYSTERESIS_MARGIN >= 0.0
@@ -194,6 +209,7 @@ def fuse_verification(
     *,
     baseline_unavailable_reason=None,
     join_face_mismatch=False,
+    recheck_face_mismatch=False,
     liveness_failed=False,
     liveness_inconclusive=False,
     weights=None,
@@ -206,9 +222,10 @@ def fuse_verification(
     ``signals`` maps a signal name to its consistency in [0, 1], or None when
     the signal is unavailable. ``baseline_unavailable_reason`` is one of
     BASELINE_UNAVAILABLE_REASONS when the participant has no usable
-    behavioral baseline. ``join_face_mismatch`` and ``liveness_failed`` are
-    hard overrides (UNVERIFIED, no score). ``score`` is None unless one was
-    computed.
+    behavioral baseline. ``join_face_mismatch``, ``recheck_face_mismatch``
+    (the latest in-call face re-check did not match the enrolled template)
+    and ``liveness_failed`` are hard overrides (UNVERIFIED, no score).
+    ``score`` is None unless one was computed.
     """
     weights = FUSION_WEIGHTS if weights is None else weights
     min_available_weight = (
@@ -258,7 +275,7 @@ def fuse_verification(
 
     if identity_status != "verified":
         return result(UNVERIFIED, REASON_IDENTITY_NOT_VERIFIED)
-    if join_face_mismatch:
+    if join_face_mismatch or recheck_face_mismatch:
         return result(UNVERIFIED, REASON_FACE_MISMATCH)
     if liveness_failed:
         return result(UNVERIFIED, REASON_LIVENESS_FAILED)
@@ -290,15 +307,22 @@ class ScoreStabilizer:
     a join face mismatch, a failed / timed-out / inconclusive liveness
     check, the open window and a missing baseline. Those also reset the
     state, so after one the score has to earn VERIFIED again from scratch.
-    INSUFFICIENT_SIGNALS (a short data gap) keeps the state; the EMA is
-    time-based, so a long gap makes the next raw score dominate anyway.
+    INSUFFICIENT_SIGNALS (a data gap, not a failure) keeps the last verdict
+    and smoothed score for up to hold_seconds (marked "held": True); only
+    after that does CHECKING pass through and the state reset.
 
     The returned result's "score" is the smoothed score (it drives the
     badge and the dashboard); "raw_score" is this computation's own.
     """
 
-    def __init__(self, margin=None, smoothing_seconds=None, verified_min_score=None):
+    def __init__(
+        self, margin=None, smoothing_seconds=None, verified_min_score=None,
+        hold_seconds=None,
+    ):
         self.margin = FUSION_HYSTERESIS_MARGIN if margin is None else margin
+        self.hold_seconds = (
+            FUSION_VERDICT_HOLD_SECONDS if hold_seconds is None else hold_seconds
+        )
         self.smoothing_seconds = (
             FUSION_SMOOTHING_SECONDS if smoothing_seconds is None else smoothing_seconds
         )
@@ -316,7 +340,28 @@ class ScoreStabilizer:
         """Return fused with status, reason and score stabilized. ``now`` is
         a monotonic time in seconds."""
         if fused.get("reason") not in SCORE_REASONS or fused.get("score") is None:
-            if fused.get("reason") != REASON_INSUFFICIENT_SIGNALS:
+            if fused.get("reason") == REASON_INSUFFICIENT_SIGNALS:
+                if (
+                    self.status is not None
+                    and self.last_at is not None
+                    and now - self.last_at <= self.hold_seconds
+                ):
+                    # Data gap: keep the last verdict and score.
+                    return {
+                        **fused,
+                        "status": self.status,
+                        "reason": (
+                            REASON_SCORE_PASSED
+                            if self.status == VERIFIED
+                            else REASON_SCORE_BELOW_THRESHOLD
+                        ),
+                        "score": self.smoothed,
+                        "raw_score": None,
+                        "held": True,
+                    }
+                if self.status is not None:
+                    self.reset()  # gap longer than the hold: re-earn it
+            else:
                 self.reset()
             return {**fused, "raw_score": fused.get("score")}
         raw = fused["score"]
@@ -354,16 +399,172 @@ def _unit_free_seconds(value):
     return number if math.isfinite(number) and number >= 0 else None
 
 
-def face_match_score(distance, threshold):
-    """1 - distance / threshold clamped to [0, 1]; None when unknown.
+# face_match score curve. The old 1 - d / threshold was far too harsh: a
+# genuine match at d = 0.30 (enrollment / gaze checks give 0.24-0.32 against
+# 0.60) scored 0.50, and the in-call median (~0.34) only 0.43. dlib distances
+# are not linear in confidence: genuine pairs cluster well below the
+# threshold, impostors close to or above it (closest impostor pair in
+# docs/metrics/face_threshold_calibration.md: 0.51). So the score is a
+# logistic in d, centred at FACE_SCORE_MIDPOINT x threshold with a width of
+# FACE_SCORE_WIDTH x threshold, rescaled to exactly 1 at d = 0 and 0 at the
+# threshold. With threshold 0.60: d 0.25 -> 0.99, 0.30 -> 0.97,
+# 0.35 -> 0.93, 0.40 -> 0.82, 0.45 -> 0.61, 0.51 -> 0.30, >= 0.60 -> 0.
+FACE_SCORE_MIDPOINT = _read_float("DEEPSHIELD_FACE_SCORE_MIDPOINT", 0.80, 0.1, 0.99)
+FACE_SCORE_WIDTH = _read_float("DEEPSHIELD_FACE_SCORE_WIDTH", 1.0 / 12.0, 0.01, 0.5)
 
-    A distance at or beyond the threshold (a mismatch) maps to 0.
-    """
+
+def face_match_score(distance, threshold):
+    """Face-match consistency in [0, 1] for a template distance; None when
+    unknown. 1 at distance 0, ~0.97 at half the threshold, 0 at or beyond
+    the threshold (a mismatch). See FACE_SCORE_MIDPOINT."""
     distance = _unit_free_seconds(distance)
     threshold = _unit_free_seconds(threshold)
     if distance is None or not threshold:
         return None
-    return min(1.0, max(0.0, 1.0 - distance / threshold))
+    if distance >= threshold:
+        return 0.0
+    midpoint = FACE_SCORE_MIDPOINT * threshold
+    width = FACE_SCORE_WIDTH * threshold
+
+    def logistic(value):
+        return 1.0 / (1.0 + math.exp((value - midpoint) / width))
+
+    top, bottom = logistic(0.0), logistic(threshold)
+    return min(1.0, max(0.0, (logistic(distance) - bottom) / (top - bottom)))
+
+
+# In-call face re-check. A median over recent samples protects a genuine
+# participant from one blurred frame, but it also kept face_match high for
+# ~20 s when a different person sat down. So the median is used only for
+# clearly genuine samples (below FACE_MEDIAN_MAX_DISTANCE); a sample at or
+# above FACE_MISMATCH_DISTANCE (or the match threshold, if lower) is taken
+# at once, clears the history and can never raise the score; one in between
+# is used on its own.
+FACE_MEDIAN_MAX_DISTANCE = _read_float(
+    "DEEPSHIELD_FACE_MEDIAN_MAX_DISTANCE", 0.45, 0.0, 2.0
+)
+FACE_MISMATCH_DISTANCE = _read_float(
+    "DEEPSHIELD_FACE_MISMATCH_DISTANCE", 0.55, 0.0, 2.0
+)
+if FACE_MISMATCH_DISTANCE < FACE_MEDIAN_MAX_DISTANCE:
+    raise RuntimeError(
+        "DEEPSHIELD_FACE_MISMATCH_DISTANCE must be >= "
+        "DEEPSHIELD_FACE_MEDIAN_MAX_DISTANCE"
+    )
+FACE_RECHECK_MEDIAN = "median"
+FACE_RECHECK_SINGLE = "single"
+FACE_RECHECK_MISMATCH = "mismatch"
+
+
+def next_face_distance(history, distance, threshold, current=None, samples=3):
+    """(new_history, distance_to_use, kind) after one measured re-check.
+
+    kind is FACE_RECHECK_MISMATCH (distance >= min(FACE_MISMATCH_DISTANCE,
+    threshold): history cleared, and the used distance is never lower than
+    ``current``, so a mismatch frame cannot raise the score),
+    FACE_RECHECK_SINGLE (between the two bounds: this sample alone, history
+    kept) or FACE_RECHECK_MEDIAN (below FACE_MEDIAN_MAX_DISTANCE: added to
+    the history, median of the last ``samples``). Pure.
+    """
+    history = list(history or ())
+    limit = FACE_MISMATCH_DISTANCE
+    threshold = _unit_free_seconds(threshold)
+    if threshold:
+        limit = min(limit, threshold)
+    if distance >= limit:
+        current = _unit_free_seconds(current)
+        used = distance if current is None else max(distance, current)
+        return [], used, FACE_RECHECK_MISMATCH
+    if distance >= FACE_MEDIAN_MAX_DISTANCE:
+        return history, distance, FACE_RECHECK_SINGLE
+    history = [*history, distance][-max(1, int(samples)):]
+    ordered = sorted(history)
+    middle = len(ordered) // 2
+    median = (
+        ordered[middle]
+        if len(ordered) % 2
+        else (ordered[middle - 1] + ordered[middle]) / 2.0
+    )
+    return history, median, FACE_RECHECK_MEDIAN
+
+
+# GenConViT reads compressed webcam video of real people as partly "fake"
+# (raw REAL share often 0.3-0.5). When the participant passed a liveness
+# check in the last GENCONVIT_LIVENESS_WINDOW_SECONDS and their face matches
+# the template (face_match >= GENCONVIT_FACE_MATCH_MIN), the advisory value
+# is pulled up: adjusted = raw + (1 - raw) * GENCONVIT_LIVENESS_BLEND *
+# liveness_confidence. Strong fake evidence still wins: a raw value below
+# GENCONVIT_STRONG_FAKE_RAW is never lifted above GENCONVIT_STRONG_FAKE_CAP.
+GENCONVIT_LIVENESS_BLEND = _read_float(
+    "DEEPSHIELD_GENCONVIT_LIVENESS_BLEND", 0.4, 0.0, 1.0
+)
+GENCONVIT_LIVENESS_WINDOW_SECONDS = _read_float(
+    "DEEPSHIELD_GENCONVIT_LIVENESS_WINDOW_SECONDS", 60.0, 0.0, 3600.0
+)
+GENCONVIT_FACE_MATCH_MIN = _read_float(
+    "DEEPSHIELD_GENCONVIT_FACE_MATCH_MIN", 0.8, 0.0, 1.0
+)
+GENCONVIT_STRONG_FAKE_RAW = 0.2
+GENCONVIT_STRONG_FAKE_CAP = 0.5
+
+
+def liveness_adjusted_genconvit(
+    raw, liveness_confidence, face_match, liveness_age_seconds
+):
+    """(adjusted, applied) for one GenConViT advisory value. Pure.
+
+    applied is False (adjusted == raw) unless the last liveness pass is at
+    most GENCONVIT_LIVENESS_WINDOW_SECONDS old, liveness_confidence is
+    known and face_match >= GENCONVIT_FACE_MATCH_MIN.
+    """
+    raw = _unit(raw)
+    if raw is None:
+        return None, False
+    confidence = _unit(liveness_confidence)
+    face = _unit(face_match)
+    age = _unit_free_seconds(liveness_age_seconds)
+    if (
+        confidence is None
+        or face is None
+        or face < GENCONVIT_FACE_MATCH_MIN
+        or age is None
+        or age > GENCONVIT_LIVENESS_WINDOW_SECONDS
+    ):
+        return raw, False
+    adjusted = raw + (1.0 - raw) * GENCONVIT_LIVENESS_BLEND * confidence
+    if raw < GENCONVIT_STRONG_FAKE_RAW:
+        adjusted = min(adjusted, GENCONVIT_STRONG_FAKE_CAP)
+    return max(raw, min(1.0, adjusted)), True
+
+
+# Behavioral deviation -> consistency. The old 1 - deviation put a genuine
+# participant at 0.4-0.6, because enrollment (close, bright, frontal) and a
+# call (other light, distance, compression) never match exactly. Piecewise
+# linear through these (deviation, score) points: typical genuine deviation
+# (0.3-0.6, what real users showed before) scores 0.9-0.75, the
+# elevated-risk threshold (0.65) ~0.68, 0.8 0.45, a full deviation 0.15. An
+# "elevated_risk" assessment (two or more features clearly off) is capped at
+# BEHAVIORAL_ELEVATED_MAX_SCORE.
+BEHAVIORAL_SCORE_CURVE = (
+    (0.0, 1.0), (0.3, 0.9), (0.6, 0.75), (0.8, 0.45), (1.0, 0.15),
+)
+BEHAVIORAL_ELEVATED_MAX_SCORE = 0.5
+
+
+def behavioral_score(deviation, status=None):
+    """Consistency in [0, 1] for a behavioral deviation in [0, 1]; None when
+    the deviation is unusable. Pure."""
+    deviation = _unit(deviation)
+    if deviation is None:
+        return None
+    score = BEHAVIORAL_SCORE_CURVE[-1][1]
+    for (x0, y0), (x1, y1) in zip(BEHAVIORAL_SCORE_CURVE, BEHAVIORAL_SCORE_CURVE[1:]):
+        if deviation <= x1:
+            score = y0 + (y1 - y0) * (deviation - x0) / (x1 - x0)
+            break
+    if status == "elevated_risk":
+        score = min(score, BEHAVIORAL_ELEVATED_MAX_SCORE)
+    return score
 
 
 def liveness_score(outcomes, history=None):
@@ -400,6 +601,7 @@ def evidence_inputs(evidence):
         },
         {
             "join_face_mismatch": evidence.get("join_face_mismatch") is True,
+            "recheck_face_mismatch": evidence.get("face_recheck_mismatch") is True,
             "liveness_failed": latest == 0.0,
             "liveness_inconclusive": (
                 latest != 0.0 and evidence.get("liveness_inconclusive") is True
@@ -408,16 +610,20 @@ def evidence_inputs(evidence):
     )
 
 
-def badge_for(fused, green_min=None):
+def badge_for(fused, green_min=None, previous=None, green_margin=None):
     """GREEN / YELLOW / RED / GREY for a fused result. Pure.
 
     CHECKING -> GREY; UNVERIFIED because the last liveness check was
     inconclusive -> YELLOW; any other UNVERIFIED (identity gate, hard
     overrides, no usable baseline, score below BADGE_YELLOW_MIN) -> RED;
-    VERIFIED -> GREEN at or above BADGE_GREEN_MIN, else YELLOW.
+    VERIFIED -> GREEN at or above BADGE_GREEN_MIN, else YELLOW. With the
+    previous badge GREEN it stays GREEN down to BADGE_GREEN_MIN minus
+    BADGE_GREEN_HYSTERESIS, so a score at the boundary does not flicker.
     """
     fused = fused or {}
     green_min = BADGE_GREEN_MIN if green_min is None else green_min
+    if previous == GREEN:
+        green_min -= BADGE_GREEN_HYSTERESIS if green_margin is None else green_margin
     if fused.get("status") == UNVERIFIED:
         if fused.get("reason") == REASON_LIVENESS_INCONCLUSIVE:
             return YELLOW

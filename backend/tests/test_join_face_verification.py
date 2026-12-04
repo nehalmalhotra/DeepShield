@@ -559,3 +559,102 @@ def test_concurrent_join_requests_can_claim_gaze_session_only_once(join_setup, m
     assert sum(result.get("ok") is True for result in results) == 1
     assert sum(result.get("detail") == "gaze_check_failed" for result in results) == 1
     assert len(main.CALL_TOKENS) == 1
+
+
+# ── join frames: same face-count rules as a gaze step, every exit logged ──
+
+def _stub_face_counts(monkeypatch, counts):
+    """MediaPipe sees counts[i] faces in frame i (frames are "frame-<i>")."""
+    from cv_engine import Point
+
+    points = [Point(0.3, 0.3, 0.0), Point(0.7, 0.7, 0.0)]
+    points += [Point(0.5, 0.5, 0.0)] * 476
+    frames = iter(range(len(counts)))
+
+    def detect(_frame):
+        count = counts[next(frames)]
+        return (points if count else None), count
+
+    monkeypatch.setattr(main.cv_engine, "extract_landmarks_with_face_count", detect)
+    monkeypatch.setattr(main.ml_signals, "compute_encoding_at", lambda *_a: [0.0] * 128)
+
+
+def _join_logs(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("JOIN_VERIFY")]
+
+
+def test_one_faceless_join_frame_out_of_five_no_longer_fails_the_join(
+    join_setup, monkeypatch, caplog,
+):
+    # Regression: every gaze step passed (a step tolerates face-less frames),
+    # then ONE blink / motion-blur frame among the 5 join frames failed the
+    # join with no_face_detected, and no JOIN_VERIFY line was written.
+    client, users = join_setup
+    phone = "+917000000101"
+    users.insert_one(_enrolled_user(phone))
+    gaze_id = _passed_gaze_session(phone)
+    _stub_face_counts(monkeypatch, [1, 1, 0, 1, 1])
+
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        body = _request_join(client, phone, gaze_id, [f"frame-{i}" for i in range(5)]).json()
+
+    assert body["ok"] is True and body["call_token"] in main.CALL_TOKENS
+    (line,) = _join_logs(caplog)
+    assert "result=PASS detail=ok" in line
+    assert "frames=5 faces=1,1,0,1,1 single_face_frames=4" in line
+
+
+@pytest.mark.parametrize("counts, detail", [
+    ([1, 0, 0, 1, 1], "no_face_detected"),        # below the gaze step's 80 %
+    ([0, 0, 0, 0, 0], "no_face_detected"),
+    ([1, 1, 2, 1, 1], "multiple_faces_detected"),  # any second face still fails
+])
+def test_join_face_rules_still_refuse_and_are_logged(
+    join_setup, monkeypatch, caplog, counts, detail,
+):
+    client, users = join_setup
+    phone = "+917000000102"
+    users.insert_one(_enrolled_user(phone))
+    gaze_id = _passed_gaze_session(phone)
+    _stub_face_counts(monkeypatch, counts)
+
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        body = _request_join(client, phone, gaze_id, [f"frame-{i}" for i in range(5)]).json()
+
+    assert body == {"ok": False, "detail": detail}
+    assert not main.CALL_TOKENS
+    (line,) = _join_logs(caplog)
+    assert f"result=FAIL detail={detail}" in line
+    assert f"faces={','.join(map(str, counts))}" in line
+
+
+def test_a_join_mismatch_is_still_refused_at_the_same_threshold(join_setup, monkeypatch, caplog):
+    client, users = join_setup
+    phone = "+917000000103"
+    users.insert_one(_enrolled_user(phone))
+    gaze_id = _passed_gaze_session(phone)
+    _stub_face_counts(monkeypatch, [1, 1, 0, 1, 1])
+    far = [0.0] * 127 + [0.61]   # just past the 0.60 threshold
+    monkeypatch.setattr(main.ml_signals, "compute_encoding_at", lambda *_a: far)
+
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        body = _request_join(client, phone, gaze_id, [f"frame-{i}" for i in range(5)]).json()
+
+    assert body == {"ok": False, "detail": "face_mismatch"}
+    (line,) = _join_logs(caplog)
+    assert "detail=face_mismatch join_distance=0.6100" in line and "threshold=0.60" in line
+
+
+def test_every_early_join_refusal_is_logged(join_setup, monkeypatch, caplog):
+    client, users = join_setup
+    phone = "+917000000104"
+    users.insert_one(_enrolled_user(phone))
+    gaze_id = _passed_gaze_session(phone)
+    monkeypatch.setattr(main, "_decode_frame", lambda _data: None)
+
+    with caplog.at_level("INFO", logger="deepshield.gaze"):
+        body = _request_join(client, phone, gaze_id, ["bad"]).json()
+
+    assert body == {"ok": False, "detail": "invalid_frame"}
+    (line,) = _join_logs(caplog)
+    assert "result=FAIL detail=invalid_frame" in line

@@ -394,8 +394,12 @@ all are configurable defaults, not calibrated values.
 Every `monitoring_update` (and every entry of `monitoring_snapshot`) carries
 the participant's Trust Dashboard entry. Updates go to **every member of the
 room**, so each participant sees every participant's scores. It is recomputed
-at most once per second per participant (a badge change is sent at once), and
-an update identical to the last one is not re-broadcast.
+at most every 2 seconds per participant and the monitor pushes a participant's
+update at most every 2 seconds; an update identical to the last one is not
+re-broadcast. Displayed scores (`overall` and each signal's `score`) are an
+exponential moving average (alpha 0.3) over updates; the badge comes from the
+fused result, with hysteresis on the green boundary (green from the green
+minimum, kept down to 0.03 below it).
 
 ```json
 {
@@ -418,7 +422,7 @@ an update identical to the last one is not re-broadcast.
 | Field | Type | Notes |
 |---|---|---|
 | `overall` | number \| null | Weighted mean of the available signals, 2 decimals. `null` while `grey` or under a hard override. |
-| `badge` | string | `"green"` (≥ 0.80), `"yellow"` (≥ 0.50), also when `unverified` because the last liveness check was inconclusive, `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
+| `badge` | string | `"green"` (≥ 0.65), `"yellow"` (≥ 0.50), also when `unverified` because the last liveness check was inconclusive, `"red"` (below, or identity / join face / latest liveness challenge failed, or no usable baseline), `"grey"` (window open or too few signals). |
 | `label` | string | `"Verified"`, `"Uncertain"`, `"High risk"`, `"Checking"`. |
 | `reason` | string | The same code as `verification_result.reason`. |
 | `signals.<name>.score` | number \| null | Consistency in [0, 1], 2 decimals; `null` when unavailable. |
@@ -748,7 +752,7 @@ Non-error failures that return **200** with `ok: false`:
 |---|---|---|
 | `/call/join-verify` | `gaze_check_failed` | `gaze_session_id` missing, unknown, expired, incomplete, or containing a failed dot |
 | `/call/join-verify` | `face_mismatch` / `face_inconsistent_across_steps` / `gaze_identity_unverified` | The gaze session was ended by its background face check for this reason |
-| `/call/join-verify` | `no_face_detected` / `multiple_faces_detected` | A join frame did not show exactly one face (MediaPipe, every join frame) |
+| `/call/join-verify` | `no_face_detected` / `multiple_faces_detected` | Same rule as a gaze step: under 80% of the join frames show exactly one face, or any join frame shows several faces (MediaPipe, every join frame) |
 | `/call/join-verify` | `No face landmarks detected` | A frame was supplied and no face was found in it |
 | `/call/join-verify` | `gaze_identity_unverified` / `gaze_steps_different_faces` / `join_face_differs_from_gaze_steps` / `face_mismatch` | In every mode: a gaze step has no face evidence, two steps are different faces, the join frames differ from the steps, or a step or join frame is not the enrolled face |
 | `/enroll/gaze-verify` | `invalid_session` / `invalid_index` / `not_revealed` / `No frames received` | — |
@@ -768,7 +772,7 @@ Non-error failures that return **200** with `ok: false`:
 - Gaze check known limits: (1) head pose is not compensated beyond rejecting a face turned past `GAZE_MAX_ABS_YAW`; the measure is the iris position within the eye, so a head turned partly toward the dot reduces the measured movement. (2) Vertical gaze is not judged by default (`GAZE_VERTICAL_MODE=off`): every target is judged on horizontal movement and straight up/down targets are not shown, because live vertical readings were not consistent. `shadow` (development only) shows all 8 directions, judges x only and passes straight up/down unjudged; `on` judges both axes. The vertical measure (iris offset from the eye-corner line) is logged in every mode; `backend/scripts/analyze_gaze_vertical.py` reports from those logs whether it can be turned on. (3) Eye movement starting less than `GAZE_MIN_REACTION_MS` (120) or more than `GAZE_MAX_REACTION_MS` (1000) after the target appeared fails the attempt; timed captures only.
 - `POST /call/join-verify` requires a gaze session that has passed **every** dot, created via `/enroll/gaze-challenge` and verified via `/enroll/gaze-reveal` + `/enroll/gaze-verify` within `SESSION_TIMEOUT_SECONDS` (600 s).
 - Gaze attempts: each dot index allows 2 attempts (one reveal, then at most one verify). After that, or after a face check fails on a join gaze session, the session is dead and the client must request a new challenge with new random targets. Every reveal and verify is logged as a `GAZE_REVEAL` / `GAZE_ATTEMPT` line on the `deepshield.gaze` logger.
-- Join gaze sessions (not linked to an enrollment session) bind every step to the enrolled face, in every mode: `LIVENESS_TEST_MODE` relaxes only action-prompt thresholds. Per step, MediaPipe counts faces on every frame: any frame with several faces fails the attempt, and at least 80% of frames must show exactly one face (frames with no face are tolerated below that). dlib then encodes 3 evenly spaced single-face frames, plus both frames around every face-box jump between consecutive single-face frames (centre shift over 25% of the earlier box width, or area change over 40%), at MediaPipe's face box (no dlib detector, `num_jitters=1`, image downscaled so the face is 150 px wide). This runs in a background worker while the next dot is shown; any sample beyond `JOIN_FACE_MATCH_THRESHOLD` of the enrolled encoding, or a step mean beyond the threshold of another step, kills the session. `/call/join-verify` waits for every pending check before claiming the session, re-checks the steps, requires every join frame to show exactly one face, and encodes 3 evenly spaced join frames (plus jump neighbours) that must each match the enrolled face, with their mean matching every step.
+- Join gaze sessions (not linked to an enrollment session) bind every step to the enrolled face, in every mode: `LIVENESS_TEST_MODE` relaxes only action-prompt thresholds. Per step, MediaPipe counts faces on every frame: any frame with several faces fails the attempt, and at least 80% of frames must show exactly one face (frames with no face are tolerated below that). dlib then encodes 3 evenly spaced single-face frames, plus both frames around every face-box jump between consecutive single-face frames (centre shift over 25% of the earlier box width, or area change over 40%), at MediaPipe's face box (no dlib detector, `num_jitters=1`, image downscaled so the face is 150 px wide). This runs in a background worker while the next dot is shown; any sample beyond `JOIN_FACE_MATCH_THRESHOLD` of the enrolled encoding, or a step mean beyond the threshold of another step, kills the session. `/call/join-verify` waits for every pending check before claiming the session, re-checks the steps, applies the gaze step's face rules to the join frames (no frame with several faces, at least 80% with exactly one face), and encodes 3 evenly spaced join frames (plus jump neighbours) that must each match the enrolled face, with their mean matching every step.
 - Enrollment camera processing starts only after `POST /enroll/consent`; the server also checks consent before processing linked gaze and action frames. Failed or incomplete action attempts are isolated in `provisional_verification_evidence`, expire via the MongoDB TTL index, and contain no frames, encodings, landmarks, or feature vectors.
 - `GET /enroll/provisional-evidence` derives the participant from the JWT and only returns that participant's unexpired sanitized metadata. The shared dashboard does not receive these records.
 - Join verification requires at least two dots; a successfully used gaze session cannot be reused.

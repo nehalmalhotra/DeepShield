@@ -137,10 +137,16 @@ def test_every_pipeline_verification_is_logged(tmp_path, monkeypatch):
     assert len(rows) == 2
     assert rows[0]["member_id"] == "member-a"
     assert rows[0]["status"] == "verified"
-    # face 0.8 (w .30), behavioral 0.8 (w .35), liveness 1.0 (w .20); no GenConViT.
-    expected = (0.30 * 0.8 + 0.35 * 0.8 + 0.20 * 1.0) / 0.85
+    # face (w .30), behavioral (deviation 0.2, w .35), liveness 1.0 (w .20);
+    # no GenConViT.
+    behavioral = fusion.behavioral_score(0.2, "low_risk")
+    expected = (
+        0.30 * fusion.face_match_score(0.12, 0.6) + 0.35 * behavioral + 0.20 * 1.0
+    ) / 0.85
     assert float(rows[0]["fused_score"]) == pytest.approx(expected)
-    assert float(rows[0]["behavioral_contribution"]) == pytest.approx(0.35 * 0.8 / 0.85)
+    assert float(rows[0]["behavioral_contribution"]) == pytest.approx(
+        0.35 * behavioral / 0.85, abs=1e-5  # the CSV keeps 6 decimals
+    )
     assert rows[0]["genconvit_value"] == ""
     assert rows[0]["badge"] == "green"
     assert rows[0]["baseline_status"] == "established"

@@ -46,7 +46,7 @@ def _uniform(value):
 def test_default_weights_and_thresholds():
     assert fusion.FUSION_WEIGHTS == pytest.approx(WEIGHTS)
     assert sum(fusion.FUSION_WEIGHTS.values()) == pytest.approx(1.0)
-    assert fusion.BADGE_GREEN_MIN == pytest.approx(0.80)
+    assert fusion.BADGE_GREEN_MIN == pytest.approx(0.65)
     assert fusion.BADGE_YELLOW_MIN == pytest.approx(0.50)
     # The badge's yellow bound and the verified threshold are one value.
     assert fusion.FUSION_VERIFIED_MIN_SCORE == fusion.BADGE_YELLOW_MIN
@@ -64,8 +64,8 @@ def test_default_weights_and_thresholds():
 
 @pytest.mark.parametrize("score, badge, status", [
     (1.0, "green", "verified"),
-    (0.80, "green", "verified"),
-    (0.79, "yellow", "verified"),
+    (0.65, "green", "verified"),
+    (0.64, "yellow", "verified"),
     (0.50, "yellow", "verified"),
     (0.49, "red", "unverified"),
     (0.0, "red", "unverified"),
@@ -156,8 +156,12 @@ def test_a_missing_signal_is_never_treated_as_zero():
 
 @pytest.mark.parametrize("distance, expected", [
     (0.0, 1.0),
-    (0.3, 0.5),
-    (0.45, 0.25),
+    (0.24, 0.991),
+    (0.3, 0.971),
+    (0.35, 0.925),
+    (0.4, 0.817),
+    (0.45, 0.614),
+    (0.51, 0.296),
     (0.6, 0.0),
     (0.9, 0.0),
     (None, None),
@@ -166,7 +170,18 @@ def test_a_missing_signal_is_never_treated_as_zero():
 ])
 def test_face_match_score_mapping(distance, expected):
     score = fusion.face_match_score(distance, 0.6)
-    assert score == (None if expected is None else pytest.approx(expected))
+    assert score == (None if expected is None else pytest.approx(expected, abs=1e-3))
+
+
+def test_face_match_score_is_high_for_genuine_and_low_near_the_threshold():
+    # Enrollment / gaze distances of real users (0.24-0.32) score 0.95+;
+    # the closest impostor pair in calibration (0.51) stays below 0.3.
+    for genuine in (0.24, 0.28, 0.32):
+        assert fusion.face_match_score(genuine, 0.6) >= 0.95
+    assert fusion.face_match_score(0.511, 0.6) < 0.3
+    scores = [fusion.face_match_score(d / 100, 0.6) for d in range(0, 61)]
+    assert scores == sorted(scores, reverse=True)  # monotonic
+    assert scores[-1] == 0.0
 
 
 def test_face_match_score_needs_a_threshold():
@@ -195,14 +210,18 @@ def test_evidence_inputs_without_evidence_are_unavailable():
     signals, overrides = fusion.evidence_inputs(None)
     assert signals == {"face_match": None, "liveness": None}
     assert overrides == {
-        "join_face_mismatch": False, "liveness_failed": False, "liveness_inconclusive": False,
+        "join_face_mismatch": False, "recheck_face_mismatch": False,
+        "liveness_failed": False, "liveness_inconclusive": False,
     }
 
 
 def test_join_evidence_from_the_session():
     evidence = main._new_trust_evidence(0.24, gaze_passed=True)
     signals, overrides = fusion.evidence_inputs(evidence)
-    assert signals["face_match"] == pytest.approx(1 - 0.24 / main.JOIN_FACE_MATCH_THRESHOLD)
+    assert signals["face_match"] == pytest.approx(
+        fusion.face_match_score(0.24, main.JOIN_FACE_MATCH_THRESHOLD)
+    )
+    assert signals["face_match"] > 0.95
     assert signals["liveness"] == 1.0
     assert overrides["join_face_mismatch"] is False
 
@@ -364,12 +383,13 @@ def test_dashboard_is_throttled_and_unchanged_updates_are_not_rebroadcast(monkey
         await service.publish(pipeline.summary())
 
         # Within the interval a value change waits...
-        member["trust_evidence"]["face_distance"] = 0.18  # still green
+        member["trust_evidence"]["face_distance"] = 0.40  # still green
         assert pipeline.summary()["trust_dashboard"] is first
         # ...after it, the new value is sent with a new updated_at.
         pipeline.last_dashboard_monotonic -= monitoring.TRUST_DASHBOARD_MIN_INTERVAL_SECONDS
         second = pipeline.summary()["trust_dashboard"]
-        assert second["signals"]["face_match"]["score"] == 0.7
+        # Displayed scores are an EMA (alpha 0.3): 1.0 -> 0.82 shows 0.95.
+        assert second["signals"]["face_match"]["score"] == 0.95
         assert second["updated_at"] >= first["updated_at"]
 
         # A badge change is not held back by the interval.
@@ -440,10 +460,74 @@ def test_face_recheck_refreshes_the_face_distance(monkeypatch):
 
     fused = asyncio.run(run())
     assert calls == [(10, 50, 50, 10)]
-    assert member["trust_evidence"]["face_distance"] == pytest.approx(0.42)
+    # Median of the join distance (seed) and the first in-call sample.
+    assert member["trust_evidence"]["face_distance"] == pytest.approx(0.26)
     assert member["trust_evidence"]["face_source"] == "recheck"
-    assert fused["signals"]["face_match"]["value"] == pytest.approx(1 - 0.42 / 0.6)
+    assert fused["signals"]["face_match"]["value"] == pytest.approx(
+        fusion.face_match_score(0.26, 0.6)
+    )
     assert monitoring._face_recheck_in_flight is False
+
+
+def test_face_recheck_median_only_for_good_samples_and_mismatch_wins(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    member = rooms.get_room(room_id)["members"]["member-a"]
+    member["trust_evidence"] = _evidence(distance=0.28)
+    samples = iter([0.30, 0.58, 0.32, 0.55, 0.57])
+    monkeypatch.setattr(
+        monitoring, "FACE_ENCODER", lambda *_a: [0.0] * 127 + [next(samples)]
+    )
+    monkeypatch.setattr(monitoring.cv_engine, "is_identity_frontal", lambda _l: True)
+    monkeypatch.setattr(monitoring.cv_engine, "face_box", lambda *_a: (10, 50, 50, 10))
+    service = monitoring.LiveKitMonitoringService()
+    seen = []
+
+    async def run():
+        pipeline = _fresh_pipeline(_room_monitor_in_loop(service, room_id), "member-a")
+        pipeline.enrolled_encoding = [0.0] * 128
+        frame = monitoring.np.zeros((60, 60, 3), dtype=monitoring.np.uint8)
+        for _ in range(5):
+            await pipeline.recheck_face(frame, [object()])
+            seen.append(round(member["trust_evidence"]["face_distance"], 2))
+        await service.close()
+
+    asyncio.run(run())
+    # [0.28, 0.30] -> 0.29 (median of good samples); 0.58 >= 0.55 is a
+    # mismatch: taken at once, history cleared; a good 0.32 starts a new
+    # median; 0.55 and 0.57 are mismatches again, each taken at once.
+    assert seen == [0.29, 0.58, 0.32, 0.55, 0.57]
+
+
+def test_a_skipped_face_sample_is_retried_soon(monkeypatch):
+    room_id = _room_with_members(("member-a", "Alice"))
+    rooms.get_room(room_id)["members"]["member-a"]["trust_evidence"] = _evidence()
+    monkeypatch.setattr(monitoring.cv_engine, "is_identity_frontal", lambda _l: False)
+    service = monitoring.LiveKitMonitoringService()
+
+    async def run():
+        pipeline = _fresh_pipeline(_room_monitor_in_loop(service, room_id), "member-a")
+        pipeline.enrolled_encoding = [0.0] * 128
+        now = monitoring.time.monotonic()
+        pipeline.last_face_check_monotonic = now
+        frame = monitoring.np.zeros((60, 60, 3), dtype=monitoring.np.uint8)
+        await pipeline.recheck_face(frame, [object()])
+        due = pipeline.face_recheck_due(now + monitoring.FACE_RECHECK_RETRY_SECONDS + 0.5)
+        await service.close()
+        return due
+
+    assert asyncio.run(run()) is True
+
+
+@pytest.mark.parametrize("user, label", [
+    ({"face_encoding_provenance": {"version": 1, "encoder": "dlib_resnet_128d",
+                                   "box_source": "mediapipe_face_mesh"}}, "mediapipe_box"),
+    ({"face_encoding_provenance": {"version": 1, "encoder": "dlib_resnet_128d",
+                                   "box_source": "hog"}}, "hog"),
+    ({}, "unmarked"),
+    (None, "unmarked"),
+])
+def test_template_label(user, label):
+    assert monitoring._template_label(user) == label
 
 
 def test_face_recheck_skips_unusable_frames_and_keeps_the_previous_value(monkeypatch):
@@ -586,13 +670,16 @@ def _recheck_logs(monkeypatch, caplog, frontal):
 def test_every_in_call_face_sample_is_logged_with_its_distance(monkeypatch, caplog):
     (line,) = _recheck_logs(monkeypatch, caplog, frontal=True)
     assert "participant=member-a status=measured distance=0.4200 threshold=0.60" in line
-    assert "face_match_score=0.30" in line                 # 1 - 0.42 / 0.6, the dashboard's %
+    assert "face_match_score=0.75" in line                 # this sample's score
+    assert "median_distance=0.2600 median_score=0.99 samples=2" in line  # join 0.1 + 0.42
+    assert "encoder=dlib_resnet_128d@mediapipe_box template=unmarked faces=1" in line
     assert "frame=64x48 face_box=40x40 yaw=0.031 pitch=0.142" in line
 
 
 def test_an_unusable_in_call_face_sample_is_logged_too(monkeypatch, caplog):
     (line,) = _recheck_logs(monkeypatch, caplog, frontal=False)
     assert "status=not_frontal distance=N/A" in line and "face_match_score=N/A" in line
+    assert "median_distance=N/A" in line and "samples=0" in line
     assert "frame=64x48 face_box=N/A" in line
 
 

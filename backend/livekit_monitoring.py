@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import os
+import statistics
 import time
 
 import cv2
@@ -15,12 +16,17 @@ from livekit import rtc
 
 import appearance
 import cv_engine
+import livekit_media
 import ml_signals
 import rooms
 import sessions
 import verification_fusion
 import verification_log
-from api.face_utils import FaceEncodingError, validate_face_encoding
+from api.face_utils import (
+    FACE_TEMPLATE_PROVENANCE,
+    FaceEncodingError,
+    validate_face_encoding,
+)
 from config import settings
 from database.mongo import PyMongoError, users_collection
 from deepfake.worker import DeepfakeInferenceWorker
@@ -39,8 +45,25 @@ from validators.behavioralRisk import (
     LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
     assess_live_behaviour,
 )
+from validators.liveBaselineAdaptation import (
+    ADAPTED as BASELINE_ADAPTED,
+    LiveBaselineAdapter,
+    condition_tolerance,
+)
 
-logger = logging.getLogger("deepshield.livekit_monitoring")
+# uvicorn's default config gives application loggers no handler, so INFO
+# lines (TRACK_RESOLUTION, FACE_RECHECK, GENCONVIT_*, BEHAVIORAL_SCORE) were
+# silently dropped. Give these loggers the same stderr handler as the gaze
+# and enrollment loggers.
+logger = sessions.stderr_logger("deepshield.livekit_monitoring")
+sessions.stderr_logger("deepshield.livekit_media")
+sessions.stderr_logger("deepfake.worker")
+# Frames rejected for these reasons carry no behaviour at all (nothing to
+# compare): they are not fed to the live accumulator, so they neither count
+# as invalid frames nor clear the rolling window, and never add deviation.
+BEHAVIOR_NEUTRAL_REJECTIONS = frozenset({
+    "poor_lighting", "face_not_found", "multiple_faces",
+})
 
 MAX_MONITORED_PARTICIPANTS_PER_ROOM = 8
 ANALYSIS_INTERVAL_SECONDS = 0.2
@@ -78,9 +101,24 @@ def _recheck_seconds():
 # In-call face re-check: every this many seconds per participant, one
 # quality-approved frontal frame the monitor already decoded is encoded by
 # the existing dlib worker process and compared with the enrolled template;
-# the latest distance replaces the join distance. 0 disables it (the join
-# distance is then kept for the whole call). Default, not a calibrated value.
+# the median of the last FACE_RECHECK_MEDIAN_SAMPLES measured distances
+# replaces the join distance. 0 disables it (the join distance is then kept
+# for the whole call). Default, not a calibrated value.
 FACE_RECHECK_SECONDS = _recheck_seconds()
+# The in-call face distance is the median of this many most recent measured
+# samples below verification_fusion.FACE_MEDIAN_MAX_DISTANCE (the join
+# distance seeds the window), so one blurred frame of the genuine user does
+# not move the score. A sample at or above FACE_MISMATCH_DISTANCE (a
+# different person) is used at once, clears the history and bypasses every
+# hold (verification_fusion.next_face_distance). Frames that cannot be
+# measured (no face, several faces, not frontal, encoding failed) are never
+# added.
+FACE_RECHECK_MEDIAN_SAMPLES = max(
+    1, int(os.getenv("DEEPSHIELD_FACE_RECHECK_MEDIAN_SAMPLES", "3") or 3)
+)
+# A sample skipped for pose or box (no encoder run) is retried after this
+# many seconds instead of waiting a whole FACE_RECHECK_SECONDS interval.
+FACE_RECHECK_RETRY_SECONDS = 2.0
 # Appearance checks (appearance/): only while one is enabled (a registered
 # check with a weight above 0), one decoded single-face frame every this many
 # seconds is added to a short buffer and the checks are scored on it.
@@ -90,10 +128,51 @@ APPEARANCE_LIVE_FRAMES = 5
 # the whole server: the encoder process is shared with join verification
 # and enrollment, so a busy encoder skips the re-check instead of queueing.
 FACE_ENCODER = ml_signals.compute_encoding_at
+# What FACE_ENCODER computes, for logs: the same dlib ResNet encoding at the
+# same MediaPipe Face Mesh box as enrollment and join (FACE_TEMPLATE_PROVENANCE).
+FACE_ENCODER_LABEL = "dlib_resnet_128d@mediapipe_box"
 _face_recheck_in_flight = False
 # The Trust Dashboard entry is recomputed at most this often per participant
-# (a badge change is sent at once), and broadcast only when it changed.
-TRUST_DASHBOARD_MIN_INTERVAL_SECONDS = 1.0
+# and broadcast only when it changed; a participant's summary is pushed to
+# the room at most every SUMMARY_PUBLISH_INTERVAL_SECONDS from the frame loop.
+TRUST_DASHBOARD_MIN_INTERVAL_SECONDS = 2.0
+SUMMARY_PUBLISH_INTERVAL_SECONDS = 2.0
+# Displayed per-signal scores are an exponential moving average over
+# dashboard updates with this weight on the newest value.
+DASHBOARD_SCORE_EMA_ALPHA = 0.3
+# A behavioural or GenConViT value that is missing (no fresh data, not a
+# failure) keeps its last good value this long before it counts as absent.
+SIGNAL_HOLD_SECONDS = 30.0
+# BEHAVIORAL_SCORE / GENCONVIT_SCORE lines: at most one per this many seconds
+# per participant (a GenConViT line also whenever the liveness blend turns
+# on or off).
+SCORE_LOG_INTERVAL_SECONDS = 5.0
+
+
+def _env_float(name, default, low, high):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number") from exc
+    if not (math.isfinite(value) and low <= value <= high):
+        raise RuntimeError(f"{name} must be between {low} and {high}")
+    return value
+
+
+# GenConViT input gate. A sampled frame is sent only when the face crop is
+# at least GENCONVIT_MIN_FACE_PX on its short side (at the resolution LiveKit
+# delivered) and its sharpness (variance of the Laplacian at
+# GENCONVIT_SHARPNESS_WIDTH px wide) is at least GENCONVIT_MIN_SHARPNESS.
+# Blurry, heavily compressed or tiny faces read as "fake" to the model; a
+# skipped frame is retried on the next analysed frame. Defaults are
+# conservative starting points: compare the logged sharpness of both laptops
+# (GENCONVIT_SCORE / GENCONVIT_SKIP lines) and tune.
+GENCONVIT_MIN_FACE_PX = int(_env_float("DEEPSHIELD_GENCONVIT_MIN_FACE_PX", 80, 16, 1024))
+GENCONVIT_MIN_SHARPNESS = _env_float("DEEPSHIELD_GENCONVIT_MIN_SHARPNESS", 20.0, 0.0, 10000.0)
+GENCONVIT_SHARPNESS_WIDTH = 128
 
 DEVIATION_ID_MISMATCH = verification_fusion.REASON_ID_MISMATCH
 DEVIATION_NO_BASELINE = verification_fusion.REASON_NO_BASELINE
@@ -590,6 +669,24 @@ def _windowed_quality(quality):
 
 
 def _frame_to_bgr(video_frame):
+    """The analysis frame (BGR, at most MAX_ANALYSIS_WIDTH wide), or None."""
+    full_rgb = _frame_to_rgb_full(video_frame)
+    return None if full_rgb is None else _analysis_bgr(full_rgb)
+
+
+def _analysis_bgr(rgb):
+    height, width = rgb.shape[:2]
+    if width > MAX_ANALYSIS_WIDTH:
+        resized_height = max(1, round(height * MAX_ANALYSIS_WIDTH / width))
+        rgb = cv2.resize(
+            rgb, (MAX_ANALYSIS_WIDTH, resized_height), interpolation=cv2.INTER_AREA,
+        )
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def _frame_to_rgb_full(video_frame):
+    """The received frame as an RGB array at full resolution, or None.
+    Native (I420) frames are converted here, off the event loop."""
     width = int(video_frame.width)
     height = int(video_frame.height)
     if (
@@ -606,19 +703,47 @@ def _frame_to_bgr(video_frame):
         if video_frame.type == rtc.VideoBufferType.RGB24
         else video_frame.convert(rtc.VideoBufferType.RGB24)
     )
-    rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(
+    return np.frombuffer(frame.data, dtype=np.uint8).reshape(
         (frame.height, frame.width, 3)
     )
-    if frame.width > MAX_ANALYSIS_WIDTH:
-        resized_height = max(
-            1, round(frame.height * MAX_ANALYSIS_WIDTH / frame.width)
-        )
-        rgb = cv2.resize(
-            rgb,
-            (MAX_ANALYSIS_WIDTH, resized_height),
-            interpolation=cv2.INTER_AREA,
-        )
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def deepfake_frame_quality(frame_bgr, landmarks):
+    """Size and sharpness of the face GenConViT would see in this frame:
+    {"frame": (w, h), "face": (w, h) or None, "sharpness": float or None,
+    "ok": bool, "reason": None or why it is skipped}. Sharpness is the
+    variance of the Laplacian of the face crop scaled to
+    GENCONVIT_SHARPNESS_WIDTH px wide, so it does not depend on the
+    resolution LiveKit delivers."""
+    quality = {"frame": None, "face": None, "sharpness": None, "ok": False,
+               "reason": "no_face"}
+    if frame_bgr is None or not landmarks:
+        return quality
+    height, width = frame_bgr.shape[:2]
+    quality["frame"] = (int(width), int(height))
+    bounds = cv_engine.face_crop_bounds(landmarks, int(width), int(height))
+    if not bounds:
+        return quality
+    left, top, right, bottom = bounds
+    quality["face"] = (right - left, bottom - top)
+    crop = frame_bgr[top:bottom, left:right]
+    if crop.size == 0:
+        return quality
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    scale = GENCONVIT_SHARPNESS_WIDTH / max(1, gray.shape[1])
+    gray = cv2.resize(
+        gray,
+        (GENCONVIT_SHARPNESS_WIDTH, max(1, round(gray.shape[0] * scale))),
+        interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+    )
+    quality["sharpness"] = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if min(quality["face"]) < GENCONVIT_MIN_FACE_PX:
+        quality["reason"] = "face_too_small"
+    elif quality["sharpness"] < GENCONVIT_MIN_SHARPNESS:
+        quality["reason"] = "blurry"
+    else:
+        quality["ok"], quality["reason"] = True, None
+    return quality
 
 
 def process_livekit_video_frame(
@@ -632,13 +757,17 @@ def process_livekit_video_frame(
     face_tracker=None,
     enrollment_aspect=None,
     include_face_input=False,
+    baseline=None,
 ):
     """Analyze behavior and optionally return internal single-face crop inputs.
 
     include_face_input returns the decoded frame and its landmarks as
     face_frame_bgr / face_landmarks (server-internal, for the face re-check).
+    ``baseline`` (risk-assessment form) replaces the enrolled one from
+    baseline_load, e.g. after in-call adaptation.
     """
-    frame = _frame_to_bgr(video_frame)
+    full_rgb = _frame_to_rgb_full(video_frame)
+    frame = None if full_rgb is None else _analysis_bgr(full_rgb)
     if frame is None:
         observation = sessions.process_live_behavioral_frame(
             behavioral_state,
@@ -657,6 +786,7 @@ def process_livekit_video_frame(
             "risk": None,
             "deepfake_frame_bgr": None,
             "deepfake_landmarks": None,
+            "deepfake_quality": None,
             "face_frame_bgr": None,
             "face_landmarks": None,
         }
@@ -678,6 +808,22 @@ def process_livekit_video_frame(
             if face_count > 1
             else None
         )
+
+    if rejection_reason in BEHAVIOR_NEUTRAL_REJECTIONS:
+        # Nothing to compare: not an observation (see the constant).
+        return {
+            "valid": False,
+            "reason": rejection_reason,
+            "observation": None,
+            "snapshot": sessions.snapshot_live_behavioral(behavioral_state),
+            "measurements": None,
+            "risk": None,
+            "deepfake_frame_bgr": None,
+            "deepfake_landmarks": None,
+            "deepfake_quality": None,
+            "face_frame_bgr": None,
+            "face_landmarks": None,
+        }
 
     usable_landmarks = landmarks if face_count == 1 else None
     feature_landmarks = (
@@ -702,6 +848,7 @@ def process_livekit_video_frame(
     risk = None
     deepfake_frame_bgr = None
     deepfake_landmarks = None
+    deepfake_quality = None
     face_frame_bgr = None
     face_landmarks = None
 
@@ -722,17 +869,36 @@ def process_livekit_video_frame(
             },
             "gaze": {"x": _finite(gaze_x), "y": _finite(gaze_y)},
         }
-        baseline = _baseline_for_risk(baseline_load)
+        if baseline is None:
+            baseline = _baseline_for_risk(baseline_load)
         if baseline is not None:
+            face_px, face_luma = _face_conditions(frame, usable_landmarks)
+            tolerance, size_factor, light_factor = condition_tolerance(
+                face_px, face_luma
+            )
             risk = assess_live_behaviour(
                 baseline,
                 snapshot["live_features"],
                 _windowed_quality(snapshot["quality"]),
                 excluded_features=LIVE_EXCLUDED_BEHAVIORAL_FEATURES,
+                tolerance=tolerance,
             )
+            risk["conditions"] = {
+                "face_px": face_px,
+                "face_luma": face_luma,
+                "size_factor": size_factor,
+                "light_factor": light_factor,
+            }
         if include_deepfake_input:
-            deepfake_frame_bgr = frame
+            # GenConViT gets the frame at the resolution LiveKit delivered,
+            # not the analysis downscale: the landmarks are normalized.
+            deepfake_frame_bgr = (
+                frame
+                if full_rgb.shape[1] <= frame.shape[1]
+                else cv2.cvtColor(full_rgb, cv2.COLOR_RGB2BGR)
+            )
             deepfake_landmarks = usable_landmarks
+            deepfake_quality = deepfake_frame_quality(deepfake_frame_bgr, usable_landmarks)
         if include_face_input:
             face_frame_bgr = frame
             face_landmarks = usable_landmarks
@@ -752,9 +918,28 @@ def process_livekit_video_frame(
         "risk": risk,
         "deepfake_frame_bgr": deepfake_frame_bgr,
         "deepfake_landmarks": deepfake_landmarks,
+        "deepfake_quality": deepfake_quality,
         "face_frame_bgr": face_frame_bgr,
         "face_landmarks": face_landmarks,
     }
+
+
+def _face_conditions(frame_bgr, landmarks):
+    """(face width in px, mean face luma 0-255) in the analysis frame, for
+    condition_tolerance(); (None, None) when unknown."""
+    try:
+        height, width = frame_bgr.shape[:2]
+        bounds = cv_engine.face_crop_bounds(landmarks, int(width), int(height))
+        if not bounds:
+            return None, None
+        left, top, right, bottom = bounds
+        crop = frame_bgr[top:bottom, left:right]
+        if crop.size == 0:
+            return float(right - left), None
+        luma = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).mean())
+        return float(right - left), luma
+    except (cv2.error, AttributeError, TypeError, ValueError):
+        return None, None
 
 
 def _face_recheck_sample(frame, landmarks, enrolled_encoding):
@@ -785,6 +970,22 @@ def _face_recheck_sample(frame, landmarks, enrolled_encoding):
     if distance is None or distance < 0:
         return None, "invalid_distance", detail
     return distance, "measured", detail
+
+
+def _template_label(user):
+    """How the stored face template was made, for FACE_RECHECK logs:
+    "mediapipe_box" (the encoder and box the re-check uses), another
+    box_source from the provenance marker, or "unmarked" (an older
+    template without one)."""
+    marker = user.get("face_encoding_provenance") if isinstance(user, dict) else None
+    if not isinstance(marker, dict) or not isinstance(marker.get("box_source"), str):
+        return "unmarked"
+    if (
+        marker.get("encoder") == FACE_TEMPLATE_PROVENANCE["encoder"]
+        and marker["box_source"] == FACE_TEMPLATE_PROVENANCE["box_source"]
+    ):
+        return "mediapipe_box"
+    return marker["box_source"][:32]
 
 
 def _face_distance_to_template(frame, landmarks, enrolled_encoding):
@@ -830,6 +1031,7 @@ class ParticipantPipeline:
         enrollment_aspect=FALLBACK_ENROLLMENT_FRAME_ASPECT,
         enrolled_encoding=None,
         appearance_features=None,
+        template_label="unmarked",
     ):
         self.room_monitor = room_monitor
         self.room_id = room_monitor.room_id
@@ -843,7 +1045,18 @@ class ParticipantPipeline:
         self.enrollment_aspect = enrollment_aspect
         # Enrolled face template, for the in-call face re-check only.
         self.enrolled_encoding = enrolled_encoding
+        self.template_label = template_label
         self.last_face_check_monotonic = None
+        # Recent measured in-call distances (median -> face_distance).
+        self.face_distances = []
+        # Set by a mismatching face re-check; the next fusion drops every
+        # hold and smoothing so the low face score shows at once.
+        self.face_mismatch_pending = False
+        # In-call adaptation of the behavioural baseline (first seconds).
+        self.baseline_adapter = LiveBaselineAdapter()
+        self.last_behavioral_log = None
+        self.last_genconvit_log = None
+        self.genconvit_blend_logged = None
         # Appearance checks: the user's stored entries ({} for a legacy
         # user) and the latest combined score (None = no judgement).
         self.appearance_features = appearance_features or {}
@@ -869,6 +1082,14 @@ class ParticipantPipeline:
         # Smoothing + hysteresis on the fused score, so a score hovering at
         # the threshold does not flip the badge every few seconds.
         self.score_stabilizer = verification_fusion.ScoreStabilizer()
+        # GenConViT frames skipped by the quality gate since the last one sent.
+        self.genconvit_skips = 0
+        self.last_genconvit_skip_log = None
+        # Last good value and when it was fresh, per held signal
+        # (SIGNAL_HOLD_SECONDS).
+        self.held_signals = {}
+        # EMA of the displayed per-signal and overall scores.
+        self.dashboard_ema = {}
         self.face_tracker = None
         self.behavioral_state = {}
         self.track = None
@@ -943,8 +1164,10 @@ class ParticipantPipeline:
         TRUST_DASHBOARD_MIN_INTERVAL_SECONDS (a badge change goes at once).
         updated_at moves only when the content changed."""
         now = time.monotonic()
-        badge = verification_fusion.badge_for(fused)
         previous = self.last_dashboard
+        badge = verification_fusion.badge_for(
+            fused, previous=previous["badge"] if previous is not None else None
+        )
         if (
             previous is not None
             and previous["badge"] == badge
@@ -953,7 +1176,9 @@ class ParticipantPipeline:
         ):
             return previous
         self.last_dashboard_monotonic = now
-        dashboard = verification_fusion.public_dashboard(fused, badge)
+        dashboard = self._smooth_dashboard(
+            verification_fusion.public_dashboard(fused, badge)
+        )
         if previous is not None and {
             **dashboard, "updated_at": previous["updated_at"]
         } == previous:
@@ -961,6 +1186,44 @@ class ParticipantPipeline:
         dashboard["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.last_dashboard = dashboard
         return dashboard
+
+    def _smooth_dashboard(self, dashboard):
+        """EMA (DASHBOARD_SCORE_EMA_ALPHA) of the displayed overall and
+        per-signal scores across dashboard updates. A score that becomes
+        unavailable drops its average, so it restarts from the next value.
+        Display only: the badge comes from the fused result."""
+        alpha = DASHBOARD_SCORE_EMA_ALPHA
+
+        def smooth(key, value):
+            if value is None:
+                self.dashboard_ema.pop(key, None)
+                return None
+            previous = self.dashboard_ema.get(key)
+            value = value if previous is None else previous + alpha * (value - previous)
+            self.dashboard_ema[key] = value
+            return round(value, 2)
+
+        signals = {
+            name: {**entry, "score": smooth(name, entry.get("score"))}
+            for name, entry in (dashboard.get("signals") or {}).items()
+        }
+        return {
+            **dashboard,
+            "overall": smooth("overall", dashboard.get("overall")),
+            "signals": signals,
+        }
+
+    def _held(self, name, value, fresh, now):
+        """value when fresh; else the last fresh value for up to
+        SIGNAL_HOLD_SECONDS (missing data, not a failure); else None."""
+        if fresh and value is not None:
+            self.held_signals[name] = (value, now)
+            return value
+        held = self.held_signals.get(name)
+        if held is not None and now - held[1] <= SIGNAL_HOLD_SECONDS:
+            return held[0]
+        self.held_signals.pop(name, None)
+        return None
 
     def appearance_due(self, now):
         return self.appearance_enabled and (
@@ -1016,23 +1279,83 @@ class ParticipantPipeline:
             return
         finally:
             _face_recheck_in_flight = False
-        # One line per sample, measured or not: distance, threshold, the
-        # dashboard's face-match score, frame / face size and pose.
+        if distance is None:
+            if status in {"not_frontal", "no_box"} and self.last_face_check_monotonic:
+                # Nothing was encoded: try another frame soon.
+                self.last_face_check_monotonic = (
+                    time.monotonic() - FACE_RECHECK_SECONDS + FACE_RECHECK_RETRY_SECONDS
+                )
         threshold = evidence.get("face_threshold")
-        score = verification_fusion.face_match_score(distance, threshold)
+        kind = None
+        if distance is not None:
+            if not self.face_distances:
+                seed = _finite(evidence.get("face_distance"))
+                if seed is not None and evidence.get("face_source") != "recheck":
+                    self.face_distances.append(seed)  # the join distance
+            self.face_distances, used_distance, kind = (
+                verification_fusion.next_face_distance(
+                    self.face_distances,
+                    distance,
+                    threshold,
+                    current=evidence.get("face_distance"),
+                    samples=FACE_RECHECK_MEDIAN_SAMPLES,
+                )
+            )
+            evidence["face_distance"] = used_distance
+            evidence["face_source"] = "recheck"
+            evidence["face_checked_at"] = time.time()
+            limit = _finite(threshold)
+            evidence["face_recheck_mismatch"] = (
+                limit is not None and used_distance >= limit
+            )
+            if kind == verification_fusion.FACE_RECHECK_MISMATCH:
+                self.face_mismatch_pending = True
+        # One line per sample, measured or not: this sample's distance and
+        # score, the distance now used (median, single or mismatch: reason)
+        # and its score, encoder, template, frame / face size, faces found
+        # (the monitor only passes single-face frames here) and pose.
+        used = _finite(evidence.get("face_distance")) if distance is not None else None
         logger.info(
             "FACE_RECHECK room=%s participant=%s status=%s distance=%s "
-            "threshold=%s face_match_score=%s frame=%s face_box=%s yaw=%s pitch=%s",
+            "threshold=%s face_match_score=%s median_distance=%s median_score=%s "
+            "samples=%d reason=%s encoder=%s template=%s faces=1 frame=%s "
+            "face_box=%s yaw=%s pitch=%s",
             self.room_id, self.identity, status, _log_value(distance),
-            _log_value(threshold, 2), _log_value(score, 2),
+            _log_value(threshold, 2),
+            _log_value(verification_fusion.face_match_score(distance, threshold), 2),
+            _log_value(used),
+            _log_value(verification_fusion.face_match_score(used, threshold), 2),
+            len(self.face_distances), kind or "N/A", FACE_ENCODER_LABEL,
+            self.template_label,
             _log_size(detail["frame"]), _log_size(detail["box"]),
             _log_value(detail["yaw"], 3), _log_value(detail["pitch"], 3),
         )
-        if distance is None:
+        if kind == verification_fusion.FACE_RECHECK_MISMATCH:
+            # Show the drop now, not at the next periodic publish.
+            try:
+                await self.room_monitor.service.publish(self.summary())
+            except Exception:
+                logger.exception(
+                    "Publishing after a face mismatch failed room=%s participant=%s.",
+                    self.room_id, self.identity,
+                )
+
+    def note_genconvit_skip(self, quality):
+        """Count a frame the GenConViT gate rejected; log at most one line
+        per 10 s per participant with its size and sharpness."""
+        self.genconvit_skips += 1
+        now = time.monotonic()
+        if self.last_genconvit_skip_log is not None and now - self.last_genconvit_skip_log < 10.0:
             return
-        evidence["face_distance"] = distance
-        evidence["face_source"] = "recheck"
-        evidence["face_checked_at"] = time.time()
+        self.last_genconvit_skip_log = now
+        logger.info(
+            "GENCONVIT_SKIP room=%s participant=%s reason=%s frame=%s face=%s "
+            "sharpness=%s min_face_px=%d min_sharpness=%.1f skipped=%d",
+            self.room_id, self.identity, quality.get("reason"),
+            _log_size(quality.get("frame")), _log_size(quality.get("face")),
+            _log_value(quality.get("sharpness"), 1), GENCONVIT_MIN_FACE_PX,
+            GENCONVIT_MIN_SHARPNESS, self.genconvit_skips,
+        )
 
     def check_phase(self):
         """"active" while this participant's check runs, "expired" when its
@@ -1078,7 +1401,122 @@ class ParticipantPipeline:
         self.last_fused = self._fuse(now, check_expired=phase == "expired")
         return self.last_fused
 
+    def _bypass_holds(self):
+        """After a mismatching face re-check: drop the fused smoothing and
+        verdict hold, the held behavioural / GenConViT values and the
+        dashboard averages, so nothing from before carries the old face."""
+        self.face_mismatch_pending = False
+        self.score_stabilizer.reset()
+        self.held_signals = {}
+        self.dashboard_ema = {}
+        self.last_dashboard_monotonic = float("-inf")
+
+    def _baseline_trusted(self):
+        """Whether frames right now may adapt the behavioural baseline: the
+        face matches the template well and the latest liveness check
+        passed (no mismatch / failure override)."""
+        evidence = (self.member or {}).get("trust_evidence")
+        if not isinstance(evidence, dict):
+            return False
+        signals, overrides = verification_fusion.evidence_inputs(evidence)
+        outcomes = evidence.get("liveness_outcomes") or []
+        return (
+            not any(overrides.values())
+            and signals["face_match"] is not None
+            and signals["face_match"] >= verification_fusion.GENCONVIT_FACE_MATCH_MIN
+            and bool(outcomes)
+            and _finite(outcomes[-1]) == 1.0
+        )
+
+    def risk_baseline(self):
+        """The baseline live frames are assessed against: the enrolled one,
+        or after the first seconds the call-adapted one."""
+        if self.baseline_status != "established":
+            return None
+        return self.baseline_adapter.baseline(_baseline_for_risk(self.baseline_load))
+
+    def note_behavioral_frame(self, now, measurements):
+        """Feed one valid frame to the baseline adapter; close its window
+        when due."""
+        if self.baseline_status != "established":
+            return
+        self.baseline_adapter.observe(now, measurements, self._baseline_trusted())
+        if self.baseline_adapter.due(now):
+            status = self.baseline_adapter.finish(_baseline_for_risk(self.baseline_load))
+            logger.info(
+                "BEHAVIORAL_BASELINE room=%s participant=%s status=%s shifts=%s",
+                self.room_id, self.identity, status,
+                ",".join(
+                    f"{key}:{old:.4f}->{new:.4f}(n={count})"
+                    for key, (old, new, count) in sorted(self.baseline_adapter.shifts.items())
+                ) or "none",
+            )
+
+    def log_behavioral_score(self, risk, now):
+        """BEHAVIORAL_SCORE: the deviation, its score, the conditions
+        tolerance and each feature's deviation and share of the mean."""
+        if (
+            self.last_behavioral_log is not None
+            and now - self.last_behavioral_log < SCORE_LOG_INTERVAL_SECONDS
+        ):
+            return
+        self.last_behavioral_log = now
+        deviation = _finite(risk.get("risk"))
+        details = {
+            name: detail
+            for name, detail in (risk.get("feature_details") or {}).items()
+            if detail.get("usable")
+        }
+        count = max(1, len(details))
+        conditions = risk.get("conditions") or {}
+        logger.info(
+            "BEHAVIORAL_SCORE room=%s participant=%s deviation=%s score=%s "
+            "status=%s baseline=%s tolerance=%s face_px=%s face_luma=%s "
+            "features=%s contributions=%s",
+            self.room_id, self.identity, _log_value(deviation, 3),
+            _log_value(verification_fusion.behavioral_score(deviation, risk.get("status")), 3),
+            risk.get("status"),
+            "adapted" if self.baseline_adapter.status == BASELINE_ADAPTED else "enrolled",
+            _log_value(_finite(risk.get("tolerance")), 2),
+            _log_value(_finite(conditions.get("face_px")), 0),
+            _log_value(_finite(conditions.get("face_luma")), 0),
+            ",".join(
+                f"{name.split('.')[-1]}:{_finite(d.get('raw_deviation')) or 0.0:.3f}"
+                f"->{_finite(d.get('deviation')) or 0.0:.3f}"
+                for name, d in sorted(details.items())
+            ) or "none",
+            ",".join(
+                f"{name.split('.')[-1]}:{(_finite(d.get('deviation')) or 0.0) / count:.3f}"
+                for name, d in sorted(details.items())
+            ) or "none",
+        )
+
+    def _genconvit_signal(self, raw, evidence, face_match, liveness, now):
+        """Liveness-aware GenConViT value; logs GENCONVIT_SCORE."""
+        passed_at = _finite((evidence or {}).get("liveness_passed_at"))
+        age = None if passed_at is None else max(0.0, time.time() - passed_at)
+        adjusted, applied = verification_fusion.liveness_adjusted_genconvit(
+            raw, liveness, face_match, age
+        )
+        if raw is not None and (
+            applied != self.genconvit_blend_logged
+            or self.last_genconvit_log is None
+            or now - self.last_genconvit_log >= SCORE_LOG_INTERVAL_SECONDS
+        ):
+            self.last_genconvit_log = now
+            self.genconvit_blend_logged = applied
+            logger.info(
+                "GENCONVIT_SCORE room=%s participant=%s raw=%s adjusted=%s "
+                "liveness_conf=%s face_match=%s liveness_age=%s applied=%s",
+                self.room_id, self.identity, _log_value(raw, 3),
+                _log_value(adjusted, 3), _log_value(liveness, 2),
+                _log_value(face_match, 2), _log_value(age, 0), applied,
+            )
+        return adjusted
+
     def _fuse(self, now, check_expired=False):
+        if self.face_mismatch_pending:
+            self._bypass_holds()
         behavioral = None
         # Without an established baseline there is nothing to deviate from:
         # the signal is left out (weights renormalize over the rest), never
@@ -1090,9 +1528,36 @@ class ParticipantPipeline:
             and now - self.last_assessed_monotonic
             <= verification_fusion.BEHAVIORAL_SIGNAL_MAX_AGE_SECONDS
         ):
-            deviation = _finite(self.last_assessed_risk.get("risk"))
-            if deviation is not None and 0.0 <= deviation <= 1.0:
-                behavioral = 1.0 - deviation
+            behavioral = verification_fusion.behavioral_score(
+                _finite(self.last_assessed_risk.get("risk")),
+                self.last_assessed_risk.get("status"),
+            )
+        # A gap in behavioural or GenConViT data (no fresh frames, a skipped
+        # sample) keeps the last good value for SIGNAL_HOLD_SECONDS instead
+        # of dropping the signal and renormalising the score around it.
+        behavioral = self._held(
+            "behavioral",
+            behavioral,
+            behavioral is not None,
+            now,
+        ) if self.baseline_status == "established" else None
+        genconvit = self._held(
+            "genconvit",
+            self.room_monitor.service.deepfake_worker.advisory_consistency(
+                self.room_id, self.identity
+            ),
+            True,
+            now,
+        )
+        evidence = (self.member or {}).get("trust_evidence")
+        evidence_signals, overrides = verification_fusion.evidence_inputs(evidence)
+        genconvit = self._genconvit_signal(
+            genconvit,
+            evidence if isinstance(evidence, dict) else None,
+            evidence_signals["face_match"],
+            evidence_signals["liveness"],
+            now,
+        )
         deviation_reason, _details = self.deviation_reason()
         window_elapsed = (
             None
@@ -1100,17 +1565,12 @@ class ParticipantPipeline:
             else now - self.track_started_monotonic
         )
         identity_status = (self.member or {}).get("identity_verification_status")
-        evidence_signals, overrides = verification_fusion.evidence_inputs(
-            (self.member or {}).get("trust_evidence")
-        )
         fused = verification_fusion.fuse_verification(
             identity_status,
             {
                 "face_match": evidence_signals["face_match"],
                 "behavioral": behavioral,
-                "genconvit": self.room_monitor.service.deepfake_worker.advisory_consistency(
-                    self.room_id, self.identity
-                ),
+                "genconvit": genconvit,
                 "liveness": evidence_signals["liveness"],
                 "appearance": self.appearance_score,
             },
@@ -1226,6 +1686,11 @@ class ParticipantPipeline:
         self.track_started_monotonic = time.monotonic()
         self.last_assessed_risk = None
         self.last_assessed_monotonic = None
+        # Each camera track adapts the baseline afresh to its own conditions.
+        self.baseline_adapter.reset(self.track_started_monotonic)
+        # A new camera track never inherits held values from the old one.
+        self.held_signals = {}
+        self.genconvit_skips = 0
         self.room_monitor.service.deepfake_worker.register_track(
             self.room_id,
             self.identity,
@@ -1276,11 +1741,9 @@ class ParticipantPipeline:
 
     async def _consume_track(self, track):
         face_tracker = self.face_tracker
-        stream = rtc.VideoStream(
-            track,
-            capacity=1,
-            format=rtc.VideoBufferType.RGB24,
-        )
+        # Newest frame only, native format, converted off the loop when it
+        # is analysed (livekit_media: fixes the native queue overflow).
+        stream = livekit_media.open_video_stream(track)
         self.room_monitor.streams.add(stream)
         received_size = None
         try:
@@ -1332,7 +1795,7 @@ class ParticipantPipeline:
                     # still published so the room sees the check.
                     self.video_track_status = "subscribed"
                     self.latest_frame_at = datetime.now(timezone.utc).isoformat()
-                    if now - self.last_publish_monotonic >= 1.0:
+                    if now - self.last_publish_monotonic >= SUMMARY_PUBLISH_INTERVAL_SECONDS:
                         self.last_publish_monotonic = now
                         await self.room_monitor.service.publish(self.summary())
                     continue
@@ -1404,6 +1867,7 @@ class ParticipantPipeline:
                             face_tracker,
                             self.enrollment_aspect,
                             face_due or appearance_due,
+                            self.risk_baseline(),
                         )
                         if (
                             appearance_due
@@ -1461,7 +1925,7 @@ class ParticipantPipeline:
                             track.sid,
                         )
                     self.latest_frame_at = datetime.now(timezone.utc).isoformat()
-                    if now - self.last_publish_monotonic >= 1.0:
+                    if now - self.last_publish_monotonic >= SUMMARY_PUBLISH_INTERVAL_SECONDS:
                         self.last_publish_monotonic = now
                         await self.room_monitor.service.publish(self.summary())
                     continue
@@ -1472,7 +1936,18 @@ class ParticipantPipeline:
                 if deepfake_due:
                     deepfake_frame = result.get("deepfake_frame_bgr")
                     deepfake_landmarks = result.get("deepfake_landmarks")
+                    deepfake_quality = result.get("deepfake_quality") or {}
                     if (
+                        result.get("valid")
+                        and deepfake_frame is not None
+                        and deepfake_landmarks is not None
+                        and not deepfake_quality.get("ok", True)
+                    ):
+                        # Too small or blurry: not sent, and the sampling
+                        # slot is not used up, so the next analysed frame
+                        # (ANALYSIS_INTERVAL_SECONDS later) is tried.
+                        self.note_genconvit_skip(deepfake_quality)
+                    elif (
                         result.get("valid")
                         and deepfake_frame is not None
                         and deepfake_landmarks is not None
@@ -1484,7 +1959,12 @@ class ParticipantPipeline:
                             frame_id,
                             deepfake_frame,
                             deepfake_landmarks,
+                            quality={
+                                **deepfake_quality,
+                                "skipped_before": self.genconvit_skips,
+                            },
                         )
+                        self.genconvit_skips = 0
                     else:
                         self.room_monitor.service.deepfake_worker.record_invalid_observation(
                             self.room_id,
@@ -1496,6 +1976,7 @@ class ParticipantPipeline:
                 reasons = [result["reason"]] if result.get("reason") else []
                 if result.get("valid"):
                     self.latest_measurements = result["measurements"]
+                    self.note_behavioral_frame(now, result["measurements"])
                     self.last_valid_observation_at = self.latest_frame_at
                     self.last_valid_monotonic = now
                     self.latest_signal_quality = {
@@ -1516,6 +1997,7 @@ class ParticipantPipeline:
                         }:
                             self.last_assessed_risk = result["risk"]
                             self.last_assessed_monotonic = now
+                            self.log_behavioral_score(result["risk"], now)
                 else:
                     self.latest_measurements = None
                     self.latest_signal_quality = {
@@ -1535,7 +2017,7 @@ class ParticipantPipeline:
                         "reason_codes": reasons or ["insufficient_observation"],
                     }
 
-                if now - self.last_publish_monotonic >= 1.0:
+                if now - self.last_publish_monotonic >= SUMMARY_PUBLISH_INTERVAL_SECONDS:
                     self.last_publish_monotonic = now
                     await self.room_monitor.service.publish(self.summary())
         finally:
@@ -1706,6 +2188,7 @@ class RoomMonitor:
             enrollment_aspect = FALLBACK_ENROLLMENT_FRAME_ASPECT
             enrolled_encoding = None
             appearance_features = {}
+            template_label = "unmarked"
         else:
             user_found = isinstance(user, dict)
             profile = user.get("behavioral_profile") if user_found else None
@@ -1734,6 +2217,7 @@ class RoomMonitor:
             # Legacy users have no appearance_features: {} and every
             # baseline appearance check is skipped for them.
             appearance_features = appearance.load_appearance_features(user)
+            template_label = _template_label(user)
 
         pipeline = ParticipantPipeline(
             self,
@@ -1746,6 +2230,7 @@ class RoomMonitor:
             enrollment_aspect=enrollment_aspect,
             enrolled_encoding=enrolled_encoding,
             appearance_features=appearance_features,
+            template_label=template_label,
         )
         self.pipelines[identity] = pipeline
         await self.service.publish(pipeline.summary())
@@ -1784,6 +2269,7 @@ class RoomMonitor:
             await self.service.publish(pipeline.summary())
             return
         publication.set_subscribed(True)
+        livekit_media.request_high_quality(publication)
         self.requested_publications[participant.identity] = publication.sid
 
     async def _on_track_subscribed(self, track, publication, participant):
@@ -1794,6 +2280,9 @@ class RoomMonitor:
         pipeline = await self._ensure_pipeline(participant.identity)
         if pipeline is None:
             return
+        # Again once subscribed: the layer request applies to a live
+        # subscription (adaptive stream may have picked a small layer).
+        livekit_media.request_high_quality(publication)
         self.requested_publications[participant.identity] = publication.sid
         self.active_track_sids[participant.identity] = track.sid
         self.pending_publications.pop(participant.identity, None)
@@ -1884,6 +2373,7 @@ class RoomMonitor:
                 self.pending_publications.pop(identity, None)
                 continue
             publication.set_subscribed(True)
+            livekit_media.request_high_quality(publication)
             self.requested_publications[identity] = publication.sid
             self.pending_publications.pop(identity, None)
             if len(self.requested_publications) >= MAX_MONITORED_PARTICIPANTS_PER_ROOM:
@@ -1939,6 +2429,7 @@ class LiveKitMonitoringService:
     def __init__(self):
         self.monitors = {}
         self.lock = asyncio.Lock()
+        livekit_media.install_native_drop_counter()
         self.deepfake_worker = DeepfakeInferenceWorker(
             on_participant_changed=self._publish_deepfake_participant,
             on_all_participants_changed=self._publish_all_deepfake_participants,

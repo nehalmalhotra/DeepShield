@@ -3010,50 +3010,69 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
     if user is None or not user.get("face_encoding"):
         raise HTTPException(status_code=404, detail="not_enrolled")
     identity_summary = _identity_verification_summary(user)
+    face_counts = []
+    frame_sizes = []
+    template = _template_provenance(user)
+
+    def fail(detail, distance=None, max_enrolled=None):
+        # Every refusal is logged (JOIN_VERIFY), with the per-frame face
+        # counts, so a join the UI rejects can always be traced.
+        _log_join_verify(gaze_session_id, False, detail, distance, max_enrolled,
+                         template, face_counts=face_counts, frame_sizes=frame_sizes)
+        return {"ok": False, "detail": detail}
+
     if not identity_summary["call_eligible"]:
-        return {"ok": False, "detail": "identity_verification_incomplete"}
+        return fail("identity_verification_incomplete")
 
     if not frames:
-        return {"ok": False, "detail": "no_frames"}
+        return fail("no_frames")
     if len(frames) > JOIN_VERIFY_MAX_FRAMES:
-        return {"ok": False, "detail": "too_many_frames"}
+        return fail("too_many_frames")
 
     decoded_frames = []
     for dataurl in frames:
         frame = _decode_frame(dataurl)
         if frame is None:
-            return {"ok": False, "detail": "invalid_frame"}
+            return fail("invalid_frame")
         decoded_frames.append(frame)
+        frame_sizes.append((frame.shape[1], frame.shape[0]))
 
     try:
         enrolled_encoding = validate_face_encoding(user["face_encoding"])
     except FaceEncodingError:
-        return {"ok": False, "detail": "invalid_enrollment"}
+        return fail("invalid_enrollment")
 
-    # MediaPipe on every join frame: each must show exactly one face. dlib
-    # then encodes JOIN_IDENTITY_SAMPLE_FRAMES evenly spaced ones (plus both
-    # sides of any face-box jump) at their MediaPipe boxes.
+    # MediaPipe on every join frame, under the same face rules as a gaze
+    # step (_gaze_step_face_check): a second face in ANY frame fails, and at
+    # least GAZE_MIN_SINGLE_FACE_FRACTION of the frames must show exactly
+    # one face. A single face-less frame (a blink, motion blur, a turn of the
+    # head while the last answer was sent) no longer fails a join whose gaze
+    # steps all passed; it is simply not used. dlib then encodes
+    # JOIN_IDENTITY_SAMPLE_FRAMES evenly spaced single-face frontal frames
+    # (plus both sides of any face-box jump) at their MediaPipe boxes, and
+    # EVERY encoded frame must match the enrolled face (unchanged).
     face_boxes = []
     frontal = []
     for frame in decoded_frames:
         landmarks, face_count = cv_engine.extract_landmarks_with_face_count(frame)
-        if face_count >= 2:
-            return {"ok": False, "detail": "multiple_faces_detected"}
+        face_counts.append(face_count)
         box = (
             cv_engine.face_box(landmarks, frame.shape[1], frame.shape[0])
             if face_count == 1 else None
         )
-        if box is None:
-            return {"ok": False, "detail": "no_face_detected"}
         face_boxes.append(box)
-        frontal.append(cv_engine.is_identity_frontal(landmarks))
+        frontal.append(box is not None and cv_engine.is_identity_frontal(landmarks))
+    if any(count >= 2 for count in face_counts):
+        return fail("multiple_faces_detected")
+    single = sum(box is not None for box in face_boxes)
+    if not single or single < GAZE_MIN_SINGLE_FACE_FRACTION * len(face_boxes):
+        return fail("no_face_detected")
 
     positions, _jumps = _face_sample_positions(
         face_boxes, JOIN_IDENTITY_SAMPLE_FRAMES, frontal=frontal,
     )
     if not positions:
-        _log_join_verify(gaze_session_id, False, "no_frontal_face")
-        return {"ok": False, "detail": "no_frontal_face"}
+        return fail("no_frontal_face")
     join_encodings = []
     for position in positions:
         try:
@@ -3062,14 +3081,14 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
             )
             join_encodings.append(validate_face_encoding(encoding))
         except FaceEncodingError as exc:
-            return {"ok": False, "detail": str(exc)}
+            return fail(str(exc))
 
     try:
         mean_encoding = _mean_encoding(join_encodings)
     except FaceEncodingError:
-        return {"ok": False, "detail": "invalid_face_encoding"}
+        return fail("invalid_face_encoding")
     if mean_encoding is None:
-        return {"ok": False, "detail": "no_usable_face_encoding"}
+        return fail("no_usable_face_encoding")
 
     distance = sessions.l2_distance(enrolled_encoding, mean_encoding)
     # The worst enrolled-face distance over the join frames and the gaze
@@ -3082,20 +3101,16 @@ def _do_join_verify(phone, frames, gaze_session_id=None):
         (sessions.l2_distance(enrolled_encoding, value) for value in compared),
         default=None,
     )
-    template = _template_provenance(user)
     if not math.isfinite(distance) or distance >= JOIN_FACE_MATCH_THRESHOLD:
-        _log_join_verify(gaze_session_id, False, "face_mismatch", distance,
-                         max_enrolled, template)
-        return {"ok": False, "detail": "face_mismatch"}
+        return fail("face_mismatch", distance, max_enrolled)
 
     chain_failure = _join_identity_chain_failure(
         gaze_session, enrolled_encoding, join_encodings, mean_encoding,
     )
     if chain_failure is not None:
-        _log_join_verify(gaze_session_id, False, chain_failure, distance,
-                         max_enrolled, template)
-        return {"ok": False, "detail": chain_failure}
-    _log_join_verify(gaze_session_id, True, "ok", distance, max_enrolled, template)
+        return fail(chain_failure, distance, max_enrolled)
+    _log_join_verify(gaze_session_id, True, "ok", distance, max_enrolled, template,
+                     face_counts=face_counts, frame_sizes=frame_sizes)
 
     _evict_expired_call_tokens()
     call_token = uuid4().hex
@@ -3140,6 +3155,8 @@ def _new_trust_evidence(face_distance=None, gaze_passed=False):
             and not (math.isfinite(distance) and distance < JOIN_FACE_MATCH_THRESHOLD)
         ),
         "liveness_outcomes": [1.0] if gaze_passed else [],
+        # Wall time of the last liveness pass (GenConViT liveness blend).
+        "liveness_passed_at": time.time() if gaze_passed else None,
     }
 
 
@@ -3162,6 +3179,8 @@ def _record_liveness_outcome(call_session, passed):
     outcomes = evidence.setdefault("liveness_outcomes", [])
     outcomes.append(1.0 if passed else 0.0)
     del outcomes[:-32]
+    if passed:
+        evidence["liveness_passed_at"] = time.time()
 
 
 async def _refresh_trust_dashboard(call_session):
@@ -3218,16 +3237,26 @@ def _join_identity_chain_failure(gaze_session, enrolled, join_encodings, join_me
 
 
 def _log_join_verify(gaze_session_id, ok, detail, distance=None,
-                     max_enrolled_distance=None, template=None):
+                     max_enrolled_distance=None, template=None,
+                     face_counts=None, frame_sizes=None):
+    """One JOIN_VERIFY line per join-verify outcome. faces= is MediaPipe's
+    face count per submitted frame (capped at 2), e.g. 1,1,0,1,1."""
+    counts = list(face_counts or [])
+    sizes = sorted({f"{w}x{h}" for w, h in (frame_sizes or [])})
     sessions.GAZE_LOGGER.info(
         "JOIN_VERIFY session=%s result=%s detail=%s join_distance=%s "
-        "max_enrolled_distance=%s threshold=%.2f %s test_mode=%s",
+        "max_enrolled_distance=%s threshold=%.2f frames=%d faces=%s "
+        "single_face_frames=%d frame_size=%s %s test_mode=%s",
         sessions.gaze_session_tag(gaze_session_id),
         "PASS" if ok else "FAIL",
-        detail,
+        str(detail)[:64],
         _log_number(distance),
         _log_number(max_enrolled_distance),
         JOIN_FACE_MATCH_THRESHOLD,
+        len(counts),
+        ",".join(str(count) for count in counts) or "-",
+        sum(1 for count in counts if count == 1),
+        "/".join(sizes) or "-",
         _log_template_provenance(template or {}),
         liveness_thresholds.LIVENESS_TEST_MODE,
     )

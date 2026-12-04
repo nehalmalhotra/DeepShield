@@ -189,13 +189,34 @@ def test_pipeline_fuses_a_recent_assessment_after_the_window(caplog):
             assert fused["status"] == "verified"
             # GenConViT unavailable: renormalized over face, behavioral, liveness.
             assert fused["score"] == pytest.approx(
-                (0.30 * 0.9 + 0.35 * 0.9 + 0.20 * 1.0) / 0.85
+                (
+                    0.30 * fusion.face_match_score(0.06, 0.6)
+                    + 0.35 * fusion.behavioral_score(0.1, "low_risk")
+                    + 0.20 * 1.0
+                ) / 0.85
             )
             assert fused["signals_used"] == ["behavioral", "face_match", "liveness"]
 
-            # A too-old assessment is no longer available: face + liveness
-            # alone (0.50) do not decide.
+            # A stale assessment is missing data, not a failure: its last
+            # value is held for SIGNAL_HOLD_SECONDS.
             pipeline.last_assessed_monotonic = now - 60.0
+            held = pipeline.verification()
+            assert held["status"] == "verified"
+            assert "behavioral" in held["signals_used"]
+
+            # Past the hold the signal is gone: face + liveness alone (0.50)
+            # do not decide, but the verdict itself is still held...
+            value, _at = pipeline.held_signals["behavioral"]
+            pipeline.held_signals["behavioral"] = (
+                value, monitoring.time.monotonic() - monitoring.SIGNAL_HOLD_SECONDS - 1
+            )
+            gap = pipeline.verification()
+            assert gap["status"] == "verified" and gap.get("held") is True
+            # ...and only after nothing fresh for the verdict hold: checking.
+            pipeline.held_signals["behavioral"] = (
+                value, monitoring.time.monotonic() - monitoring.SIGNAL_HOLD_SECONDS - 1
+            )
+            pipeline.score_stabilizer.last_at -= fusion.FUSION_VERDICT_HOLD_SECONDS + 1
             assert pipeline.verification()["status"] == "checking"
         finally:
             await service.close()
@@ -313,9 +334,10 @@ def test_debug_detail_leaves_the_server_only_when_enabled(environ, expected):
 
 # ── smoothing + hysteresis (ScoreStabilizer) ───────────────────────────────
 
-def _stabilizer(margin=0.05, smoothing_seconds=10.0):
+def _stabilizer(margin=0.05, smoothing_seconds=10.0, hold_seconds=30.0):
     return fusion.ScoreStabilizer(
-        margin=margin, smoothing_seconds=smoothing_seconds, verified_min_score=0.5
+        margin=margin, smoothing_seconds=smoothing_seconds, verified_min_score=0.5,
+        hold_seconds=hold_seconds,
     )
 
 
@@ -394,12 +416,33 @@ def test_liveness_failure_and_face_mismatch_override_immediately(override, reaso
     assert after["score"] == pytest.approx(0.52)
 
 
-def test_a_short_data_gap_keeps_the_state():
+def test_a_short_data_gap_keeps_the_verdict():
     stabilizer = _stabilizer()
     _feed(stabilizer, [0.8] * 20)
-    gap = stabilizer.apply(_fuse(signals={"behavioral": None, "genconvit": None}), 20.0)
-    assert gap["reason"] == "insufficient_signals"
+    missing = _fuse(signals={"behavioral": None, "genconvit": None})
+    assert missing["reason"] == "insufficient_signals"
+    gap = stabilizer.apply(missing, 20.0)
+    # Missing data never turns verified into checking or unverified...
+    assert gap["status"] == "verified" and gap["held"] is True
+    assert gap["score"] == pytest.approx(stabilizer.smoothed)
     assert stabilizer.apply(_scored(0.5), 21.0)["status"] == "verified"
+
+
+def test_a_long_data_gap_goes_back_to_checking():
+    stabilizer = _stabilizer(hold_seconds=30.0)
+    _feed(stabilizer, [0.8] * 20)  # last scored at t=19
+    missing = _fuse(signals={"behavioral": None, "genconvit": None})
+    assert stabilizer.apply(missing, 49.0)["status"] == "verified"  # 30 s
+    late = stabilizer.apply(missing, 49.5)
+    assert late["status"] == "checking" and "held" not in late
+    assert stabilizer.status is None  # it has to be earned again
+
+
+def test_a_failed_check_is_not_held():
+    stabilizer = _stabilizer()
+    _feed(stabilizer, [0.8] * 20)
+    failed = stabilizer.apply(_fuse(liveness_failed=True), 20.0)
+    assert failed["status"] == "unverified"
 
 
 def test_zero_smoothing_and_margin_match_the_plain_threshold():

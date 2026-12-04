@@ -46,8 +46,8 @@ describe("trust badge mapping", () => {
   });
 
   it("colours single scores with the same thresholds", () => {
-    expect(scoreTone(0.8)).toBe("green");
-    expect(scoreTone(0.79)).toBe("yellow");
+    expect(scoreTone(0.65)).toBe("green");
+    expect(scoreTone(0.64)).toBe("yellow");
     expect(scoreTone(0.5)).toBe("yellow");
     expect(scoreTone(0.49)).toBe("red");
     expect(scoreTone(null)).toBe("grey");

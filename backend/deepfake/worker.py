@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import math
+import statistics
 import os
 import time
 from typing import TYPE_CHECKING, Awaitable, Callable, Mapping
@@ -147,10 +148,21 @@ class _InferenceJob:
     face_crop_rgb: np.ndarray | None
     frame_bgr: np.ndarray | None = None
     landmarks: list | None = None
+    # Log-only: frame / face size and sharpness from the monitor's gate.
+    quality: dict | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.room_id, self.participant_identity, self.track_sid)
+
+
+def _real_share(raw_logits: tuple[float, float]) -> float:
+    """Softmax share of class 1 (REAL) from (fake, real) logits."""
+    fake_logit, real_logit = raw_logits
+    peak = max(fake_logit, real_logit)
+    fake = math.exp(fake_logit - peak)
+    real = math.exp(real_logit - peak)
+    return real / (fake + real)
 
 
 class DeepfakeInferenceWorker:
@@ -367,6 +379,7 @@ class DeepfakeInferenceWorker:
         frame_id: str,
         frame_bgr: np.ndarray,
         landmarks: list,
+        quality: dict | None = None,
     ) -> bool:
         return self._submit_job(
             room_id,
@@ -375,6 +388,7 @@ class DeepfakeInferenceWorker:
             frame_id,
             frame_bgr=frame_bgr,
             landmarks=landmarks,
+            quality=quality,
         )
 
     def _submit_job(
@@ -387,6 +401,7 @@ class DeepfakeInferenceWorker:
         face_crop_rgb: np.ndarray | None = None,
         frame_bgr: np.ndarray | None = None,
         landmarks: list | None = None,
+        quality: dict | None = None,
     ) -> bool:
         if not self.should_sample(room_id, participant_identity, track_sid):
             return False
@@ -461,6 +476,7 @@ class DeepfakeInferenceWorker:
             ),
             frame_bgr=frame_bgr if valid_frame else None,
             landmarks=landmarks if valid_frame else None,
+            quality=dict(quality) if isinstance(quality, dict) else None,
         )
         self._queue.put_nowait(job)
         self._pending_keys.add(job.key)
@@ -518,7 +534,7 @@ class DeepfakeInferenceWorker:
     ) -> float | None:
         """Server-internal advisory value for verification fusion, or None.
 
-        Mean softmax share of class 1 (REAL, per the pinned upstream
+        Median softmax share of class 1 (REAL, per the pinned upstream
         pred_func.py) over the fresh observation window. Uncalibrated: it is
         never published, and it is None until the model is ready and the
         minimum number of fresh observations exists.
@@ -531,14 +547,41 @@ class DeepfakeInferenceWorker:
         self._prune_observations(state, time.monotonic())
         if len(state.observations) < self.settings.minimum_observations:
             return None
-        shares = []
-        for observation in state.observations:
-            fake_logit, real_logit = observation.raw_logits
-            peak = max(fake_logit, real_logit)
-            fake = math.exp(fake_logit - peak)
-            real = math.exp(real_logit - peak)
-            shares.append(real / (fake + real))
-        return sum(shares) / len(shares)
+        # Median, not mean: one compressed or mid-blink frame that reads as
+        # "fake" no longer drags a genuine participant down; a real fake,
+        # which reads low on most frames, still does.
+        return statistics.median(
+            _real_share(observation.raw_logits) for observation in state.observations
+        )
+
+    def _log_score(self, job: _InferenceJob, state: _ParticipantState) -> None:
+        """GENCONVIT_SCORE: this frame's REAL share, the median over the
+        fresh window, and the input it came from, per participant."""
+        quality = job.quality or {}
+
+        def size(value):
+            return (
+                f"{value[0]}x{value[1]}"
+                if isinstance(value, (tuple, list)) and len(value) == 2
+                else "N/A"
+            )
+
+        sharpness = quality.get("sharpness")
+        shares = [_real_share(o.raw_logits) for o in state.observations]
+        LOGGER.info(
+            "GENCONVIT_SCORE room=%s participant=%s real_share=%.3f "
+            "median=%.3f observations=%d frame=%s face=%s sharpness=%s "
+            "skipped_before=%s",
+            job.room_id,
+            job.participant_identity,
+            shares[-1],
+            statistics.median(shares),
+            len(shares),
+            size(quality.get("frame")),
+            size(quality.get("face")),
+            f"{sharpness:.1f}" if isinstance(sharpness, (int, float)) else "N/A",
+            quality.get("skipped_before", "N/A"),
+        )
 
     async def close(self) -> None:
         if self._closing:
@@ -685,6 +728,7 @@ class DeepfakeInferenceWorker:
                         track_sid=job.track_sid,
                     )
                 )
+                self._log_score(job, state)
             else:
                 state.invalid_observations += 1
         finally:

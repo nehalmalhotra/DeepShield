@@ -290,13 +290,21 @@ LIVE_FEATURE_DENOMINATOR = len(SUPPORTED_LIVE_FEATURES) - len(
 )
 
 
-def assess_live_behaviour(baseline, live_features, quality, excluded_features=None):
+def assess_live_behaviour(
+    baseline, live_features, quality, excluded_features=None, tolerance=1.0
+):
     """Purely assess derived live features against an established baseline.
 
     ``excluded_features`` names features (from SUPPORTED_LIVE_FEATURES) the
     caller cannot measure reliably; they are neither compared nor counted in
     the coverage denominator, so they cannot lower coverage or add deviation.
+
+    ``tolerance`` (>= 1) divides every per-feature deviation: the caller
+    widens it when landmarks are noisier than at enrollment (a small face,
+    dim light). Each usable feature keeps its undivided "raw_deviation".
     """
+    tolerance = _finite_number(tolerance)
+    tolerance = 1.0 if tolerance is None or tolerance < 1.0 else tolerance
     excluded = frozenset(excluded_features or ()) & frozenset(SUPPORTED_LIVE_FEATURES)
     profile_errors = _validate_profile(baseline)
     quality_meta = _quality_metadata(quality)
@@ -500,6 +508,11 @@ def assess_live_behaviour(baseline, live_features, quality, excluded_features=No
         result["feature_details"] = details
         return result
 
+    for detail in details.values():
+        if detail.get("usable") and isinstance(detail.get("deviation"), (int, float)):
+            detail["raw_deviation"] = detail["deviation"]
+            detail["deviation"] = min(1.0, detail["deviation"] / tolerance)
+
     deviations = [
         detail["deviation"]
         for detail in details.values()
@@ -528,4 +541,5 @@ def assess_live_behaviour(baseline, live_features, quality, excluded_features=No
         "feature_details": details,
         "quality": quality_meta,
         "reason_codes": reasons,
+        "tolerance": tolerance,
     }

@@ -171,7 +171,7 @@ def test_trust_dashboard_contract_is_documented():
         assert f'`"{badge}"`' in text and f'`"{label}"`' in text
     for reason in fusion.REASONS:
         assert f'`"{reason}"`' in text, reason
-    assert fusion.BADGE_GREEN_MIN == 0.80 and "(≥ 0.80)" in text
+    assert fusion.BADGE_GREEN_MIN == 0.65 and "(≥ 0.65)" in text
     assert fusion.BADGE_YELLOW_MIN == 0.50 and "(≥ 0.50)" in text
     assert fusion.FUSION_MIN_AVAILABLE_WEIGHT == 0.55 and "0.55 of weight" in text
     weights = fusion.FUSION_WEIGHTS
