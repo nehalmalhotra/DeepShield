@@ -108,6 +108,13 @@ def _revoke(token):
     main.CALL_TOKENS[token]["revoked"] = True
 
 
+def test_a_revoked_token_no_longer_resolves(client):
+    token = _call_token()
+    _revoke(token)
+    assert main.get_call_session(token) is None
+    assert main.get_call_session(token, include_revoked=True) is not None
+
+
 def test_two_failed_attempts_never_revoke_the_call(client):
     token = _call_token()
     call_session = _join_a_room(token)

@@ -256,9 +256,9 @@ def test_an_extreme_yaw_frame_is_never_sampled_for_identity(step):
 
     assert result["ok"] is True, result
     assert not any("@turned" in label for label in state["dlib"])
-    # Still, frontal frames before and after the turn are both checked.
-    positions = [int(label.split("#")[1].split("@")[0]) for label in state["dlib"]]
-    assert any(p < 4 for p in positions) and any(p > 8 for p in positions)
+    # Three evenly spaced identity frames (the turn's frames 4-8 and their
+    # neighbours are not identity frames): before and after the turn.
+    assert state["dlib"] == ["A#0", "A#10", "A#12"]
     assert state["session"]["dead_reason"] is None
 
 
@@ -273,7 +273,7 @@ def test_a_different_face_after_a_turn_is_still_caught(step):
     assert result["ok"] is False
     assert result["detail"] == "Face match failed"
     assert result["dead_reason"] is None       # one mismatch fails the step only
-    assert any(label.startswith("B#") for label in state["dlib"])
+    assert state["dlib"] == ["A#0", "B#9", "B#12"]
 
 
 def test_too_few_identity_frames_skip_the_face_check_without_a_strike(step, caplog):
@@ -319,6 +319,17 @@ def test_an_all_motion_capture_has_no_identity_frames(step):
     result = _verify(session_id, 0, frame_data=_frames(*labels))
     assert result["identity"] == "insufficient_frames"
     assert state["dlib"] == []
+
+
+def test_jump_forced_samples_are_capped_per_step():
+    """The cap on dlib samples per step (join/gaze path): a face-box jump at
+    every other frame asks for far more bracketing samples than allowed."""
+    boxes = [
+        (0, 100, 100, 0) if n % 2 == 0 else (30, 130, 130, 30) for n in range(21)
+    ]
+    positions, jumps = main._face_sample_positions(boxes, 3)
+    assert jumps >= 10
+    assert len(positions) == main.IDENTITY_MAX_SAMPLES_PER_STEP == 6
 
 
 def test_blinks_and_an_open_mouth_are_not_identity_frames(step, caplog):
@@ -436,8 +447,7 @@ def test_a_brief_face_loss_during_a_nod_is_excused_and_bracketed(step):
     result = _verify(session_id, 0, frame_data=_frames(*_with_face_loss(4)))
 
     assert result["ok"] is True, result
-    positions = [int(label.split("#")[1]) for label in state["dlib"]]
-    assert any(p <= 4 for p in positions) and any(p >= 9 for p in positions)
+    assert state["dlib"] == ["A#0", "A#9", "A#14"]
 
 
 def test_the_same_face_loss_is_not_excused_for_other_actions(step):

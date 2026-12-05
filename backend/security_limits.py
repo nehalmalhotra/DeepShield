@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict, deque
 from contextlib import contextmanager
 import logging
+import math
 import os
 import threading
 import time
@@ -78,6 +79,22 @@ class SlidingWindowRateLimiter:
                         stale_keys.append(event_key)
                 for stale_key in stale_keys:
                     del self._events[stale_key]
+
+
+    def retry_after(self, principal, resource, now=None):
+        """Whole seconds until the oldest counted event leaves the window
+        (at least 1); 0 when nothing is counted."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            events = self._events.get((principal, resource))
+            if not events:
+                return 0
+            return max(1, math.ceil(events[0][0] + self.window_seconds - now))
+
+    def reset(self):
+        """Forget every counted event (tests)."""
+        with self._lock:
+            self._events.clear()
 
 
 rate_limiter = SlidingWindowRateLimiter()

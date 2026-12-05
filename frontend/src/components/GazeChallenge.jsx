@@ -226,10 +226,13 @@ export default function GazeChallenge({
 
     const url = calibration ? "/enroll/gaze-calibration" : `/enroll/gaze-challenge?${query}`;
     authFetch(url)
-      .then(r => r.json())
-      .then(d => {
+      .then(async r => ({ status: r.status, data: await r.json().catch(() => ({})) }))
+      .then(({ status, data: d }) => {
         if (cancelled) return;
-        if (d.session_id && d.dot_count > 0) {
+        if (status === 429) {
+          // Too many new gaze sessions for this user (server limit).
+          onFailRef.current?.("too_many_attempts");
+        } else if (d.session_id && d.dot_count > 0) {
           setSessionId(d.session_id);
           setTotalDots(d.dot_count);
           setPhase(PHASE.READY);

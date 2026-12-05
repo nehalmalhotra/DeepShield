@@ -132,6 +132,24 @@ describe("GazeChallenge Ready button", () => {
   }, 10000);
 });
 
+describe("GazeChallenge session limit", () => {
+  it("reports too_many_attempts when the server refuses a new gaze session", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      if (url.startsWith("/enroll/gaze-challenge?")) {
+        return jsonResponse({ detail: "too_many_gaze_attempts" }, 429);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onFail = vi.fn();
+    render(<GazeChallenge onPass={vi.fn()} onFail={onFail} dotCount={3} />);
+
+    await waitFor(() => expect(onFail).toHaveBeenCalledWith("too_many_attempts"));
+    expect(onFail).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Ready" })).toBeNull();
+  });
+});
+
 describe("GazeChallenge per-sequence retries", () => {
   const revealIndices = (fetchMock) => calls(fetchMock, "/enroll/gaze-reveal?")
     .map(([url]) => Number(new URL(url, "http://x").searchParams.get("index")));

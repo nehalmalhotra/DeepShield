@@ -107,6 +107,7 @@ from security_limits import (
     FrameProcessingBusy,
     RateLimitExceeded,
     RequestBodyLimitMiddleware,
+    SlidingWindowRateLimiter,
     frame_processing_slot,
     heartbeat_slot,
     rate_limiter,
@@ -3384,6 +3385,39 @@ def _log_join_verify(gaze_session_id, ok, detail, distance=None,
     )
 
 
+# New gaze sessions per user. The per-session try limits (sessions.
+# GAZE_JOIN_MAX_SEQUENCES) are worthless if a user can reload the page and
+# get a fresh session with fresh tries, so creating sessions is limited too:
+# at most GAZE_JOIN_MAX_NEW_SESSIONS (join) / GAZE_ENROLL_MAX_NEW_SESSIONS
+# (enrollment) per GAZE_NEW_SESSION_WINDOW_SECONDS, counted per phone.
+GAZE_NEW_SESSION_WINDOW_SECONDS = sessions._positive_int_env("GAZE_NEW_SESSION_WINDOW_SECONDS", 600)
+GAZE_JOIN_MAX_NEW_SESSIONS = sessions._positive_int_env("GAZE_JOIN_MAX_NEW_SESSIONS", 3)
+GAZE_ENROLL_MAX_NEW_SESSIONS = sessions._positive_int_env("GAZE_ENROLL_MAX_NEW_SESSIONS", 6)
+GAZE_TOO_MANY_DETAIL = "too_many_gaze_attempts"
+_gaze_session_limiter = SlidingWindowRateLimiter(GAZE_NEW_SESSION_WINDOW_SECONDS)
+
+
+def _consume_new_gaze_session(phone, enrollment):
+    """Count one new gaze session for this user, or answer 429
+    (too_many_gaze_attempts, with Retry-After) when they used them all."""
+    kind = "enroll" if enrollment else "join"
+    limit = GAZE_ENROLL_MAX_NEW_SESSIONS if enrollment else GAZE_JOIN_MAX_NEW_SESSIONS
+    try:
+        _gaze_session_limiter.consume(f"gaze-new:{phone}", kind, 1, limit)
+    except RateLimitExceeded:
+        retry_after = _gaze_session_limiter.retry_after(f"gaze-new:{phone}", kind)
+        sessions.GAZE_LOGGER.info(
+            "GAZE_SESSION_LIMIT kind=%s limit=%d window_s=%d retry_after_s=%d "
+            "result=REFUSED",
+            kind, limit, GAZE_NEW_SESSION_WINDOW_SECONDS, retry_after,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=GAZE_TOO_MANY_DETAIL,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 def _do_gaze_challenge(phone, dot_count):
     session_id, session = sessions.create_gaze_session(
         phone=phone,
@@ -4616,6 +4650,7 @@ def enroll_gaze_challenge(
                 status_code=403, detail="enrollment_consent_required"
             )
 
+    _consume_new_gaze_session(payload["phone"], bool(enrollment_session_id))
     gaze_challenge = _do_gaze_challenge(payload["phone"], dot_count)
     if enrollment_session_id:
         enrollment_session["gaze_session_id"] = gaze_challenge["session_id"]

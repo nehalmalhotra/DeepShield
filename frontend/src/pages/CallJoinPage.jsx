@@ -143,7 +143,9 @@ export default function CallJoinPage() {
     setError(
       reason === "no_session"
         ? "Could not start the gaze check. Is the backend running?"
-        : "The gaze check could not be completed. Please try again."
+        : reason === "too_many_attempts"
+          ? "Too many attempts, please try again later."
+          : "The gaze check could not be completed. Please try again."
     );
   }, []);
 

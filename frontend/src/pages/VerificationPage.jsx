@@ -711,6 +711,7 @@ export default function VerificationPage() {
     console.warn(`[gaze] gaze step unavailable (${reason})`);
     const messages = {
       no_session: "Could not start the gaze check. Please try again.",
+      too_many_attempts: "Too many attempts, please try again later.",
       network: "The gaze check could not be reached. Please try again.",
       reveal_failed: "Could not load the next gaze target. Please try again.",
     };

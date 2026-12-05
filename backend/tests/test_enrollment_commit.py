@@ -327,8 +327,18 @@ def test_development_partial_save_waits_for_two_face_checked_steps(monkeypatch):
         "verified_at": None,
         "development_only": True,
     }
+    assert collection.document["enrollment_consent"]["version"] == (
+        main.ENROLLMENT_CONSENT_VERSION
+    )
     assert "behavioral_profile" not in collection.document
-    assert main._identity_verification_summary(collection.document)["status"] == "incomplete"
+    assert main._identity_verification_summary(collection.document) == {
+        "status": "incomplete",
+        "checks_passed": 2,
+        "checks_required": 3,
+        "call_eligible": True,
+        "call_checks_required": 1,
+        "development_partial_access": True,
+    }
 
 
 def test_development_two_of_three_updates_identity_without_replacing_existing_profile(
