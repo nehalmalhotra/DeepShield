@@ -320,6 +320,18 @@ IN_CALL_EXCLUDED_PROMPTS = frozenset({"continuous_blink_5sec", "move_closer"})
 IN_CALL_FACIAL_PROMPTS = [
     prompt for prompt in sessions.PROMPTS if prompt not in IN_CALL_EXCLUDED_PROMPTS
 ]
+# DEEPSHIELD_DEMO_ACTIONS (see sessions._parse_demo_actions) limits in-call
+# liveness prompts and their retries too. Occlusion checks are not affected:
+# every third check is still an occlusion check.
+if sessions.DEMO_ACTIONS:
+    _demo_in_call = [p for p in IN_CALL_FACIAL_PROMPTS if p in sessions.DEMO_ACTIONS]
+    if _demo_in_call:
+        IN_CALL_FACIAL_PROMPTS = _demo_in_call
+    else:
+        logging.getLogger("deepshield.liveness").warning(
+            "DEEPSHIELD_DEMO_ACTIONS lists no in-call facial prompt; "
+            "in-call challenges use the full list"
+        )
 
 # A check gets this many attempts. A failed (or timed-out, or too poor to
 # judge) attempt is followed at once by another with a different prompt;

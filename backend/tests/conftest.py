@@ -13,6 +13,9 @@ os.environ["DEEPSHIELD_DLIB_SUBPROCESS"] = "false"
 # A developer's backend/.env may enable GenConViT (load_dotenv in api/main.py
 # never overrides a set variable); tests that need the worker pass settings.
 os.environ["DEEPSHIELD_GENCONVIT_ENABLED"] = "false"
+# Same for a demo action allowlist: tests run with the full rotation and set
+# sessions.DEMO_ACTIONS themselves where they need it.
+os.environ["DEEPSHIELD_DEMO_ACTIONS"] = ""
 
 
 # The team's MongoDB (Atlas) is shared: no test may ever connect to it. Any

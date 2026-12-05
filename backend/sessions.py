@@ -224,6 +224,76 @@ def resolve_direction(unresolved_key, param):
     return unresolved_key
 
 
+def _parse_demo_actions(raw):
+    """DEEPSHIELD_DEMO_ACTIONS: comma-separated expression/movement action
+    keys that the rotating action picks (enrollment first prompt and retry,
+    in-call liveness challenge and retry) are limited to. A directional key
+    may be given with or without its side (raise_eyebrows /
+    raise_eyebrows_left). Occlusion is not an allowlist action: it is always
+    on in-call and not used in enrollment while the allowlist is set, so
+    listing it is an error. Unset or empty: None, every action stays in
+    rotation."""
+    names = [name.strip() for name in str(raw or "").split(",") if name.strip()]
+    if not names:
+        return None
+    if "occlusion" in names:
+        raise RuntimeError(
+            "DEEPSHIELD_DEMO_ACTIONS must not list 'occlusion': occlusion is "
+            "always on in-call (every third check) and is not used in "
+            "enrollment while the allowlist is set"
+        )
+    allowed, unknown = [], []
+    for name in names:
+        matches = [
+            prompt for prompt in PROMPTS
+            if prompt == name or make_unresolved(prompt) == name
+        ]
+        if not matches:
+            unknown.append(name)
+        allowed.extend(prompt for prompt in matches if prompt not in allowed)
+    if unknown:
+        raise RuntimeError(
+            f"DEEPSHIELD_DEMO_ACTIONS has unknown action(s): {', '.join(unknown)}"
+        )
+    if len({make_unresolved(prompt) for prompt in allowed}) < 2:
+        raise RuntimeError(
+            "DEEPSHIELD_DEMO_ACTIONS needs at least 2 different actions so a "
+            "retry can pick a different one"
+        )
+    return allowed
+
+
+DEMO_ACTIONS = _parse_demo_actions(os.getenv("DEEPSHIELD_DEMO_ACTIONS"))
+if DEMO_ACTIONS:
+    ACTION_LOGGER.info("DEMO_ACTIONS active: %s", DEMO_ACTIONS)
+else:
+    ACTION_LOGGER.info("DEMO_ACTIONS unset: full pool")
+
+
+def enrollment_prompt_pool():
+    """The actions an enrollment retry may draw: DEMO_ACTIONS (never
+    occlusion) when set, else the full enrollment rotation."""
+    return list(DEMO_ACTIONS) if DEMO_ACTIONS else ENROLLMENT_PROMPTS
+
+
+def _initial_enrollment_prompts(prompt_count):
+    """Unset DEMO_ACTIONS: a draw from the full enrollment rotation
+    (occlusion included). Set: every step from the allowlist only, so
+    enrollment never asks for occlusion; distinct actions while the
+    allowlist has enough."""
+    if not DEMO_ACTIONS:
+        return random.sample(ENROLLMENT_PROMPTS, prompt_count)
+    by_base = {}
+    for prompt in DEMO_ACTIONS:
+        by_base.setdefault(make_unresolved(prompt), []).append(prompt)
+    bases = list(by_base)
+    picked = (
+        random.sample(bases, prompt_count) if len(bases) >= prompt_count
+        else [random.choice(bases) for _ in range(prompt_count)]
+    )
+    return [random.choice(by_base[base]) for base in picked]
+
+
 def is_expired(session):
     return time.time() - session["created"] > SESSION_TIMEOUT_SECONDS
 
@@ -231,7 +301,7 @@ def is_expired(session):
 def create_session(phone=None, prompt_count=3):
     """Create a new enrollment session, returns (session_id, session)."""
     evict_expired_sessions()
-    selected = random.sample(ENROLLMENT_PROMPTS, prompt_count)
+    selected = _initial_enrollment_prompts(prompt_count)
     session_id = uuid4().hex
 
     session = {
@@ -517,11 +587,12 @@ def _retry_action(session, index, previous):
         for position, prompt in enumerate(session["prompts"])
         if position != index
     }
+    pool = enrollment_prompt_pool()
     choices = [
-        prompt for prompt in ENROLLMENT_PROMPTS
+        prompt for prompt in pool
         if _base_action(prompt) != previous_base and _base_action(prompt) not in taken
     ] or [
-        prompt for prompt in ENROLLMENT_PROMPTS
+        prompt for prompt in pool
         if _base_action(prompt) != previous_base
     ]
     return random.choice(choices)
